@@ -52,6 +52,11 @@ from dnd5e_engine.evaluation_contracts import (
     SavePayload,
     SpellWillingnessChoice,
 )
+from dnd5e_engine.evaluation_effect_turn import (
+    POISON_ACTIVITY,
+    POISON_FEATURE,
+    effect_turn_support_failure,
+)
 from dnd5e_engine.evaluation_environmental_spells import (
     EnvironmentalSpellPreparation,
     EnvironmentalSpellWorldNeeds,
@@ -218,6 +223,19 @@ def _hold_poison_source(snapshot):
         return None
     hold = next(effect for effect in snapshot.effect_states if effect_identity(effect) == pair[0])
     return hold.lifecycle.source_id
+
+
+def _poison_only(snapshot):
+    """Recognize only the typed Cunning Strike Poison continuation profile."""
+    if snapshot.snapshot_schema_version != "engine-snapshot/20" or len(snapshot.effect_states) != 1:
+        return False
+    app = snapshot.effect_states[0].lifecycle
+    return bool(
+        app is not None
+        and app.source_kind == "feature"
+        and app.source_slug == POISON_FEATURE
+        and app.activity_id == POISON_ACTIVITY
+    )
 
 
 def _has_combat_effects(snapshot):
@@ -1078,8 +1096,8 @@ def _hold_pass_boundaries(request, result, source, lifecycles):
             _invalid("Hold Person member transition lacks its due TurnEnd save evidence")
 
 
-def _hold_poison_pass_boundaries(request, result, source, lifecycles, pair):
-    """Bind both ordered saves to their own clock, expiry and TurnEnd evidence."""
+def _ordered_effect_pass_boundaries(request, result, lifecycles, *, source=None, hold=None):
+    """Bind each ordered repeat and expiry to its own clock and TurnEnd evidence."""
     combat = request.state_snapshot.combat_state
     actor_id = request.actor_id
     expired = [event for event in result.proposed_events if event.type == "effect_expired"]
@@ -1089,6 +1107,24 @@ def _hold_poison_pass_boundaries(request, result, source, lifecycles, pair):
     }:
         _invalid("Paired effect expiry evidence differs from removed identities")
     events = result.proposed_events
+    phase = [
+        index
+        for index, event in enumerate(events)
+        if event.type == "turn_phase" and event.phase == "turn_end" and event.actor_id == actor_id
+    ]
+    ended = [
+        index
+        for index, event in enumerate(events)
+        if event.type == "turn_ended" and event.actor_id == actor_id
+    ]
+    if len(phase) != 1 or len(ended) != 1 or phase[0] >= ended[0]:
+        _invalid("Effect boundary lacks its outgoing actor's TurnEnd")
+    if any(
+        not phase[0] < index < ended[0]
+        for index, event in enumerate(events)
+        if event.type in {"save_rolled", "effect_expired", "condition_removed"}
+    ):
+        _invalid("Effect consequence is outside its outgoing TurnEnd")
     saves = [(index, event) for index, event in enumerate(events) if event.type == "save_rolled"]
     updates = {op.identity: op for op in lifecycles}
     due = []
@@ -1101,7 +1137,7 @@ def _hold_poison_pass_boundaries(request, result, source, lifecycles, pair):
         reason = reasons.get(identity)
         cap_due = clock.expires_at(actor_id, "end", combat.turn_serial, combat.round_number)
         source_duration = (
-            identity == pair[0]
+            identity == hold
             and actor_id == source
             and combat.concentration_rounds_remaining[source] == 1
         )
@@ -1408,7 +1444,9 @@ def hold_effect_changes(request, result, source, pair=None):
         if pair is None:
             _hold_pass_boundaries(request, result, source, lifecycles)
         else:
-            _hold_poison_pass_boundaries(request, result, source, lifecycles, pair)
+            _ordered_effect_pass_boundaries(
+                request, result, lifecycles, source=source, hold=pair[0]
+            )
     base = delta_changes(
         request,
         result,
@@ -1419,6 +1457,79 @@ def hold_effect_changes(request, result, source, pair=None):
         *(("effect_lifecycle", op.identity, "update", op) for op in lifecycles),
         *(("hold_concentration", source, "update", op) for op in concentrations),
     )
+
+
+def poison_effect_changes(request, result, loader):
+    """Adopt one surviving canonical Poison clock through a public Pass only."""
+    snapshot = request.state_snapshot
+    combat = snapshot.combat_state
+    if not _poison_only(snapshot) or effect_turn_support_failure(snapshot, loader) is not None:
+        _invalid("Poison continuation differs from its complete bound graph")
+    (effect,) = snapshot.effect_states
+    identity = effect_identity(effect)
+    clocks = combat.effect_lifecycles
+    links = combat.conditions_by_effect
+    if (
+        combat.concentration_chain
+        or combat.concentration_rounds_remaining
+        or len(clocks) != 1
+        or len(links) != 1
+        or clocks[0].identity != identity
+        or links[0].identity != identity
+    ):
+        _invalid("Poison continuation has an unrelated effect owner")
+    operations = result.state_delta.operations
+    updates = [op for op in operations if type(op) is delta.EffectLifecycleUpdate]
+    if len(updates) > 1 or any(type(op) is delta.ConcentrationUpdate for op in operations):
+        _invalid("Poison continuation proposed an unrelated graph transition")
+    if updates:
+        op = updates[0]
+        if (
+            op.combat_id != combat.combat_id
+            or op.identity != identity
+            or op.expected_effect != effect
+            or op.expected_lifecycle != clocks[0]
+            or op.expected_lineage != links[0]
+        ):
+            _invalid("Poison lifecycle pre-value differs from fixed input")
+        if op.effect is not None and (
+            op.effect != effect
+            or op.lineage != links[0]
+            or op.lifecycle is None
+            or op.lifecycle.state.last_repeat_turn_serial != combat.turn_serial
+        ):
+            _invalid("Poison repeat changed unrelated effect facts")
+        if op.effect is None and (op.lifecycle is not None or op.lineage is not None):
+            _invalid("Poison expiry retained a clock or condition lineage")
+    _ordered_effect_pass_boundaries(request, result, updates)
+    target = next(actor for actor in snapshot.character_states if actor.entity_id == identity[0])
+    removed = bool(updates and updates[0].effect is None)
+    expected_conditions = (
+        {identity[0]: tuple(c for c in target.conditions if c.source_effect_id != identity[1])}
+        if removed and links[0].statuses
+        else {}
+    )
+    actual_conditions = {
+        op.target_id: op.value for op in operations if type(op) is delta.ConditionsUpdate
+    }
+    if actual_conditions != expected_conditions or len(actual_conditions) != sum(
+        type(op) is delta.ConditionsUpdate for op in operations
+    ):
+        _invalid("Poison condition transition differs from its expiry")
+    if [
+        (event.target_id, event.condition)
+        for event in result.proposed_events
+        if event.type == "condition_removed"
+    ] != ([(identity[0], status) for status in links[0].statuses] if removed else []):
+        _invalid("Poison condition removal lacks exact event evidence")
+    _turn_intent_scope(
+        request,
+        result,
+        effect_operations=(delta.EffectLifecycleUpdate, delta.ConditionsUpdate),
+        condition_changes=expected_conditions,
+    )
+    base = delta_changes(request, result, effect_operations=(delta.EffectLifecycleUpdate,))
+    return (*base, *(("effect_lifecycle", identity, "update", op) for op in updates))
 
 
 def haste_effect_changes(request, result):
@@ -2162,6 +2273,12 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         return result, hold_effect_changes(
             request, result, source, hold_poison_pair(request.state_snapshot)
         )
+    if (
+        request.operation_kind == "combat.intent"
+        and request.payload.intent_type == "pass"
+        and _poison_only(request.state_snapshot)
+    ):
+        return result, poison_effect_changes(request, result, loader)
     if request.operation_kind == "combat.intent" and request.payload.intent_type == "move":
         if request.state_snapshot.combat_state.pending_reactions:
             return result, reactive_walk_changes(request, result, loader)
@@ -2872,6 +2989,7 @@ class RulesAdapter:
                         not _has_combat_effects(snapshot)
                         or _hold_source(snapshot) is not None
                         or _hold_poison_source(snapshot) is not None
+                        or _poison_only(snapshot)
                         or has_haste_effects(snapshot)
                         or has_speed_effects(snapshot)
                         or supports_fixed_combat_regions(snapshot, self.loader)
