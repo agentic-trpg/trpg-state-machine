@@ -71,7 +71,13 @@ from dnd5e_engine.evaluation_ruleset import (
     verify_ruleset,
 )
 from dnd5e_engine.evaluation_saves import save_geometry_need
-from dnd5e_engine.evaluation_shield import plain_shield, shield_support_failure
+from dnd5e_engine.evaluation_shield import (
+    has_shield,
+    plain_shield,
+    shield_graph,
+    shield_support_failure,
+)
+from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
 from dnd5e_engine.evaluation_speed_effects import (
     has_speed_effects,
     speed_cast_support_failure,
@@ -1362,8 +1368,8 @@ def _turn_phase_payloads(events, actor_id, serial):
     return payloads, endings
 
 
-def _burning_pass_changes(request, result, plain, target_id, source_id):
-    """Bind the reviewed start damage and any follow-up TurnEnd to one Pass."""
+def _burning_pass_changes(request, result, plain, target_id, source_id, loader):
+    """Bind ordered start damage, optional Shield expiry and follow-up TurnEnd."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     events = result.proposed_events
@@ -1387,6 +1393,31 @@ def _burning_pass_changes(request, result, plain, target_id, source_id):
         request, result, entrant, source_id=BURNING_DAMAGE_SOURCE, is_crit=False, actor_id=source_id
     )
     packet = phases.pop(starts[0])
+    shield_adopted = ()
+    shield_operations = ()
+    shield_preceding = ()
+    if has_shield(plain):
+        if shield_support_failure(plain, loader, turn=True) is not None:
+            _invalid("Burning requires the complete bound Shield graph")
+        graph = shield_graph(plain)
+        if graph is None or graph.expiry_owner_id != target_id:
+            _invalid("Burning and Shield require the same TurnStart owner")
+        burning_effect = next(e for e in snapshot.effect_states if e.id == BURNING_EFFECT_ID)
+        shield_first = snapshot.effect_states.index(graph.effect) < snapshot.effect_states.index(
+            burning_effect
+        )
+        expiry = [event for event in packet if event.type == "effect_expired"]
+        if len(expiry) != 1:
+            _invalid("Shield requires exactly one ordered TurnStart expiry")
+        expiry_at = packet.index(expiry[0])
+        preceding = tuple(packet[:expiry_at])
+        if shield_first != (expiry_at == 0):
+            _invalid("TurnStart effects differ from the authoritative effect order")
+        if not shield_first and (not preceding or preceding[0].type != "damage_applied"):
+            _invalid("Burning must resolve before Shield in the authoritative order")
+        shield_preceding = preceding
+        shield_operations = (ShieldStateTransition,)
+        packet = tuple(event for event in packet if event is not expiry[0])
     if not packet or packet[0].type != "damage_applied" or packet[0].damage_type != "fire":
         _invalid("Burning damage evidence must begin at the target's TurnStart")
     dead = damage_ops.get(delta.DeathLedgerUpdate)
@@ -1422,7 +1453,7 @@ def _burning_pass_changes(request, result, plain, target_id, source_id):
     adopted = ()
     conditions = {}
     movement = None
-    if plain.effect_states:
+    if plain.effect_states and not shield_operations:
         adopted, conditions, phase, expiry, target, effects = lethargy_pass_expiry(
             plain, result, endings
         )
@@ -1468,23 +1499,40 @@ def _burning_pass_changes(request, result, plain, target_id, source_id):
     starters = _turn_intent_scope(
         request,
         result,
-        effect_operations=(*DAMAGE_OPERATIONS, delta.ConditionsUpdate, *operations),
+        effect_operations=(
+            *DAMAGE_OPERATIONS,
+            delta.ConditionsUpdate,
+            *operations,
+            *shield_operations,
+        ),
         condition_changes=conditions,
         effect_movement=movement,
         skipped_actor=skipped,
         newly_dead=newly_dead,
         start_damage=True,
     )
+    if shield_operations:
+        plain_request = request.model_copy(update={"state_snapshot": plain})
+        shield_adopted, _ = shield_changes(
+            plain_request,
+            result,
+            lambda combat, actor, turn, events: _turn_handoff(
+                combat, actor, turn, [event for event in events if event.type in _TURN_EVENTS]
+            ),
+            preceding_start_events=shield_preceding,
+            verified_followup_handoff=knockout,
+        )
     return (
         *delta_changes(
             request,
             result,
-            effect_operations=operations,
+            effect_operations=(*operations, *shield_operations),
             effect_targets=tuple(conditions),
             turn_damage=(source_id, target_id),
             turn_budget_actors=starters,
         ),
         *adopted,
+        *shield_adopted,
     )
 
 
@@ -1924,7 +1972,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         except ValueError as exc:
             raise StateMachineError("invalid_rule_result", str(exc)) from exc
         ((target, source),) = sources.items()
-        return result, _burning_pass_changes(request, result, plain, target, source)
+        return result, _burning_pass_changes(request, result, plain, target, source, loader)
     if (
         request.operation_kind == "combat.intent"
         and request.payload.intent_type == "pass"
@@ -2684,6 +2732,27 @@ class RulesAdapter:
                     and shield_support_failure(snapshot, self.loader, turn=True) is None
                 ):
                     return None
+                if (
+                    payload == basic
+                    and payload.source_id in (None, actor_id)
+                    and snapshot.snapshot_schema_version == "engine-snapshot/20"
+                    and combat.active_reaction_responses
+                    and not combat.pending_reactions
+                    and any(e.id == BURNING_EFFECT_ID for e in snapshot.effect_states)
+                ):
+                    try:
+                        without_burning, sources = burning_turn_input(snapshot, self.loader)
+                    except ValueError:
+                        pass
+                    else:
+                        graph = (
+                            shield_graph(without_burning)
+                            if shield_support_failure(without_burning, self.loader, turn=True)
+                            is None
+                            else None
+                        )
+                        if graph is not None and graph.expiry_owner_id in sources:
+                            return None
                 if (
                     payload == basic
                     and payload.source_id in (None, actor_id)

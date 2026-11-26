@@ -8,6 +8,7 @@ from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_shield import shield_graph, shield_source_id
 from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
 from dnd5e_engine.reaction_effect_rules import retained_reaction_response, shield_effect
+from dnd5e_engine.turn_rules import next_turn_index
 
 from .errors import StateMachineError
 
@@ -91,8 +92,10 @@ def _owner_died(owner, operations, events):
     return True
 
 
-def _verify_owner_turn_start(request, operations, events, start, turn_handoff):
-    """Require the exact legal initiative transition before consuming Shield's clock."""
+def _verify_owner_turn_start(
+    request, operations, events, start, turn_handoff, *, verified_followup_handoff=False
+):
+    """Require the owner's first legal entry; the caller verifies any later knockout handoff."""
     combat = request.state_snapshot.combat_state
     turns = [op for op in operations if type(op) is delta.TurnUpdate]
     if len(turns) != 1:
@@ -112,12 +115,24 @@ def _verify_owner_turn_start(request, operations, events, start, turn_handoff):
     if not dead_before_handoff <= newly_recorded:
         _invalid("Shield expiry uses an unrecorded death in initiative")
     handoff_input = combat.model_copy(update={"dead_ids": combat.dead_ids | dead_before_handoff})
-    if turn_handoff(handoff_input, request.actor_id, turns[0], events) != start.actor_id:
+    incoming = next_turn_index(
+        handoff_input.initiative_ids,
+        handoff_input.dead_ids,
+        handoff_input.current_turn_index + 1,
+    )
+    if incoming is None or handoff_input.initiative_ids[incoming[0]] != start.actor_id:
+        _invalid("Shield expiry must match the verified incoming turn")
+    if (
+        not verified_followup_handoff
+        and turn_handoff(handoff_input, request.actor_id, turns[0], events) != start.actor_id
+    ):
         _invalid("Shield expiry must match the verified incoming turn")
 
 
-def shield_changes(request, result, turn_handoff):
-    """Return guarded adoption edits and the owner whose Shield survives this result."""
+def shield_changes(
+    request, result, turn_handoff, *, preceding_start_events=(), verified_followup_handoff=False
+):
+    """Guard Shield's graph and its exact position after reviewed start events."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     old = shield_graph(snapshot)
@@ -223,9 +238,19 @@ def shield_changes(request, result, turn_handoff):
             and event.phase == "turn_start"
             and event.actor_id == owner
         )
-        if events.index(expired[0]) != events.index(start) + 1:
-            _invalid("Shield expiry must immediately follow the owner's turn start")
-        _verify_owner_turn_start(request, operations, events, start, turn_handoff)
+        start_index, expiry_index = events.index(start), events.index(expired[0])
+        if expiry_index != start_index + 1 + len(preceding_start_events) or tuple(
+            events[start_index + 1 : expiry_index]
+        ) != tuple(preceding_start_events):
+            _invalid("Shield expiry differs from the verified preceding TurnStart effects")
+        _verify_owner_turn_start(
+            request,
+            operations,
+            events,
+            start,
+            turn_handoff,
+            verified_followup_handoff=verified_followup_handoff,
+        )
     elif owner in starts:
         _invalid("Shield removal lacks its TurnStart expiry evidence")
     died = _owner_died(owner, operations, events)

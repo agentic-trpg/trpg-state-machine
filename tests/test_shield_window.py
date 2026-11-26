@@ -5,24 +5,33 @@ from dataclasses import asdict, replace
 
 import pytest
 from dnd5e_engine.activities import attack as attack_activity
+from dnd5e_engine.activities.effects import passive_effect_to_active_effect
+from dnd5e_engine.evaluation_burning import burning_turn_input
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_shield import shield_graph, shield_source_id
 from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
+from dnd5e_engine.reaction_effect_rules import shield_effect
+from dnd5e_srd_data import BundledAssetLoader
 from dnd_support import initialize, pass_turn
 from item_support import NPC, item_data
+from test_combat_turn_start_effect import receipt_events
+from test_dnd_ledger_scope import stored_state
 from test_npc_evaluation_tasks import create_task
 from test_timed_spell_cast import OTHER_ENEMY, cast_command, first_level_balance, move_command
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
 from trpg_state_machine import (
     ChoiceRespondOperationPayload,
+    StateMachine,
     StateMachineError,
     TypedCommand,
     shield_window,
 )
 from trpg_state_machine.npc_results import NPCCombatIntent, NPCEvaluationResult
 from trpg_state_machine.perception import NPCContext
+from trpg_state_machine.shield_adoption import shield_changes
 
 LATER_NPC = "npc.later"
 FALLEN_NPC = "npc.fallen"
@@ -328,6 +337,164 @@ def _shield_answer(attack, pending, option="accept"):
         ChoiceRespondOperationPayload(pending.pending_choice.pending_operation_id, option),
         pending.world_version,
     )
+
+
+@pytest.mark.parametrize("burning_first", [True, False])
+@pytest.mark.parametrize("starting_hp", [80, 1])
+def test_public_pass_settles_shield_and_burning_in_persisted_order(
+    timed_spell_world, tmp_path, monkeypatch, burning_first, starting_hp
+):
+    """The Effects owner's fixed order controls two consequences at one TurnStart."""
+    item = BundledAssetLoader().get_item("alchemists-fire")
+    filename = f"shield-burning-{burning_first}-{starting_hp}.sqlite"
+    session = _prepare(
+        timed_spell_world,
+        seed=3,
+        immediate_expiry=True,
+        hp=(starting_hp, 100),
+        additional_items=(item,),
+        database=filename,
+    )
+    sm, sid, package, context = session
+    with sm:
+        assert initialize(sm, sid, package, context).status == "committed"
+        owner = cast_command(session).actor_id
+        shield = effect_state(shield_effect(BundledAssetLoader().get_spell("shield"), owner))
+        active = passive_effect_to_active_effect(
+            item.passive_effects[0], target_id=owner, caster_id=NPC
+        )
+        burning = effect_state(active.model_copy(update={"origin": f"item:alchemists-fire:{NPC}"}))
+        with sm._transaction(write=True):
+            if burning_first:
+                sm._characters.effects.add_effect(sid, burning.model_dump(mode="json"))
+                sm._characters.effects.add_effect(
+                    sid, shield.model_dump(mode="json"), conditions=[]
+                )
+            else:
+                sm._characters.effects.add_effect(
+                    sid, shield.model_dump(mode="json"), conditions=[]
+                )
+                sm._characters.effects.add_effect(sid, burning.model_dump(mode="json"))
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        assert before.effect_states == ((burning, shield) if burning_first else (shield, burning))
+        without_burning, _ = burning_turn_input(before, sm._rules.loader)
+        assert shield_graph(without_burning).effect == shield
+        assert before.combat_state.reaction_effects_pending_expiry == {
+            owner: [(shield.target_id, shield.id, shield.origin)]
+        }
+        assert (
+            next(a for a in before.character_states if a.entity_id == owner).hp_current
+            == starting_hp
+        )
+        rng_before = sm.read_rng_context(sid, package, context=context)
+        tick_before = sm.world_time.read(sid, package, context=context).game_tick
+        saved = stored_state(tmp_path / filename)
+        command = TypedCommand(
+            sid,
+            f"pass-shield-burning-{burning_first}-{starting_hp}",
+            NPC,
+            "combat.intent",
+            CombatIntentPayload(intent_type="pass"),
+            before.world_version,
+        )
+        evaluate = sm._rules._evaluate_dnd
+        proposals = []
+        requests = []
+
+        async def observe(request):
+            requests.append(request)
+            result = await evaluate(request)
+            proposals.append(result)
+            return result
+
+        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        stage_outcome = sm._session_runtime.stage_outcome
+
+        def fail_after_staging(*args, **kwargs):
+            stage_outcome(*args, **kwargs)
+            raise RuntimeError("injected late Shield-Burning failure")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(sm._session_runtime, "stage_outcome", fail_after_staging)
+            with pytest.raises(RuntimeError, match="injected late Shield-Burning failure"):
+                sm.submit_command(command, package, context=context)
+        assert proposals[0].status == "accepted", proposals[0].error
+        assert stored_state(tmp_path / filename) == saved
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
+        assert sm.world_time.read(sid, package, context=context).game_tick == tick_before
+
+        receipt = sm.submit_command(command, package, context=context)
+        events = receipt_events(sm, sid, package, context, receipt)
+        assert proposals == [proposals[0], proposals[0]]
+        assert requests == [requests[0], requests[0]]
+        assert events == [e.model_dump(mode="json") for e in proposals[0].proposed_events]
+        start = next(
+            i
+            for i, e in enumerate(events)
+            if e["type"] == "turn_phase" and e["phase"] == "turn_start" and e["actor_id"] == owner
+        )
+        damage = next(i for i, e in enumerate(events) if e["type"] == "damage_applied")
+        expiry = next(i for i, e in enumerate(events) if e["type"] == "effect_expired")
+        assert (start < damage < expiry) if burning_first else (start < expiry < damage)
+        assert events[expiry]["effect_id"] == shield.id
+        assert (events[expiry]["target_id"], events[expiry]["origin"]) == (
+            shield.target_id,
+            shield.origin,
+        )
+        assert events[damage]["damage_type"] == "fire"
+        roll = rng_before.state.restore()
+        assert events[damage]["amount"] == roll.randint(1, 4)
+        rng_after = sm.read_rng_context(sid, package, context=context)
+        assert rng_after.version == rng_before.version + 1
+        assert rng_after.state == RNGState.capture(roll)
+        after = sm.read_combat_snapshot(sid, package, context=context)
+        assert after.effect_states == (burning,)
+        assert not after.combat_state.conditions_by_effect
+        assert not after.combat_state.active_reaction_responses
+        assert not after.combat_state.reaction_effects_pending_expiry
+        assert next(a for a in after.character_states if a.entity_id == owner).hp_current == max(
+            0, starting_hp - events[damage]["amount"]
+        )
+        assert sm.world_time.read(sid, package, context=context).game_tick == tick_before
+        assert after.combat_state.turn_serial == before.combat_state.turn_serial + (
+            2 if starting_hp == 1 else 1
+        )
+        if starting_hp == 1:
+            assert any(
+                e["type"] == "condition_applied" and e["condition"] == "unconscious" for e in events
+            )
+            assert any(
+                e["type"] == "turn_phase" and e["phase"] == "turn_end" and e["actor_id"] == owner
+                for e in events
+            )
+            assert not any(e["type"] == "death_save_rolled" for e in events)
+        committed = stored_state(tmp_path / filename)
+        assert sm.submit_command(command, package, context=context) == receipt
+        assert stored_state(tmp_path / filename) == committed
+        if starting_hp == 80 and burning_first:
+            forged = list(proposals[0].proposed_events)
+            expiry_index = next(i for i, e in enumerate(forged) if e.type == "effect_expired")
+            expiry_event = forged.pop(expiry_index)
+            start_index = next(
+                i
+                for i, e in enumerate(forged)
+                if e.type == "turn_phase" and e.phase == "turn_start" and e.actor_id == owner
+            )
+            forged.insert(start_index, expiry_event)
+            plain, _ = burning_turn_input(requests[0].state_snapshot, sm._rules.loader)
+            forged_result = proposals[0].model_copy(update={"proposed_events": tuple(forged)})
+            with pytest.raises(StateMachineError) as malformed:
+                shield_changes(
+                    requests[0].model_copy(update={"state_snapshot": plain}),
+                    forged_result,
+                    lambda *_: owner,
+                )
+            assert malformed.value.code == "invalid_rule_result"
+    with StateMachine(tmp_path / filename, dnd_loader=sm._rules.loader) as reopened:
+        assert reopened.read_combat_snapshot(sid, package, context=context) == after
+        assert reopened.read_rng_context(sid, package, context=context) == rng_after
+        assert reopened.submit_command(command, package, context=context) == receipt
 
 
 def test_retained_shield_leaves_attackers_movement_available(timed_spell_world):
