@@ -369,10 +369,13 @@ def test_public_frightened_attack_uses_exact_source_sight(
                 )
         command = attack(sm, sid, package, context)
         before_rng = sm.read_rng_context(sid, package, context=context)
+        before_combat = sm.read_combat_snapshot(sid, package, context=context)
         receipt = sm.submit_command(command, package, context=context)
         assert sight_reads == (
             [] if visible is False else [(actor, (source if visible else "npc.missing_source",))]
         )
+        if visible is not True:
+            assert sm.read_combat_snapshot(sid, package, context=context) == before_combat
         if visible is False:
             # The public ordinary-attack profile still rejects Invisible on a
             # combatant before resolving this otherwise known false sight pair.
