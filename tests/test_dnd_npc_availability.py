@@ -410,6 +410,11 @@ def test_pc_and_npc_share_real_attack_commit_and_replay(tmp_path, package_data, 
     if action == "light-crossbow":
         # The adjacent PC needs an actual World position for the Bandit's sight fact.
         package_data = spatial_data(package_data)
+        package_data["scenes"][0]["objects"] = [
+            obj
+            for obj in package_data["scenes"][0]["objects"]
+            if obj["object_id"] not in {"object.crate", "object.stool"}
+        ]
         package_data["pc_templates"][0]["initial_cell"] = "0,0"
         package_data["actors"][0]["initial_cell"] = "1,0"
 
