@@ -105,6 +105,182 @@ def test_stat_block_ranged_attack_observes_nearby_enemy(tmp_path, package_data, 
         assert legacy["advantage"] == attacks[0]["advantage"]
 
 
+@pytest.mark.parametrize("distance_ft", [80, 85, 320, 325])
+def test_npc_crossbow_two_band_preview_submit_and_replay(
+    tmp_path, package_data, context, monkeypatch, distance_ft
+):
+    """A stat-block crossbow uses its typed embedded item's long band."""
+    import test_dnd_runtime
+    from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
+    from dnd_support import loader as base_loader
+
+    bundled = BundledAssetLoader()
+    base = base_loader()
+    assets = MemoryAssetLoader(
+        items=[base.get_weapon(WEAPON), bundled.get_weapon("light-crossbow")],
+        monsters=[bundled.get_monster("bandit")],
+    )
+    monkeypatch.setattr(test_dnd_runtime, "loader", lambda: assets)
+
+    def place_target(foundation):
+        snapshot = foundation["snapshot"]
+        snapshot["snapshot_schema_version"] = "engine-snapshot/20"
+        for actor in snapshot["character_states"]:
+            actor.pop("spells_known", None)
+            if actor["entity_id"] == "pc_template.observer":
+                actor["held_weapon_instance_id"] = "inventory.lantern_blade"
+        snapshot["scene_state"]["grid"]["width"] = 70
+        snapshot["combat_state"]["actor_zone"].update(
+            {NPC: "0,0", "pc_template.observer": f"{distance_ft // 5},0"}
+        )
+        snapshot["combat_state"].update(
+            current_turn_index=1, turn_serial=2, monster_turn_start_done=[2, NPC]
+        )
+
+    sm, sid, package, _ = setup(tmp_path, package_data, context, place_target)
+    privileged = replace(context, can_preview_attack_mechanics=True)
+    with sm:
+        command = npc_command(sm, sid, package, context, action="light-crossbow")
+        before = authority(sm, sid)
+        before_rng = sm.read_rng_context(sid, package, context=context)
+        before_snapshot = sm.read_combat_snapshot(sid, package, context=context)
+        preview = sm.query_action_availability(
+            sid, NPC, command.payload, package, context=privileged
+        )
+        assert authority(sm, sid) == before
+        assert sm.read_rng_context(sid, package, context=context) == before_rng
+        receipt = sm.submit_command(command, package, context=context)
+        if distance_ft > 320:
+            assert preview.status == "unavailable"
+            assert receipt.status == "rejected"
+            assert receipt.error_code == "out_of_range"
+            assert sm.read_combat_snapshot(sid, package, context=context) == before_snapshot
+            assert sm.read_rng_context(sid, package, context=context) == before_rng
+            assert (
+                sm.get_command_rolls(sid, command.command_id, package, context=context)["rolls"]
+                == []
+            )
+        else:
+            expected_mode = "normal" if distance_ft <= 80 else "disadvantage"
+            assert preview.status == "available"
+            assert preview.hit_preview.status == "known"
+            assert preview.hit_preview.mode == expected_mode
+            assert ("range:long" in preview.hit_preview.disadvantage_reasons) == (distance_ft > 80)
+            assert receipt.status == "committed", receipt
+            (roll,) = sm.get_command_rolls(sid, command.command_id, package, context=context)[
+                "rolls"
+            ]
+            assert roll["advantage"] == expected_mode
+            assert ("range:long" in roll["disadvantage_sources"]) == (distance_ft > 80)
+            expected_rng = before_rng.state.restore()
+            faces = [expected_rng.randint(1, 20) for _ in range(1 if distance_ft <= 80 else 2)]
+            assert roll["roll_detail"]["d20"]["faces"] == faces
+            assert roll["roll_detail"]["d20"]["kept_index"] == (
+                faces.index(min(faces)) if distance_ft > 80 else 0
+            )
+            saved = authority(sm, sid)
+            assert sm.submit_command(command, package, context=context) == receipt
+            assert authority(sm, sid) == saved
+    with StateMachine(tmp_path / "dnd.db", dnd_loader=assets) as reopened:
+        assert reopened.submit_command(command, package, context=context) == receipt
+
+
+@pytest.mark.parametrize(
+    "weapon_slug,distance_ft,expected_status,expected_mode",
+    [
+        ("item.training_bow", 85, "committed", "disadvantage"),
+        ("item.training_bow", 325, "rejected", None),
+        (WEAPON, 5, "committed", "normal"),
+        (WEAPON, 10, "rejected", None),
+    ],
+)
+def test_held_weapon_range_and_single_range_contrast(
+    tmp_path,
+    package_data,
+    context,
+    monkeypatch,
+    weapon_slug,
+    distance_ft,
+    expected_status,
+    expected_mode,
+):
+    """Held two-band weapons retain their own resolver and single-range reach stays fixed."""
+    import test_dnd_runtime
+    from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
+    from dnd5e_srd_data.schema.common import Range
+    from dnd_support import loader as base_loader
+
+    bundled = BundledAssetLoader()
+    base = base_loader()
+    training_bow = base.get_weapon(WEAPON).model_copy(
+        update={
+            "slug": "item.training_bow",
+            "weapon_category": "simple_ranged",
+            "range": Range(kind="ranged", value=80, long=320, units="ft"),
+        }
+    )
+    assets = MemoryAssetLoader(
+        items=[base.get_weapon(WEAPON), training_bow],
+        monsters=[bundled.get_monster("bandit")],
+    )
+    monkeypatch.setattr(test_dnd_runtime, "loader", lambda: assets)
+
+    def equip_and_place(foundation):
+        snapshot = foundation["snapshot"]
+        snapshot["scene_state"]["grid"]["width"] = 70
+        snapshot["combat_state"]["actor_zone"].update(
+            {NPC: "0,0", "pc_template.observer": f"{distance_ft // 5},0"}
+        )
+        snapshot["combat_state"].update(
+            current_turn_index=1, turn_serial=2, monster_turn_start_done=[2, NPC]
+        )
+        npc = snapshot["character_states"][1]
+        npc.update(
+            carried_item_slugs=[weapon_slug],
+            weapon_in_hands=weapon_slug,
+            weapon_grip="one_handed",
+        )
+        snapshot["inventory_state"]["entries"].append(
+            {
+                "instance_id": "inventory.npc.weapon",
+                "owner_id": NPC,
+                "item_slug": weapon_slug,
+                "quantity": 1,
+                "charges_remaining_per_unit": 0,
+                "accessible": True,
+            }
+        )
+
+    sm, sid, package, _ = setup(tmp_path, package_data, context, equip_and_place)
+    with sm:
+        session = sm.read_session(sid, package, context=context)
+        payload = CombatIntentPayload(
+            intent_type="attack",
+            source_id=NPC,
+            weapon_id=weapon_slug,
+            target_id=session.pc_actor_id,
+        )
+        command = TypedCommand(
+            sid, "held.range", NPC, "combat.intent", payload, session.world_version
+        )
+        before_rng = sm.read_rng_context(sid, package, context=context)
+        query = sm.query_action_availability(sid, NPC, payload, package, context=context)
+        assert query.status == ("available" if expected_status == "committed" else "unavailable"), (
+            query.status,
+            query.reason.code,
+        )
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == expected_status, receipt
+        if expected_mode is None:
+            assert sm.read_rng_context(sid, package, context=context) == before_rng
+        else:
+            (roll,) = sm.get_command_rolls(sid, command.command_id, package, context=context)[
+                "rolls"
+            ]
+            assert roll["advantage"] == expected_mode
+            assert ("range:long" in roll["disadvantage_sources"]) == (distance_ft == 85)
+
+
 @pytest.mark.parametrize("action", [None, "scimitar", "light-crossbow"])
 def test_pc_and_npc_share_real_attack_commit_and_replay(tmp_path, package_data, context, action):
     def equip_weapon(foundation):
