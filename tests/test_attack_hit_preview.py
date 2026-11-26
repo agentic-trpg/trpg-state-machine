@@ -17,12 +17,13 @@ from trpg_state_machine.package import _validate
 
 
 @pytest.mark.parametrize(
-    "target_prone,target_dodging,expected_mode,expected_fraction,advantage,disadvantage",
+    "target_prone,target_dodging,heavy_weapon,expected_mode,expected_fraction,advantage,disadvantage",
     [
-        (False, False, "normal", (3, 5), (), ()),
-        (True, False, "advantage", (21, 25), ("target:Prone",), ()),
-        (False, True, "disadvantage", (9, 25), (), ("dodge",)),
-        (True, True, "normal", (3, 5), ("target:Prone",), ("dodge",)),
+        (False, False, False, "normal", (3, 5), (), ()),
+        (True, False, False, "advantage", (21, 25), ("target:Prone",), ()),
+        (False, True, False, "disadvantage", (9, 25), (), ("dodge",)),
+        (True, True, False, "normal", (3, 5), ("target:Prone",), ("dodge",)),
+        (False, False, True, "disadvantage", (4, 25), (), ("weapon:Heavy",)),
     ],
 )
 def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
@@ -30,6 +31,7 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
     context,
     target_prone,
     target_dodging,
+    heavy_weapon,
     expected_mode,
     expected_fraction,
     advantage,
@@ -39,11 +41,18 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
     old_loader = item_loader()
     canonical = get_default_ruleset()
     loader = MemoryAssetLoader(
-        items=[old_loader.get_item(slug) for slug in old_loader.list_slugs("items")],
+        items=[old_loader.get_item(slug) for slug in old_loader.list_slugs("items")]
+        + ([canonical.get_item("greatsword")] if heavy_weapon else []),
         monsters=[old_loader.get_monster(slug) for slug in old_loader.list_slugs("monsters")],
         conditions=[canonical.get_condition("prone")],
     )
     data["manifest"]["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+    if heavy_weapon:
+        next(transfer for transfer in data["item_transfers"] if transfer["instance_id"] == DAGGER)[
+            "item_slug"
+        ] = "greatsword"
+        inventory = data["pc_templates"][0]["character"]["inventory"]
+        inventory[inventory.index("rapier")] = "greatsword"
     for foundation in data["rule_bindings"].values():
         target = next(
             actor
@@ -52,6 +61,24 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
         )
         target["ac"] = 15
         target["dodging"] = target_dodging
+        if heavy_weapon:
+            attacker = foundation["snapshot"]["character_states"][0]
+            attacker.update(
+                strength=10,
+                weapon_in_hands="greatsword",
+                weapon_grip="two_handed",
+                shield_equipped=False,
+                equipped_shield_instance_id=None,
+                other_hand_occupied=False,
+            )
+            attacker["carried_item_slugs"][attacker["carried_item_slugs"].index("rapier")] = (
+                "greatsword"
+            )
+            next(
+                item
+                for item in foundation["snapshot"]["inventory_state"]["entries"]
+                if item["instance_id"] == DAGGER
+            )["item_slug"] = "greatsword"
     package = _validate(data)
     with StateMachine(tmp_path / "combat.db", dnd_loader=loader) as sm:
         sid = create(sm, package, context)
@@ -85,11 +112,12 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
             source_id=actor,
             target_id="npc.caretaker",
             weapon_instance_id=DAGGER,
+            two_handed=heavy_weapon,
         )
         before_rows = authority(sm)
         before_rng = sm.read_rng_context(sid, package, context=context)
         hidden = sm.query_action_availability(sid, actor, payload, package, context=context)
-        assert hidden.status == "available"
+        assert hidden.status == "available", hidden.reason
         assert hidden.hit_preview.status == "unknown"
         with pytest.raises(StateMachineError):
             sm.query_action_availability(
@@ -129,6 +157,18 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
         assert attack["advantage"] == visible.hit_preview.mode
         assert tuple(attack["advantage_sources"]) == visible.hit_preview.advantage_reasons
         assert tuple(attack["disadvantage_sources"]) == visible.hit_preview.disadvantage_reasons
+        if heavy_weapon:
+            (reported,) = sm.get_command_rolls(sid, command.command_id, package, context=context)[
+                "rolls"
+            ]
+            expected_rng = before_rng.state.restore()
+            faces = [expected_rng.randint(1, 20) for _ in range(2)]
+            assert attack["roll_detail"]["d20"]["faces"] == faces
+            assert attack["natural"] == min(faces)
+            assert reported["disadvantage_sources"] == ["weapon:Heavy"]
+            assert reported["sources"] == ["trait"]
+            assert reported["roll_detail"] == attack["roll_detail"]
+            assert sm.submit_command(command, package, context=context) == receipt
         no_budget = sm.query_action_availability(sid, actor, payload, package, context=privileged)
         assert no_budget.status == "unavailable"
         assert no_budget.hit_preview.status == "unknown"

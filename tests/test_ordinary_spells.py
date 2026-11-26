@@ -6,7 +6,17 @@ import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.outcome import DeathRecord
 from test_combat_closure import close_command
-from test_cure_wounds import BYSTANDER, NPC, SLOT, SOURCE, actor, cast_command, cure_world, pool
+from test_cure_wounds import (
+    BYSTANDER,
+    NPC,
+    SLOT,
+    SOURCE,
+    actor,
+    cast_command,
+    cure_world,
+    pass_command,
+    pool,
+)
 from test_dnd_runtime import authority
 
 from trpg_state_machine import StateMachine, StateMachineError
@@ -25,6 +35,74 @@ def damage_command(sm, sid, package, context, *, key, spell_id="sacred-flame", s
             spell_source_id=SOURCE,
         ),
     )
+
+
+def test_public_dodge_save_reason_expires_after_target_turn(tmp_path, context):
+    """A real Dodge action names its save reason until the dodger's next turn."""
+
+    def npc_first(data, loader):
+        combat = data["rule_bindings"]["combat_foundation"]["snapshot"]["combat_state"]
+        combat.update(current_turn_index=1, turn_serial=2, monster_turn_start_done=[2, NPC])
+        # Dodge is admitted for this authored NPC without stat-block movement.
+        combat["monster_slug_by_entity"].pop(NPC, None)
+
+    sm, sid, package, _, _ = cure_world(
+        tmp_path,
+        context,
+        extra_spells=("sacred-flame",),
+        target_hp=50,
+        configure=npc_first,
+    )
+    with sm:
+        dodge = pass_command(sm, sid, package, context, NPC, key="npc.dodge")
+        dodge = replace(dodge, payload=CombatIntentPayload(intent_type="dodge"))
+        dodge_receipt = sm.submit_command(dodge, package, context=context)
+        assert dodge_receipt.status == "committed", dodge_receipt
+        assert (
+            sm.submit_command(
+                pass_command(sm, sid, package, context, NPC, key="npc.pass"),
+                package,
+                context=context,
+            ).status
+            == "committed"
+        )
+        cast = damage_command(sm, sid, package, context, key="flame.dodge")
+        assert sm.submit_command(cast, package, context=context).status == "committed"
+        (roll,) = sm.get_command_rolls(sid, cast.command_id, package, context=context)["rolls"]
+        assert roll["advantage"] == "advantage"
+        assert roll["advantage_sources"] == ["dodge"]
+        assert roll["sources"] == ["condition:target"]
+        assert roll["disadvantage_sources"] == []
+        assert roll["natural"] is not None
+        assert sm.submit_command(cast, package, context=context).status == "committed"
+        assert sm.get_command_rolls(sid, cast.command_id, package, context=context)["rolls"] == [
+            roll
+        ]
+        pc = sm.read_session(sid, package, context=context).pc_actor_id
+        assert (
+            sm.submit_command(
+                pass_command(sm, sid, package, context, pc, key="pc.pass"),
+                package,
+                context=context,
+            ).status
+            == "committed"
+        )
+        assert (
+            sm.submit_command(
+                pass_command(sm, sid, package, context, NPC, key="npc.next.pass"),
+                package,
+                context=context,
+            ).status
+            == "committed"
+        )
+        later = damage_command(sm, sid, package, context, key="flame.expired")
+        assert sm.submit_command(later, package, context=context).status == "committed"
+        (later_roll,) = sm.get_command_rolls(sid, later.command_id, package, context=context)[
+            "rolls"
+        ]
+        assert later_roll["advantage"] == "normal"
+        assert later_roll["advantage_sources"] == []
+        assert later_roll["disadvantage_sources"] == []
 
 
 def observe_evaluation(sm, monkeypatch):
