@@ -9,10 +9,12 @@ from dnd5e_engine.damage_rules import damage_balances, with_event_condition
 from dnd5e_engine.death_saves import DeathSaveState
 from dnd5e_engine.evaluation import evaluate
 from dnd5e_engine.evaluation_actor import combatant
+from dnd5e_engine.evaluation_attack import attack_fact_needs
 from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     ActionAvailabilityResult,
     AttackHitPreview,
+    availability_attack_fact_needs,
     query_action_availability,
 )
 from dnd5e_engine.evaluation_burning import (
@@ -2116,15 +2118,39 @@ class RulesAdapter:
 
     def check_sight_facts(self, sid, actor_id, needs, package):
         """Read only the declared pairs and preserve unknown as an absent fact."""
-        if not needs:
-            return ()
-        visibility = read_creature_sight(
-            self.world, sid, actor_id, (need.source_id for need in needs), package
-        )
+        if any(need.observer_id != actor_id for need in needs):
+            raise StateMachineError("invalid_rule_request", "Check sight observer differs")
+        return self.attack_sight_facts(sid, needs, package)
+
+    def with_attack_sight(self, request, package):
+        """Attach exact RE-declared directional sight for one admitted attack."""
+        try:
+            needs = attack_fact_needs(request, self.loader)
+        except RulesetBindingError as exc:
+            raise StateMachineError(
+                "ruleset_binding_mismatch", "Evaluator data/configuration differ"
+            ) from exc
+        facts = self.attack_sight_facts(request.session_id, needs, package)
+        if facts:
+            request = request.model_copy(update={"creature_sight_facts": facts})
+        return request
+
+    def attack_sight_facts(self, sid, needs, package):
+        """Read declared observer groups and omit unresolved pairs without coercion."""
+        by_observer = {}
+        for need in needs:
+            by_observer.setdefault(need.observer_id, []).append(need.source_id)
+        visible = {
+            (observer, source): value
+            for observer, sources in by_observer.items()
+            for source, value in read_creature_sight(
+                self.world, sid, observer, sources, package
+            ).items()
+        }
         return tuple(
-            CreatureSightFact(need=need, visible=visibility[need.source_id])
+            CreatureSightFact(need=need, visible=visible[(need.observer_id, need.source_id)])
             for need in needs
-            if need.source_id in visibility
+            if (need.observer_id, need.source_id) in visible
         )
 
     def _pinned_row(self, session_id, package):
@@ -3133,6 +3159,11 @@ class RulesAdapter:
                     reason=RuleError(code=capability, reason="Capability is not supported"),
                 )
             else:
+                if can_preview_attack_mechanics:
+                    needs = availability_attack_fact_needs(request, self.loader)
+                    facts = self.attack_sight_facts(session_id, needs, package)
+                    if facts:
+                        request = request.model_copy(update={"creature_sight_facts": facts})
                 result = query_action_availability(request, loader=self.loader)
         except RulesetBindingError as exc:
             raise StateMachineError(

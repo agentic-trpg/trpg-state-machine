@@ -1349,6 +1349,13 @@ class RuleExecution:
                 )
                 if payload.spell_id not in selected:
                     capability = "spell.source"
+            if (
+                capability is None
+                and request.operation_kind == "combat.intent"
+                and getattr(payload, "intent_type", None) == "attack"
+                and row["world_version"] == command.expected_world_version
+            ):
+                request = self.rules.with_attack_sight(request, package)
         spec = (
             OpenableCheckRequest(
                 schema_version="engine-openable/1",

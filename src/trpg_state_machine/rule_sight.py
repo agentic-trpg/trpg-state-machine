@@ -1,4 +1,4 @@
-"""Read exact current creature sight facts for trusted exploration rule preparation."""
+"""Read exact current creature sight facts for trusted check and combat preparation."""
 
 from .errors import StateMachineError
 from .grid import cell_in_bounds
@@ -9,7 +9,7 @@ from .visual_target_state import target_is_invisible
 
 
 def read_creature_sight(world, sid, observer_id, source_ids, package):
-    """Resolve supported sight relationships for an already authorized check observer.
+    """Resolve supported sight relationships for an already authorized rule observer.
 
     Omit unresolved sources, placements or sight profiles. The fixed facts may
     affect the rule roll and are never candidates for public target disclosure.

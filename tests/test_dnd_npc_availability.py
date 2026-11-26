@@ -1,12 +1,16 @@
 import sqlite3
+from copy import deepcopy
 from dataclasses import replace
 
 import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.types.conditions import ActiveCondition
 from dnd_support import NPC, WEAPON, pass_turn
+from spatial_support import spatial_data
 from test_dnd_runtime import attack, authority, setup
 
 from trpg_state_machine import SetSceneFlag, StateMachine, StateMachineError, TypedCommand
+from trpg_state_machine import rules_adapter as rules_adapter_module
 
 
 def npc_command(sm, sid, package, context, *, action="scimitar", key="attack.npc"):
@@ -30,7 +34,18 @@ def npc_command(sm, sid, package, context, *, action="scimitar", key="attack.npc
 def test_stat_block_ranged_attack_observes_nearby_enemy(tmp_path, package_data, context, adjacent):
     """A Bandit's crossbow suffers close-combat disadvantage only nearby."""
 
+    package_data = spatial_data(package_data)
+    package_data["scenes"][0]["objects"] = [
+        obj
+        for obj in package_data["scenes"][0]["objects"]
+        if obj["object_id"] not in {"object.crate", "object.stool"}
+    ]
+    package_data["actors"][0]["initial_cell"] = "0,0"
+    package_data["pc_templates"][0]["initial_cell"] = "1,0" if adjacent else "2,0"
+    scene_grid = deepcopy(package_data["scenes"][0]["grid"])
+
     def place_target(foundation):
+        foundation["snapshot"]["scene_state"]["grid"] = scene_grid
         foundation["snapshot"]["combat_state"]["actor_zone"].update(
             {NPC: "0,0", "pc_template.observer": "1,0" if adjacent else "2,0"}
         )
@@ -279,6 +294,103 @@ def test_held_weapon_range_and_single_range_contrast(
             ]
             assert roll["advantage"] == expected_mode
             assert ("range:long" in roll["disadvantage_sources"]) == (distance_ft == 85)
+
+
+@pytest.mark.parametrize("visible", [True, False, None])
+@pytest.mark.parametrize("remote_count", [0, 3])
+def test_public_frightened_attack_uses_exact_source_sight(
+    tmp_path, package_data, context, monkeypatch, visible, remote_count
+):
+    """The public attack reads a distinct fear source and rejects missing sight."""
+    data = spatial_data(package_data)
+    data["scenes"][0]["objects"] = [
+        obj
+        for obj in data["scenes"][0]["objects"]
+        if obj["object_id"] not in {"object.crate", "object.stool"}
+    ]
+    data["pc_templates"][0]["initial_cell"] = "0,0"
+    data["actors"][0]["initial_cell"] = "1,0"
+    source = "npc.fear_source"
+    bystander = deepcopy(data["actors"][0])
+    bystander.update(actor_id=source, initial_cell="2,0")
+    data["actors"].append(bystander)
+    data["scenes"][0]["actor_ids"].append(source)
+    for index in range(remote_count):
+        remote_id = f"npc.remote_{index}"
+        remote = deepcopy(data["actors"][1])
+        remote.update(actor_id=remote_id, initial_cell=f"0,{index}")
+        data["actors"].append(remote)
+        data["scenes"][1]["actor_ids"].append(remote_id)
+    scene_grid = deepcopy(data["scenes"][0]["grid"])
+
+    def place(foundation):
+        foundation["snapshot"]["scene_state"]["grid"] = scene_grid
+        snapshot = foundation["snapshot"]
+        combat = snapshot["combat_state"]
+        combat["actor_zone"].update({"pc_template.observer": "0,0", NPC: "1,0", source: "2,0"})
+        combat["initiative_ids"].append(source)
+        combat["encounter_ids"].append(source)
+        combat["movement_ledgers"][source] = deepcopy(combat["movement_ledgers"][NPC])
+        combat["monster_slug_by_entity"][source] = "bandit"
+        combat["xp_value_by_entity"][source] = 0
+        participant = deepcopy(snapshot["character_states"][1])
+        participant.update(entity_id=source, name="Fear source", initiative=0)
+        snapshot["character_states"].append(participant)
+
+    sm, sid, package, _ = setup(tmp_path, data, context, place)
+    with sm:
+        sight_reads = []
+        read_sight = rules_adapter_module.read_creature_sight
+
+        def record_sight(world, session_id, observer, source_ids, bound_package):
+            source_ids = tuple(source_ids)
+            sight_reads.append((observer, source_ids))
+            return read_sight(world, session_id, observer, source_ids, bound_package)
+
+        monkeypatch.setattr(rules_adapter_module, "read_creature_sight", record_sight)
+        actor = sm.read_session(sid, package, context=context).pc_actor_id
+        with sm._store.transaction(write=True):
+            sm._characters.add_condition(
+                sid,
+                actor,
+                ActiveCondition(
+                    condition="frightened",
+                    source_entity_id=source if visible is not None else "npc.missing_source",
+                    scope="combat",
+                ),
+            )
+            if visible is False:
+                sm._characters.add_condition(
+                    sid,
+                    source,
+                    ActiveCondition(
+                        condition="invisible", source_entity_id="implied:event", scope="session"
+                    ),
+                )
+        command = attack(sm, sid, package, context)
+        before_rng = sm.read_rng_context(sid, package, context=context)
+        receipt = sm.submit_command(command, package, context=context)
+        assert sight_reads == (
+            [] if visible is False else [(actor, (source if visible else "npc.missing_source",))]
+        )
+        if visible is False:
+            # The public ordinary-attack profile still rejects Invisible on a
+            # combatant before resolving this otherwise known false sight pair.
+            assert receipt.status == "rejected"
+            assert receipt.error_code == "snapshot.capability"
+            assert sm.read_rng_context(sid, package, context=context) == before_rng
+        elif visible is None:
+            assert receipt.status == "rejected"
+            assert receipt.error_code == "attack.sight"
+            assert sm.read_rng_context(sid, package, context=context) == before_rng
+        else:
+            assert receipt.status == "committed", receipt
+            (roll,) = sm.get_command_rolls(sid, command.command_id, package, context=context)[
+                "rolls"
+            ]
+            assert roll["advantage"] == "disadvantage"
+            assert "attacker:Frightened" in roll["disadvantage_sources"]
+            assert sm.submit_command(command, package, context=context) == receipt
 
 
 @pytest.mark.parametrize("action", [None, "scimitar", "light-crossbow"])
