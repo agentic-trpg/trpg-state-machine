@@ -9,6 +9,7 @@ from item_support import NPC
 from test_hold_effect_atomicity import _effect_counts
 from test_hold_effect_candidate import (
     SECOND_TARGET,
+    UNHELD_OPPONENT,
     hold_attack_command,
     hold_cast_command,
     hold_world,
@@ -138,14 +139,14 @@ def test_hold_two_targets_pass_keeps_other_member_and_ticks_on_caster_turn(
     with sm:
         cast = _cast(sm, sid, package, context, targets=targets)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        before = _pass_cast_turn(sm, sid, package, context, cast)
+        before = sm.read_combat_snapshot(sid, package, context=context)
         assert len(before.effect_states) == 2
         original_chain = before.combat_state.concentration_chain[cast.actor_id]
         assert tuple(identity[0] for identity in original_chain) == targets
         (retained,) = [identity for identity in original_chain if identity[0] == SECOND_TARGET]
         retained_index = targets.index(SECOND_TARGET)
         turn = pass_command(sid, before, "hold.pass.first")
-        assert turn.actor_id == NPC
+        assert turn.actor_id == cast.actor_id
         receipt = sm.submit_command(turn, package, context=context)
         assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
@@ -156,7 +157,10 @@ def test_hold_two_targets_pass_keeps_other_member_and_ticks_on_caster_turn(
         assert combat.conditions_by_effect == (
             before.combat_state.conditions_by_effect[retained_index],
         )
-        assert combat.effect_lifecycles == (before.combat_state.effect_lifecycles[retained_index],)
+        (updated,) = combat.effect_lifecycles
+        original = before.combat_state.effect_lifecycles[retained_index]
+        assert updated.identity == original.identity
+        assert updated.state == original.state.repeated(before.combat_state.turn_serial + 2)
         actors = {actor.entity_id: actor for actor in after.character_states}
         assert not actors[NPC].conditions and actors[SECOND_TARGET].conditions
         assert [
@@ -165,41 +169,28 @@ def test_hold_two_targets_pass_keeps_other_member_and_ticks_on_caster_turn(
             if event["type"] == "effect_expired"
         ] == [(NPC, "save_succeeded")]
         assert _effect_counts(sm, sid) == (1, 1)
-
-        turn = pass_command(sid, after, "hold.pass.second")
-        assert turn.actor_id == SECOND_TARGET
-        receipt = sm.submit_command(turn, package, context=context)
-        assert receipt.status == "committed", receipt
-        next_snapshot = sm.read_combat_snapshot(sid, package, context=context)
-        (clock,) = next_snapshot.combat_state.effect_lifecycles
-        assert clock.state.last_repeat_turn_serial == combat.turn_serial
-        assert next_snapshot.combat_state.concentration_rounds_remaining == {cast.actor_id: 9}
-
-        turn = pass_command(sid, next_snapshot, "hold.pass.caster")
-        assert turn.actor_id == cast.actor_id
-        receipt = sm.submit_command(turn, package, context=context)
-        assert receipt.status == "committed", receipt
-        final = sm.read_combat_snapshot(sid, package, context=context)
-        assert final.combat_state.concentration_rounds_remaining == {cast.actor_id: 8}
-        assert final.combat_state.concentration_chain == {cast.actor_id: [retained]}
-        assert final.resource_state == before.resource_state
-        assert len(before.effect_states) == 2
+        assert combat.initiative_ids[combat.current_turn_index] == cast.actor_id
+        assert [
+            event["actor_id"]
+            for event in _engine_events(sm, sid, package, context, receipt)
+            if event["type"] == "turn_ended"
+        ] == [cast.actor_id, NPC, SECOND_TARGET]
+        assert after.resource_state == before.resource_state
 
 
 def test_hold_two_target_caster_duration_expires_both_members(tmp_path, context, monkeypatch):
-    """The ninth caster TurnEnd expires the complete group after all repeat saves fail."""
+    """The tenth caster TurnEnd expires the complete group after all repeat saves fail."""
     sm, sid, package, _, _ = hold_world(tmp_path, context, seed=1332, two_targets=True)
     with sm:
         cast = _cast(sm, sid, package, context)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        snapshot = _pass_cast_turn(sm, sid, package, context, cast)
-        order = (NPC, SECOND_TARGET, cast.actor_id)
-        for serial in range(26):
-            rounds = 9 - serial // len(order)
+        snapshot = sm.read_combat_snapshot(sid, package, context=context)
+        for serial in range(9):
+            rounds = 10 - serial
             assert snapshot.combat_state.concentration_rounds_remaining == {cast.actor_id: rounds}
             assert len(snapshot.effect_states) == 2
             turn = pass_command(sid, snapshot, f"hold.duration.two.{serial}")
-            assert turn.actor_id == order[serial % len(order)]
+            assert turn.actor_id == cast.actor_id
             receipt = sm.submit_command(turn, package, context=context)
             assert receipt.status == "committed", receipt
             snapshot = sm.read_combat_snapshot(sid, package, context=context)
@@ -290,11 +281,11 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
     with sm:
         cast = _cast(sm, sid, package, context)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        before = _pass_cast_turn(sm, sid, package, context, cast)
+        before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
         committed_events = sm.read_events(sid, package, context=context)
         turn = pass_command(sid, before, "hold.pass.forged")
-        assert turn.actor_id == NPC
+        assert turn.actor_id == cast.actor_id
         _, other_effect = before.effect_states
         _, other_clock = before.combat_state.effect_lifecycles
         _, other_link = before.combat_state.conditions_by_effect
@@ -306,6 +297,13 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
             result = await evaluate(request)
             assert result.status == "accepted"
             operations = list(result.state_delta.operations)
+            operations = [
+                op
+                for op in operations
+                if not (
+                    type(op) is delta.EffectLifecycleUpdate and op.identity == other_clock.identity
+                )
+            ]
             (group,) = [op for op in operations if type(op) is delta.ConcentrationUpdate]
             assert group.chain == (other_clock.identity,)
             operations[operations.index(group)] = group.model_copy(
@@ -356,12 +354,20 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
                 )
             )
             events = list(result.proposed_events)
-            (save,) = [event for event in events if event.type == "save_rolled"]
+            save = next(
+                event for event in events if event.type == "save_rolled" and event.target_id == NPC
+            )
             (expiry,) = [event for event in events if event.type == "effect_expired"]
             assert save.succeeded and expiry.reason == "save_succeeded"
+            wrong_boundary = next(
+                index
+                for index, event in enumerate(events)
+                if event.type == "turn_ended" and event.actor_id == NPC
+            )
+            forged = [expiry.model_copy(update={"target_id": SECOND_TARGET, "reason": reason})]
             if reason == "save_succeeded":
-                events.append(save.model_copy(update={"target_id": SECOND_TARGET}))
-            events.append(expiry.model_copy(update={"target_id": SECOND_TARGET, "reason": reason}))
+                forged.insert(0, save.model_copy(update={"target_id": SECOND_TARGET}))
+            events[wrong_boundary:wrong_boundary] = forged
             return result.model_copy(
                 update={
                     "proposed_events": tuple(events),
@@ -417,14 +423,20 @@ def test_hold_two_target_cast_preserves_positive_hp_caster_damage(
 @pytest.mark.parametrize("targets", [(NPC, SECOND_TARGET), (SECOND_TARGET, NPC)])
 def test_hold_drop_releases_both_members_outside_caster_turn(tmp_path, context, targets):
     """Drop the complete two-member group without spending or advancing the turn."""
-    sm, sid, package, _, _ = hold_world(tmp_path, context, two_targets=True)
+    sm, sid, package, _, _ = hold_world(tmp_path, context, two_targets=True, unheld_opponent=True)
     with sm:
         cast = _cast(sm, sid, package, context, targets=targets)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        before = _pass_cast_turn(sm, sid, package, context, cast)
+        initial = sm.read_combat_snapshot(sid, package, context=context)
+        turn = pass_command(sid, initial, "hold.before-out-of-turn-drop")
+        assert sm.submit_command(turn, package, context=context).status == "committed"
+        before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
         assert len(before.effect_states) == 2
-        assert before.combat_state.initiative_ids[before.combat_state.current_turn_index] == NPC
+        assert (
+            before.combat_state.initiative_ids[before.combat_state.current_turn_index]
+            == UNHELD_OPPONENT
+        )
         drop = replace(
             cast,
             command_id="hold.drop.two",

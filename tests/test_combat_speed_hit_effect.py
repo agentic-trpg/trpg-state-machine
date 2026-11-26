@@ -35,11 +35,16 @@ def effect_rows(sm, sid):
     """Read both effect-owned tables from SQLite after a public operation."""
     return tuple(
         tuple(
-            tuple(row)
+            dict(row)
             for row in sm._conn.execute(f"SELECT * FROM {table} WHERE session_id=?", (sid,))
         )
         for table in ("ongoing_effects", "effect_concentrations")
     )
+
+
+def effect_row_identity(row):
+    """Read exact identity independently of SQLite's physical column order."""
+    return row["target_id"], row["effect_id"], row["origin"], row["effect_instance_id"]
 
 
 def test_speed_rider_rejects_elapsed_modifier_on_another_target(timed_spell_world):
@@ -81,7 +86,7 @@ def retry_clock_expiry_after_growth(sm, command, package, context, monkeypatch):
     sid = command.session_id
     target = NPC
     samples = []
-    refresh = effect_time.refresh_world_walk_expiry
+    refresh = effect_time.refresh_world_walk_modifier
 
     def observed_refresh(world, sid, expired):
         """Count just the new targeted budget maintenance reached from the clock consumer."""
@@ -102,7 +107,7 @@ def retry_clock_expiry_after_growth(sm, command, package, context, monkeypatch):
         assert len(effect_reads) <= 1 and all("AND target_id=?" in s for s in effect_reads), sql
         assert sum("SELECT json_extract(state_json,?) FROM combats" in s for s in sql) == 1, sql
 
-    monkeypatch.setattr(effect_time, "refresh_world_walk_expiry", observed_refresh)
+    monkeypatch.setattr(effect_time, "refresh_world_walk_modifier", observed_refresh)
     before = sm.read_combat_snapshot(sid, package, context=context)
     time_before = sm.read_time_sync(sid, package, context=context)
     facts = authority(sm, sid), effect_rows(sm, sid)
@@ -151,8 +156,8 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
         return sm.read_combat_snapshot(sid, package, context=context)
 
     def identity(effect):
-        """Use the stored composite identity shared by the two expiry paths."""
-        return effect.target_id, effect.id, effect.origin
+        """Use the persisted instance identity shared by the two expiry paths."""
+        return effect.target_id, effect.id, effect.origin, effect.effect_instance_id
 
     def movement(snapshot):
         """Report remaining feet and previously spent movement on the shared ledger."""
@@ -190,7 +195,12 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
         ]
         (index,) = [i for i, e in enumerate(engine_events) if e["type"] == "effect_expired"]
         expiry = engine_events[index]
-        assert (expiry["target_id"], expiry["effect_id"], expiry["origin"]) == identity(ray)
+        assert (
+            expiry["target_id"],
+            expiry["effect_id"],
+            expiry["origin"],
+            expiry["effect_instance_id"],
+        ) == identity(ray)
         start = engine_events[index - 1]
         assert (start["type"], start["phase"], start["actor_id"]) == (
             "turn_phase",
@@ -223,7 +233,12 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
         ), receipt
         assert (receipt := initialize(sm, sid, package, context)).status == "committed", receipt
         (longstrider,) = read().effect_states
-        assert identity(longstrider) == (NPC, "effect:longstrider", f"cast:longstrider:{caster}")
+        assert identity(longstrider)[:3] == (
+            NPC,
+            "effect:longstrider",
+            f"cast:longstrider:{caster}",
+        )
+        assert longstrider.effect_instance_id
         assert movement(read()) == (40, 0, 0)
 
         if world_first:
@@ -258,7 +273,7 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
         assert actor(both, NPC).hp_current == actor(before_ray, NPC).hp_current - cold_damage > 0
         assert actor(both, NPC).base_speed == 30
         assert both.resource_state == before_ray.resource_state
-        assert {row[1:4] for row in effect_rows(sm, sid)[0]} == {
+        assert {effect_row_identity(row) for row in effect_rows(sm, sid)[0]} == {
             identity(longstrider),
             identity(ray),
         }
@@ -280,7 +295,9 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
             assert sm.read_time_sync(sid, package, context=context).committed_tick == 3600
             assert reduced.effect_states == (ray,)
             assert reduced.combat_state.effect_lifecycles == (clock,)
-            assert tuple(row[1:4] for row in effect_rows(sm, sid)[0]) == (identity(ray),)
+            assert tuple(effect_row_identity(row) for row in effect_rows(sm, sid)[0]) == (
+                identity(ray),
+            )
             assert movement(reduced) == (20, 0, 0)
             too_far = walk("7,0", "ray.walk-twenty-five")
             assert (too_far.status, too_far.error_code) == ("rejected", "movement.insufficient")
@@ -304,7 +321,9 @@ def test_longstrider_ray_overlap(timed_spell_world, world_first, monkeypatch):
             assert not read().combat_state.effect_lifecycles
             assert sm.read_time_sync(sid, package, context=context).committed_tick == 3594
             assert movement(read()) == (10, 30, 30)
-            assert tuple(row[1:4] for row in effect_rows(sm, sid)[0]) == (identity(longstrider),)
+            assert tuple(effect_row_identity(row) for row in effect_rows(sm, sid)[0]) == (
+                identity(longstrider),
+            )
             pass_turn("caster.to.target", caster)
             assert movement(read()) == (40, 0, 0)
             assert (receipt := walk("0,0", "longstrider.walk-thirty-five")).status == (
@@ -365,7 +384,7 @@ def test_hit_slow_walk_and_expiry_at_casters_start(
         assert state.expended_resources == before.combat_state.expended_resources
         assert sm.read_rng_context(sid, package, context=context) != original_rng
         assert sm.submit_command(command, package, context=context) == receipt
-        assert effect_rows(sm, sid)[0][0][1:4] == creation.identity
+        assert effect_row_identity(effect_rows(sm, sid)[0][0]) == creation.identity
         assert effect_rows(sm, sid)[1] == ()
         assert not before.effect_states and actor(before, NPC).hp_current == 40
         with StateMachine(db, dnd_loader=loader) as reopened:
@@ -426,6 +445,7 @@ def test_hit_slow_walk_and_expiry_at_casters_start(
         assert events[index - 1].type == "turn_phase" and events[index - 1].phase == "turn_start"
         assert events[index - 1].actor_id == command.actor_id
         assert events[index].reason == "duration" and events[index].origin == effect.origin
+        assert events[index].effect_instance_id == effect.effect_instance_id
         assert moved.effect_states == (effect,) and moved.combat_state.effect_lifecycles == (clock,)
 
         reset = expired
@@ -478,6 +498,7 @@ def test_speed_effect_with_unrelated_overlap_stays_unsupported(open_spell_combat
         hit = sm.read_combat_snapshot(sid, package, context=context)
         (effect,) = hit.effect_states
         unrelated = effect.model_dump(mode="json")
+        unrelated.pop("effect_instance_id")
         unrelated.update(id="effect:unrelated", origin="fixture", lifecycle=None, changes=[])
         with sm._store.transaction(write=True):
             sm._characters.effects.add_effect(sid, unrelated)

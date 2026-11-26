@@ -3657,11 +3657,17 @@ class CombatRecords:
         )
 
     def active(self, session_id):
-        """Read the currently active combat, or return None."""
+        """Report whether this Session has a currently active encounter."""
+        return self.active_id(session_id) is not None
+
+    def active_id(self, session_id):
+        """Read the identity of the current active encounter, if present."""
         combat = self._conn.execute(
-            "SELECT state_json FROM combats WHERE session_id=?", (session_id,)
+            "SELECT combat_id,state_json FROM combats WHERE session_id=?", (session_id,)
         ).fetchone()
-        return bool(combat and not self.store.memory.json(combat[0])["ended"])
+        if combat and not self.store.memory.json(combat["state_json"])["ended"]:
+            return combat["combat_id"]
+        return None
 
     def require_noncombat_save(self, row):
         """Reject a save outside the supported noncombat boundary."""

@@ -1,6 +1,7 @@
 """Consume independent elapsed movement and armor effects through public combat commands."""
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_srd_data import BundledAssetLoader
@@ -11,10 +12,12 @@ from test_session_time_coordination import submit
 from test_timed_spell_cast import cast_command, first_level_balance, move_command
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
-from trpg_state_machine import AdvanceSessionTime, TypedCommand
+from trpg_state_machine import AdvanceSessionTime, StateMachine, TypedCommand
 
 
-def test_public_longstrider_recast_keeps_two_deadlines_and_one_walk_bonus(timed_spell_world):
+def test_public_longstrider_recast_keeps_two_deadlines_and_one_walk_bonus(
+    timed_spell_world, tmp_path
+):
     """Apply two ordinary casts and settle their exact instances across two rounds."""
     session = timed_spell_world(walking=True)
     sm, sid, package, context = session
@@ -33,7 +36,7 @@ def test_public_longstrider_recast_keeps_two_deadlines_and_one_walk_bonus(timed_
             for event in sm.read_events(sid, package, context=context)
             if event.event_seq in receipt.event_seqs and event.event_type == "effect.expired"
         ]
-        assert tuple(expiry.payload["identity"]) == (effect.target_id, effect.id, effect.origin)
+        assert tuple(expiry.payload["identity"]) == effect_identity(effect)
         assert expiry.payload["boundary_tick"] == tick
 
     with sm:
@@ -46,9 +49,14 @@ def test_public_longstrider_recast_keeps_two_deadlines_and_one_walk_bonus(timed_
         first, second = fixed.effect_states
         assert first.id == second.id == "effect:longstrider"
         assert first.target_id == second.target_id == initial.actor_id
-        assert first.origin != second.origin
+        assert first.origin == second.origin
+        assert first.effect_instance_id and second.effect_instance_id
+        assert first.effect_instance_id != second.effect_instance_id
         assert execute(recast) == recast_receipt
         assert first_level_balance(sm, initial) == 2
+        with StateMachine(tmp_path / "timed-spell.sqlite", dnd_loader=sm._rules.loader) as cold:
+            restored = cold.read_noncombat_snapshot(sid, package, context=context)
+            assert restored.effect_states == fixed.effect_states
 
         assert submit(session, AdvanceSessionTime(3594), "before-expiry").status == "committed"
         assert initialize(sm, sid, package, context).status == "committed"
@@ -105,7 +113,7 @@ def test_barkskin_and_longstrider_in_one_encounter(timed_spell_world):
             for event in sm.read_events(sid, package, context=context)
             if event.event_seq in receipt.event_seqs and event.event_type == "effect.expired"
         ]
-        assert tuple(expiry.payload["identity"]) == (effect.target_id, effect.id, effect.origin)
+        assert tuple(expiry.payload["identity"]) == effect_identity(effect)
         assert expiry.payload["boundary_tick"] == tick
         assert sm.read_time_sync(sid, package, context=context).committed_tick == tick
 

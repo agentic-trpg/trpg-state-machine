@@ -10,6 +10,7 @@ from dnd5e_engine.evaluation_delta import (
 )
 from dnd5e_engine.evaluation_opportunity import opportunity_dependencies, step_reactors
 from dnd5e_engine.evaluation_reaction_state import OpportunityDeclineState
+from dnd5e_engine.events import RoundEnded
 from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 
@@ -277,7 +278,7 @@ def pass_snapshot_after_walk(snapshot, move_result, position):
 def commit_withdrawal(
     world, records, row, package, snapshot, actor_id, origin, next_actor, *, landing=None
 ):
-    """Commit departure and an optional already-admitted cross-Scene landing."""
+    """Commit withdrawal, returning its events and any terminal Round closure."""
     sid = row["session_id"]
     combat_id = snapshot.combat_state.combat_id
     if next_actor is None:
@@ -288,6 +289,24 @@ def commit_withdrawal(
     else:
         records.withdraw_participant(sid, combat_id, actor_id, next_actor)
     events = []
+    round_ends = ()
+    if next_actor is None:
+        round_end = RoundEnded(round_number=snapshot.combat_state.round_number)
+        round_ends = (round_end,)
+        events.append(
+            world._capture_event(
+                sid,
+                package,
+                "combat.engine_event",
+                {
+                    "combat_id": combat_id,
+                    "scene_id": origin.scene_id,
+                    "engine_event": round_end.model_dump(mode="json"),
+                },
+                phase="combat.after_withdrawal",
+                unresolved=True,
+            )
+        )
     if landing is not None:
         events.extend(
             world.scenes.move_admitted(
@@ -319,4 +338,4 @@ def commit_withdrawal(
             source_actor_id=actor_id,
         )
     )
-    return events
+    return events, round_ends

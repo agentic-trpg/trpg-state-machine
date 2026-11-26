@@ -24,11 +24,13 @@ class PackageEffects:
         """Return the shared Store connection."""
         return self.store.connection
 
-    def _expand_events(self, row, package, events, command_id):
+    def _expand_events(self, row, package, events, command_id, *, pass_audit_count=0):
         """Expand bounded candidate consequences with stable source event identities.
 
         An admitted direct action's activation drains synchronous consequences
         before World admits the next candidate for the same source event.
+        Verified Pass audit events already present in the input queue are outside
+        the cascade budget; every consequence they generate still counts.
         """
         self.store.require_write()
         by_trigger, _ = self.capture.event_index(package)
@@ -51,6 +53,7 @@ class PackageEffects:
             """Apply one event's reconciliations, mechanism hooks and Package effects."""
             if (
                 len(queue)
+                - pass_audit_count
                 + sum(
                     len(e.payload.get("rule_results", ()))
                     for e in queue

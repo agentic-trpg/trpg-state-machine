@@ -345,14 +345,12 @@ def _lethargy(snapshot, target_id):
 
 
 def _assert_next_turn_expiry(sm, sid, package, context, before, target_id, intervening_id):
-    """Pass the other actor's turn, then end the affected target's next natural turn."""
-    lethargy = _lethargy(before, target_id)
-    target_turn = _pass(sm, sid, package, context, before, "haste.pass.intervening", intervening_id)
-    assert _active_actor(target_turn) == target_id
-    assert _lethargy(target_turn, target_id) == lethargy
-    assert _actor(target_turn, target_id).movement_remaining == 0
-    ended = _pass(sm, sid, package, context, target_turn, "haste.pass.next_target", target_id)
+    """Pass into Lethargy, whose target starts and automatically ends a real turn."""
+    _lethargy(before, target_id)
+    ended = _pass(sm, sid, package, context, before, "haste.pass.intervening", intervening_id)
     assert _active_actor(ended) == intervening_id
+    assert ended.combat_state.turn_serial == before.combat_state.turn_serial + 2
+    assert ended.combat_state.last_ended_turn[1] == target_id
     assert ended.effect_states == ()
     assert _actor(ended, target_id).conditions == []
     assert ended.resource_state == before.resource_state
@@ -519,6 +517,166 @@ def test_haste_duration_ends_on_target_turn_and_lethargy_uses_the_following_turn
             snapshot = _pass(sm, sid, package, context, snapshot, f"haste.pass.npc.{turn}", NPC)
 
     _assert_next_turn_expiry(sm, sid, package, context, snapshot, caster, NPC)
+
+
+def test_haste_duration_applies_and_expires_follow_up_within_one_pass(
+    haste_combat, context, monkeypatch
+):
+    """An adjacent target skips its own real turn, consuming the new child before handoff."""
+    sm, sid, package, assets, db = haste_combat
+    cast, before = _cast(sm, sid, package, context, target_id=NPC)
+    caster = cast.actor_id
+    remaining = before.combat_state.concentration_rounds_remaining[caster]
+    for _ in range(2 * remaining):
+        if before.combat_state.concentration_rounds_remaining[caster] == 1 and (
+            _active_actor(before) == caster
+        ):
+            break
+        serial = before.combat_state.turn_serial
+        before = _pass(
+            sm, sid, package, context, before, f"haste.duration.{serial}", _active_actor(before)
+        )
+    assert before.combat_state.concentration_rounds_remaining[caster] == 1
+    assert _active_actor(before) == caster
+
+    (haste,) = before.effect_states
+    (lethargy,) = haste.end_effects
+    command = pass_command(sid, before, "haste.duration.transient")
+    rng = sm.read_rng_context(sid, package, context=context)
+    tick = sm.world_time.read(sid, package, context=context).game_tick
+    initial_events = sm.read_events(sid, package, context=context)
+    evaluate = sm._rules._evaluate_dnd
+
+    async def omit_child_expiry(request):
+        """Return a shape-valid proposal which claims the consumed child survives."""
+        result = await evaluate(request)
+        assert result.status == "accepted", result.error
+        operations = result.state_delta.operations
+        (child,) = (op for op in operations if type(op) is delta.EffectFollowUpCreate)
+        (parent_end, child_end) = (
+            op for op in operations if type(op) is delta.EffectLifecycleUpdate
+        )
+        assert parent_end.identity == child.ended_identity
+        assert child.effect == lethargy == child_end.expected_effect
+        assert child.lifecycle == child_end.expected_lifecycle
+        assert child.lineage == child_end.expected_lineage
+        assert child.lineage.statuses == ["incapacitated"]
+        clock = child.lifecycle.state
+        assert (clock.application.source_id, clock.expiry_actor_id) == (caster, NPC)
+        assert (clock.applied_turn_serial, clock.applied_round) == (
+            before.combat_state.turn_serial,
+            before.combat_state.round_number,
+        )
+        assert not any(type(op) is delta.ConditionsUpdate for op in operations)
+        forged = result.model_copy(
+            update={
+                "state_delta": result.state_delta.model_copy(
+                    update={"operations": tuple(op for op in operations if op is not child_end)}
+                )
+            }
+        )
+        forged.verify_request(request)
+        return forged
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sm._rules, "_evaluate_dnd", omit_child_expiry)
+        with pytest.raises(StateMachineError) as failure:
+            sm.submit_command(command, package, context=context)
+    assert failure.value.code == "invalid_rule_result", failure.value.__cause__
+    assert "effect removal differs" in str(failure.value)
+    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    assert _effect_counts(sm, sid) == (1, 1)
+
+    sm._conn.execute(
+        "CREATE TEMP TRIGGER fail_transient_haste BEFORE INSERT ON command_receipts "
+        "WHEN NEW.command_id='haste.duration.transient' AND "
+        "NOT EXISTS(SELECT 1 FROM ongoing_effects WHERE session_id=NEW.session_id) AND "
+        "NOT EXISTS(SELECT 1 FROM effect_concentrations WHERE session_id=NEW.session_id) "
+        "BEGIN SELECT RAISE(ABORT,'injected transient Haste receipt failure'); END"
+    )
+    with pytest.raises(StateMachineError) as failure:
+        sm.submit_command(command, package, context=context)
+    assert failure.value.code == "storage_error"
+    assert str(failure.value.__cause__) == "injected transient Haste receipt failure"
+    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick
+    assert sm.read_events(sid, package, context=context) == initial_events
+    assert _effect_counts(sm, sid) == (1, 1)
+    assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+    with StateMachine(db, dnd_loader=assets) as reopened:
+        assert reopened.read_combat_snapshot(sid, package, context=context) == before
+    sm._conn.execute("DROP TRIGGER fail_transient_haste")
+
+    receipt = sm.submit_command(command, package, context=context)
+    assert receipt.status == "committed", receipt
+    recorded = [
+        event
+        for event in sm.read_events(sid, package, context=context)
+        if event.source_command_id == command.command_id
+    ]
+    assert tuple(event.event_seq for event in recorded) == receipt.event_seqs
+    events = [
+        event.payload["engine_event"] for event in recorded if "engine_event" in event.payload
+    ]
+    phases = [
+        (i, event["actor_id"], event["phase"])
+        for i, event in enumerate(events)
+        if event["type"] == "turn_phase" and event["actor_id"] is not None
+    ]
+    assert [(actor, phase) for _, actor, phase in phases] == [
+        (caster, "turn_end"),
+        (NPC, "turn_start"),
+        (NPC, "turn_end"),
+        (caster, "turn_start"),
+    ]
+    caster_end, child_start, child_end, caster_start = [i for i, _, _ in phases]
+    parent_payload = events[caster_end + 1 : child_start]
+    assert [event["type"] for event in parent_payload[:4]] == [
+        "concentration_dropped",
+        "effect_expired",
+        "effect_applied",
+        "condition_applied",
+    ]
+    assert parent_payload[1]["origin"] == haste.origin
+    assert parent_payload[2]["effect"]["origin"] == lethargy.origin
+    assert parent_payload[3]["target_id"] == NPC
+    assert parent_payload[3]["condition"] == "incapacitated"
+    expiry, condition_removed = events[child_end + 1 : child_end + 3]
+    assert expiry == {
+        "type": "effect_expired",
+        "effect_id": lethargy.id,
+        "origin": lethargy.origin,
+        "target_id": NPC,
+        "reason": "duration",
+    }
+    assert condition_removed == {
+        "type": "condition_removed",
+        "target_id": NPC,
+        "condition": "incapacitated",
+        "all_sources": False,
+    }
+    assert child_start < child_end < caster_start
+
+    after = sm.read_combat_snapshot(sid, package, context=context)
+    assert _active_actor(after) == caster
+    assert after.combat_state.turn_serial == before.combat_state.turn_serial + 2
+    assert after.combat_state.round_number == before.combat_state.round_number + 1
+    assert not after.effect_states and not after.combat_state.effect_lifecycles
+    assert not after.combat_state.conditions_by_effect
+    assert not after.combat_state.concentration_chain
+    assert _effect_counts(sm, sid) == (0, 0)
+    assert _actor(after, NPC).conditions == []
+    assert _actor(after, caster).action_available
+    assert _actor(after, caster).movement_remaining == _actor(after, caster).base_speed
+    assert _actor(after, caster).attacks_remaining == 1
+    assert after.resource_state == before.resource_state
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+    assert sm.submit_command(command, package, context=context) == receipt
+    with StateMachine(db, dnd_loader=assets) as reopened:
+        assert reopened.read_combat_snapshot(sid, package, context=context) == after
+        assert reopened.submit_command(command, package, context=context) == receipt
 
 
 def _prepare_drop(sm, sid, package, context, *, target_id=None):

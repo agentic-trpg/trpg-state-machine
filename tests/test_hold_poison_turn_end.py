@@ -1,4 +1,4 @@
-"""Public Pass adoption of one target's canonical Hold and Poison effects."""
+"""Public Pass adoption of canonical Hold and independent Poison effects."""
 
 import pytest
 from dnd5e_engine import evaluation_effect_turn
@@ -11,17 +11,23 @@ from dnd5e_srd_data import BundledAssetLoader
 from item_support import NPC
 from test_dnd_ledger_scope import stored_state
 from test_hold_effect_atomicity import _effect_counts
-from test_hold_effect_candidate import hold_world, pass_command
+from test_hold_effect_candidate import SECOND_TARGET, hold_world, pass_command
 from test_hold_multiple_targets import _engine_events
 
 from trpg_state_machine import StateMachine, StateMachineError
 
 
-def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17):
-    """Seed two canonical typed effects through the persistent Effects owner."""
+def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17, later_poisons=()):
+    """Seed canonical typed effects through the persistent Effects owner."""
     canonical = BundledAssetLoader()
     initial = sm.read_combat_snapshot(sid, package, context=context)
     caster = sm.read_session(sid, package, context=context).pc_actor_id
+    advance = sm.submit_command(
+        pass_command(sid, initial, "seed.caster.pass"), package, context=context
+    )
+    assert advance.status == "committed", advance
+    initial = sm.read_combat_snapshot(sid, package, context=context)
+    assert initial.combat_state.initiative_ids[initial.combat_state.current_turn_index] == NPC
     hold = effect_state(hold_person_effect(canonical.get_spell("hold-person"), caster, NPC, 15))
     hold_identity = (hold.target_id, hold.id, hold.origin)
     hold_clock = OngoingEffectLifecycle.from_application(
@@ -33,32 +39,29 @@ def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17):
     feature = canonical.get_feature("cunning-strike")
     binding = feature.attack_riders["n64fvJMT9fPUy7DH"].effects[0]
     definition = next(p for p in feature.passive_effects if p.id == binding.effect_id)
-    active = bind_effect_lifecycle(
-        passive_effect_to_active_effect(definition, target_id=NPC, caster_id=caster),
-        binding.lifecycle,
-        source_id=caster,
-        source_kind="feature",
-        source_slug="cunning-strike",
-        activity_id="n64fvJMT9fPUy7DH",
-        save_ability="con",
-        save_dc=poison_dc,
-        is_magical=False,
-    )
-    poison = effect_state(active)
-    identity = (poison.target_id, poison.id, poison.origin)
-    clock = OngoingEffectLifecycle.from_application(
-        identity,
-        poison.lifecycle,
-        initial.combat_state.turn_serial,
-        initial.combat_state.round_number,
-    )
+    poisons = [
+        effect_state(
+            bind_effect_lifecycle(
+                passive_effect_to_active_effect(definition, target_id=NPC, caster_id=source),
+                binding.lifecycle,
+                source_id=source,
+                source_kind="feature",
+                source_slug="cunning-strike",
+                activity_id="n64fvJMT9fPUy7DH",
+                save_ability="con",
+                save_dc=dc,
+                is_magical=False,
+            )
+        )
+        for source, dc in ((caster, poison_dc), *later_poisons)
+    ]
     with sm._transaction(write=True):
         sm._characters.effects.create_concentration(
             sid,
             "seed:hold",
             caster,
             hold.id,
-            10,
+            9,
             (
                 {
                     "effect": hold.model_dump(mode="json"),
@@ -70,25 +73,30 @@ def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17):
                 },
             ),
         )
-        sm._characters.effects.add_effect(
-            sid,
-            poison.model_dump(mode="json"),
-            ordinal=0 if poison_first else 1,
-            conditions=["poisoned"],
-            lifecycle=LifecycleRecord(identity=identity, state=clock).model_dump(mode="json")[
-                "state"
-            ],
-        )
-    seeded = sm.read_combat_snapshot(sid, package, context=context)
-    assert seeded.combat_state.concentration_chain == {caster: [hold_identity]}
-    assert seeded.combat_state.concentration_rounds_remaining == {caster: 10}
-    advance = sm.submit_command(
-        pass_command(sid, seeded, "seed.caster.pass"), package, context=context
-    )
-    assert advance.status == "committed", advance
+        for index, poison in enumerate(poisons):
+            identity = (poison.target_id, poison.id, poison.origin)
+            clock = OngoingEffectLifecycle.from_application(
+                identity,
+                poison.lifecycle,
+                initial.combat_state.turn_serial,
+                initial.combat_state.round_number,
+            )
+            sm._characters.effects.add_effect(
+                sid,
+                poison.model_dump(mode="json"),
+                ordinal=(0 if poison_first else 1) if index == 0 else index + 1,
+                conditions=["poisoned"],
+                lifecycle=LifecycleRecord(identity=identity, state=clock).model_dump(mode="json")[
+                    "state"
+                ],
+            )
     paired = sm.read_combat_snapshot(sid, package, context=context)
+    assert paired.combat_state.concentration_chain == {caster: [hold_identity]}
+    assert paired.combat_state.concentration_rounds_remaining == {caster: 9}
+    poison = poisons[0]
+    expected = [poison.id, "effect:paralyzed"] if poison_first else ["effect:paralyzed", poison.id]
     assert [effect.id for effect in paired.effect_states] == (
-        [poison.id, "effect:paralyzed"] if poison_first else ["effect:paralyzed", poison.id]
+        expected + [effect.id for effect in poisons[1:]]
     )
     return caster, paired, poison
 
@@ -162,6 +170,47 @@ def test_public_pass_resolves_both_effects_in_owner_order(
             reopened.get_command_receipt(sid, command.command_id, package, context=context)
             == receipt
         )
+
+
+def test_public_pass_keeps_the_last_poison_source_after_three_eligible_effects(tmp_path, context):
+    """Resolve three actual TurnEnd entries and keep the still-active exact source."""
+    sm, sid, package, _, _ = hold_world(
+        tmp_path, context, seed=5, two_targets=True, poison_assets=True
+    )
+    with sm:
+        _, before, first_poison = _seed_pair(
+            sm,
+            sid,
+            package,
+            context,
+            poison_first=False,
+            poison_dc=1,
+            later_poisons=((SECOND_TARGET, 17),),
+        )
+        last_poison = before.effect_states[-1]
+        assert last_poison.id == first_poison.id and last_poison.origin != first_poison.origin
+        command = pass_command(sid, before, "three-effect-turn-end")
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
+        events = _engine_events(sm, sid, package, context, receipt)
+        saves = [event for event in events if event["type"] == "save_rolled"]
+        assert [(save["ability"], save["dc"], save["succeeded"]) for save in saves] == [
+            ("wis", 15, True),
+            ("con", 1, True),
+            ("con", 17, False),
+        ]
+        assert not any(
+            event["type"] == "condition_removed" and event["condition"] == "poisoned"
+            for event in events
+        )
+        after = sm.read_combat_snapshot(sid, package, context=context)
+        assert after.effect_states == (last_poison,)
+        target = next(actor for actor in after.character_states if actor.entity_id == NPC)
+        assert [condition.condition for condition in target.conditions] == ["poisoned"]
+        identity = (last_poison.target_id, last_poison.id, last_poison.origin)
+        assert [record.identity for record in after.combat_state.effect_lifecycles] == [identity]
+        assert [record.identity for record in after.combat_state.conditions_by_effect] == [identity]
+        assert sm.submit_command(command, package, context=context) == receipt
 
 
 def test_pair_pass_late_receipt_failure_rolls_back_and_retries(tmp_path, context):

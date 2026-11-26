@@ -7,6 +7,8 @@ from dataclasses import asdict
 from dnd5e_engine import evaluation_delta as delta
 from dnd5e_engine.damage_rules import damage_balances, with_event_condition
 from dnd5e_engine.death_saves import DeathSaveState
+from dnd5e_engine.effect_identity import effect_reference
+from dnd5e_engine.effect_lifecycle import concentration_rounds_after_turn_end
 from dnd5e_engine.evaluation import evaluate
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_attack import attack_fact_needs
@@ -52,11 +54,7 @@ from dnd5e_engine.evaluation_contracts import (
     SavePayload,
     SpellWillingnessChoice,
 )
-from dnd5e_engine.evaluation_effect_turn import (
-    POISON_ACTIVITY,
-    POISON_FEATURE,
-    effect_turn_support_failure,
-)
+from dnd5e_engine.evaluation_effect_turn import effect_turn_support_failure, is_poison_turn_effect
 from dnd5e_engine.evaluation_environmental_spells import (
     EnvironmentalSpellPreparation,
     EnvironmentalSpellWorldNeeds,
@@ -64,7 +62,7 @@ from dnd5e_engine.evaluation_environmental_spells import (
     prepare_environmental_spell,
 )
 from dnd5e_engine.evaluation_haste import has_haste_effects, haste_speed
-from dnd5e_engine.evaluation_hold_poison_turn import hold_poison_pair
+from dnd5e_engine.evaluation_hold_poison_turn import hold_poison_source
 from dnd5e_engine.evaluation_movement import timed_walk_bonuses, walk_speed
 from dnd5e_engine.evaluation_preflight import template_support_failure
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
@@ -105,15 +103,23 @@ from dnd5e_engine.evaluation_state import (
     NonCombatSnapshot,
 )
 from dnd5e_engine.events import (
+    ConcentrationDropped,
     ConditionApplied,
     ConditionRemoved,
     DashTaken,
+    EffectExpired,
     HealingApplied,
     IntentSubmitted,
+    RoundEnded,
     Unconscious,
 )
 from dnd5e_engine.movement import project_speeds, speed_for_mode
-from dnd5e_engine.rules.conditions import active_condition_names, exhaustion_level_of
+from dnd5e_engine.outcome_rules import derive_ended_reason
+from dnd5e_engine.rules.conditions import (
+    active_condition_names,
+    conditions_block_actions,
+    exhaustion_level_of,
+)
 from dnd5e_engine.spatial import cover_ray_cells
 from dnd5e_engine.turn_rules import (
     next_turn_index,
@@ -216,25 +222,12 @@ def _hold_source(snapshot):
     return None
 
 
-def _hold_poison_source(snapshot):
-    """Select the concentrating Hold source of an exact typed Hold/Poison pair."""
-    pair = hold_poison_pair(snapshot)
-    if pair is None:
-        return None
-    hold = next(effect for effect in snapshot.effect_states if effect_identity(effect) == pair[0])
-    return hold.lifecycle.source_id
-
-
 def _poison_only(snapshot):
-    """Recognize only the typed Cunning Strike Poison continuation profile."""
-    if snapshot.snapshot_schema_version != "engine-snapshot/20" or len(snapshot.effect_states) != 1:
-        return False
-    app = snapshot.effect_states[0].lifecycle
-    return bool(
-        app is not None
-        and app.source_kind == "feature"
-        and app.source_slug == POISON_FEATURE
-        and app.activity_id == POISON_ACTIVITY
+    """Recognize the typed Cunning Strike Poison clocks for bound RE admission."""
+    return (
+        snapshot.snapshot_schema_version == "engine-snapshot/20"
+        and bool(snapshot.effect_states)
+        and all(is_poison_turn_effect(effect) for effect in snapshot.effect_states)
     )
 
 
@@ -262,6 +255,7 @@ def delta_changes(
     reaction_target=None,
     turn_damage=None,
     turn_budget_actors=(),
+    allow_empty=False,
 ):
     """Check pre-values and ownership for an attack, Pass or narrow potion Delta.
 
@@ -291,11 +285,15 @@ def delta_changes(
     if not 0 <= turn < len(snapshot.combat_state.initiative_ids):
         _invalid("Turn delta is outside the encounter")
     budget_owners = {request.actor_id, snapshot.combat_state.initiative_ids[turn]}
+    if getattr(request.payload, "intent_type", None) == "pass":
+        budget_owners.update(
+            event.actor_id for event in result.proposed_events if event.type == "turn_started"
+        )
     budget_owners.update(turn_budget_actors)
     if reaction_owner is not None:
         budget_owners.add(reaction_owner)
     damage_source, damage_target = turn_damage or (reaction_owner, reaction_target)
-    declared_target = damage_target or request.payload.target_id
+    declared_target = damage_target or getattr(request.payload, "target_id", None)
     affected_actors = budget_owners | {declared_target}
     if effect_operations:
         affected_actors.update(effect.target_id for effect in snapshot.effect_states)
@@ -511,7 +509,7 @@ def delta_changes(
         raise StateMachineError(
             "invalid_rule_result", "Delta violates mechanical invariants"
         ) from exc
-    if not changes:
+    if not changes and not allow_empty:
         _invalid("Event-only commit/version policy is not implemented")
     if item_use and (not consumed or not paid):
         _invalid("Potion use must consume its instance and bonus action")
@@ -578,7 +576,12 @@ def exploration_potion_changes(request, result):
     )
 
 
-_TURN_EVENTS = {"turn_phase", "turn_ended", "round_started", "turn_started"}
+_TURN_EVENTS = {"turn_phase", "turn_ended", "round_ended", "round_started", "turn_started"}
+
+
+def closed_rounds(result):
+    """Read the typed clock boundaries from a rule result in its proposed order."""
+    return tuple(event for event in result.proposed_events if type(event) is RoundEnded)
 
 
 def _supports_dying_pass_roster(snapshot, dying, *, allow_recorded_dead=False):
@@ -597,35 +600,41 @@ def _supports_dying_pass_roster(snapshot, dying, *, allow_recorded_dead=False):
 
 
 def _dying_pass_actor(snapshot, actor_id):
-    """Select the sole dying PC when they own either boundary of a plain Pass."""
+    """Select the sole living zero-HP PC in a bounded plain Pass roster."""
     combat = snapshot.combat_state
     if (
         _has_combat_effects(snapshot)
         or combat.initiative_ids[combat.current_turn_index] != actor_id
     ):
         return None
-    handoff = next_turn_index(combat.initiative_ids, combat.dead_ids, combat.current_turn_index + 1)
-    if handoff is None:
-        return None
-    next_actor = combat.initiative_ids[handoff[0]]
-    actor = next((actor for actor in snapshot.character_states if actor.hp_current == 0), None)
-    if (
-        actor is not None
-        and _supports_dying_pass_roster(snapshot, actor, allow_recorded_dead=True)
-        and actor.entity_id in {actor_id, next_actor}
-        and next_actor != actor_id
-    ):
+    actor = next(
+        (actor for actor in snapshot.character_states if actor.hp_current == 0 and actor.is_alive),
+        None,
+    )
+    if actor is not None and _supports_dying_pass_roster(snapshot, actor, allow_recorded_dead=True):
         return actor
     return None
 
 
-def _turn_handoff(combat, actor_id, turn, events, *, skipped_actor=None, newly_dead=()):
-    """Bind the handoff and any verified automatic skip to the fixed initiative."""
+def _turn_handoff(
+    combat, actor_id, turn, events, *, skipped_actor=None, newly_dead=(), death_round=None
+):
+    """Bind actual Turn and Round boundaries to the fixed initiative and verified deaths."""
     order = combat.initiative_ids
     index = combat.current_turn_index
     round_number = combat.round_number
+    serial = combat.turn_serial
+    dead = set(combat.dead_ids)
     expected_events = []
-    closing = (actor_id,) if skipped_actor is None else (actor_id, skipped_actor)
+    if combat.last_ended_turn == (round_number, actor_id):
+        _invalid("Pass repeats a completed Turn")
+    closing = tuple(event.actor_id for event in events if event.type == "turn_ended")
+    if (
+        not closing
+        or closing[0] != actor_id
+        or (skipped_actor is not None and closing[1:].count(skipped_actor) != 1)
+    ):
+        _invalid("Pass lacks its outgoing TurnEnd or verified automatic skip")
     for step, outgoing in enumerate(closing):
         if order[index] != outgoing:
             _invalid("Turn end differs from the fixed initiative handoff")
@@ -636,7 +645,13 @@ def _turn_handoff(combat, actor_id, turn, events, *, skipped_actor=None, newly_d
                 ("turn_ended", outgoing, None, None),
             ]
         )
-        dead = combat.dead_ids | set(newly_dead) if step else combat.dead_ids
+        if derive_ended_reason((), combat.party_ids, combat.encounter_ids, dead) in {
+            "victory",
+            "defeat_tpk",
+        }:
+            if step != len(closing) - 1:
+                _invalid("Pass continues after the terminal TurnEnd")
+            break
         next_turn = next_turn_index(order, dead, index + 1)
         if next_turn is None:
             _invalid("Turn lacks a living next turn")
@@ -645,6 +660,7 @@ def _turn_handoff(combat, actor_id, turn, events, *, skipped_actor=None, newly_d
         if rollover:
             expected_events.extend(
                 [
+                    ("round_ended", None, None, round_number - 1),
                     ("round_started", None, None, round_number),
                     ("turn_phase", None, "round_start", round_number),
                 ]
@@ -655,11 +671,21 @@ def _turn_handoff(combat, actor_id, turn, events, *, skipped_actor=None, newly_d
                 ("turn_phase", order[index], "turn_start", round_number),
             ]
         )
+        serial += 1
+        if order[index] in newly_dead and (death_round is None or round_number == death_round):
+            dead.add(order[index])
+            if derive_ended_reason((), combat.party_ids, combat.encounter_ids, dead) in {
+                "victory",
+                "defeat_tpk",
+            }:
+                if step != len(closing) - 1:
+                    _invalid("Pass continues after a terminal TurnStart death")
+                break
 
     if (
         turn.value.current_turn_index != index
         or turn.value.round_number != round_number
-        or turn.value.turn_serial != combat.turn_serial + len(closing)
+        or turn.value.turn_serial != serial
         or turn.value.last_ended_turn != last_ended
         or turn.value.ended != combat.ended
         or turn.value.departed_actor_id != combat.departed_actor_id
@@ -689,7 +715,9 @@ def _turn_intent_scope(
     effect_speed=haste_speed,
     skipped_actor=None,
     newly_dead=(),
+    death_round=None,
     start_damage=False,
+    verified_skips=(),
 ):
     """Validate cast payment or explicit Pass handoff against the fixed turn."""
     snapshot = request.state_snapshot
@@ -722,6 +750,7 @@ def _turn_intent_scope(
     if (
         not cast
         and not start_damage
+        and delta.DeathStateUpdate not in effect_operations
         and outgoing.hp_current == 0
         and (
             result.rng_transition.state_changed
@@ -736,7 +765,7 @@ def _turn_intent_scope(
 
     def speed(actor, mode):
         """Use the RE movement projection for the target's adopted effect or conditions."""
-        if effect_movement is not None and actor.entity_id == effect_movement[0]:
+        if effect_movement is not None and actor.entity_id in effect_movement[0]:
             return effect_speed(actor, effect_movement[1], mode)
         return speed_for_mode(
             project_speeds(
@@ -757,8 +786,38 @@ def _turn_intent_scope(
             turn_events,
             skipped_actor=skipped_actor,
             newly_dead=newly_dead,
+            death_round=death_round,
         )
-        starters = {event.actor_id for event in turn_events if event.type == "turn_started"}
+        automatic_endings = [event.actor_id for event in turn_events if event.type == "turn_ended"]
+        end_phases = [
+            (event.round_number, event.actor_id)
+            for event in turn_events
+            if event.type == "turn_phase" and event.phase == "turn_end"
+        ]
+        for turn_round, identity in end_phases[1:]:
+            actor = actors[identity]
+            if (
+                identity != skipped_actor
+                and identity not in newly_dead
+                and (turn_round, identity) not in verified_skips
+                and actor.hp_current > 0
+                and not conditions_block_actions(active_condition_names(actor.conditions))
+            ):
+                _invalid("Pass skipped an actor without a verified action restriction")
+        entries = [event.actor_id for event in turn_events if event.type == "turn_started"]
+        if len(entries) == len(automatic_endings) and entries[-1] not in newly_dead:
+            final = actors[entries[-1]]
+            final_hp = next(
+                (
+                    op.resulting_hp
+                    for op in operations
+                    if type(op) is delta.HPDelta and op.target_id == final.entity_id
+                ),
+                final.hp_current,
+            )
+            if final_hp <= 0 or conditions_block_actions(active_condition_names(final.conditions)):
+                _invalid("Pass stopped on a living actor without active-action eligibility")
+        starters = set(entries)
         fresh = MovementLedgerState(spent_ft=0, distance_ft=0, active_mode="walk", dash_count=0)
         expected_ledgers = {
             identity: fresh for identity in starters if combat.movement_ledgers[identity] != fresh
@@ -784,7 +843,7 @@ def _turn_intent_scope(
     else:
         movement_targets = set(condition_changes or ())
         if effect_movement is not None:
-            movement_targets.add(effect_movement[0])
+            movement_targets.update(effect_movement[0])
         for target in movement_targets:
             actor = actors[target]
             ledger = combat.movement_ledgers[target]
@@ -809,15 +868,12 @@ def _turn_intent_scope(
     return tuple(event.actor_id for event in turn_events if event.type == "turn_started")
 
 
-def _death_save_evidence(actor, events, life):
-    """Link a typed save result to its actor and prior and resulting counters."""
-    previous = actor.death_saves
+def _death_save_evidence(actor_id, previous, events):
+    """Fold one typed death save and its consequences from the supplied counters."""
     state = DeathSaveState.from_dict(previous.model_dump()) if previous else DeathSaveState()
     first = not (state.successes or state.failures)
     if first and (
-        not events
-        or events[0].type != "death_save_started"
-        or events[0].target_id != actor.entity_id
+        not events or events[0].type != "death_save_started" or events[0].target_id != actor_id
     ):
         _invalid("Death save lacks its first-roll evidence")
     roll_index = int(first)
@@ -829,7 +885,7 @@ def _death_save_evidence(actor, events, life):
         roll.outcome in {"success", "crit_success"},
         roll.outcome in {"crit_success", "crit_failure"},
     )
-    if roll.target_id != actor.entity_id or (roll.running_successes, roll.running_failures) != (
+    if roll.target_id != actor_id or (roll.running_successes, roll.running_failures) != (
         state.successes,
         state.failures,
     ):
@@ -837,19 +893,12 @@ def _death_save_evidence(actor, events, life):
     if outcome == "critical_success":
         state.reset()
     dead = outcome == "dead"
-    if (
-        life is None
-        or life.target_id != actor.entity_id
-        or life.expected != delta.DeathState(is_alive=True, death_saves=previous)
-        or life.value != delta.DeathState(is_alive=not dead, death_saves=state.to_dict())
-    ):
-        _invalid("Dying actor state differs from its typed death save evidence")
     final_events = events[roll_index + 1 :]
     if dead:
         if (
             len(final_events) != 1
             or final_events[0].type != "death"
-            or final_events[0].target_id != actor.entity_id
+            or final_events[0].target_id != actor_id
             or final_events[0].reason != "death_saves"
         ):
             _invalid("Terminal death save lacks its death event")
@@ -857,42 +906,60 @@ def _death_save_evidence(actor, events, life):
         if (
             len(final_events) != 1
             or final_events[0].type != "stabilized"
-            or final_events[0].target_id != actor.entity_id
+            or final_events[0].target_id != actor_id
         ):
             _invalid("Stable death save lacks its stabilization event")
     elif outcome == "critical_success":
         if tuple(final_events) != (
-            ConditionRemoved(target_id=actor.entity_id, condition="unconscious"),
-            ConditionApplied(target_id=actor.entity_id, condition="prone"),
+            ConditionRemoved(target_id=actor_id, condition="unconscious"),
+            ConditionApplied(target_id=actor_id, condition="prone"),
         ):
             _invalid("Critical save lacks its unconscious removal and Prone evidence")
     elif final_events:
         _invalid("Nonterminal death save proposed unrelated consequences")
-    return outcome
+    return outcome, delta.DeathState(is_alive=not dead, death_saves=state.to_dict())
 
 
 def _dying_pass_changes(request, result, dying):
-    """Adopt a plain turn handoff and any supported RE save for its incoming PC."""
+    """Fold repeated eligible saves at actual TurnStart into one guarded life update."""
     operations = result.state_delta.operations
-    events = result.proposed_events
-    turn_events = tuple(event for event in events if event.type in _TURN_EVENTS)
-    boundaries = (IntentSubmitted(actor_id=request.actor_id, intent_type="pass"), *turn_events)
-    if tuple(events[: len(boundaries)]) != boundaries:
-        _invalid("Dying Pass events do not match its authorized handoff")
-    tail = events[len(boundaries) :]
+    initial = delta.DeathState(is_alive=True, death_saves=dying.death_saves)
+    current = initial
+    outcome = None
+    death_round = None
+    phases, _ = _turn_phase_payloads(
+        result.proposed_events,
+        request.actor_id,
+        request.state_snapshot.combat_state.turn_serial,
+    )
+    for (actor_id, phase, round_number), packet in phases.items():
+        if (
+            actor_id == dying.entity_id
+            and phase == "turn_start"
+            and outcome not in {"critical_success", "dead", "stabilized"}
+            and (current.death_saves is None or not current.death_saves.is_stable)
+        ):
+            outcome, current = _death_save_evidence(dying.entity_id, current.death_saves, packet)
+            if outcome == "dead":
+                death_round = round_number
+        elif packet:
+            _invalid("Dying Pass proposed a consequence outside its eligible TurnStart")
     life = [op for op in operations if type(op) is delta.DeathStateUpdate]
+    expected = (
+        [
+            delta.DeathStateUpdate(
+                kind="actor.death_state_update",
+                target_id=dying.entity_id,
+                expected=initial,
+                value=current,
+            )
+        ]
+        if initial != current
+        else []
+    )
+    if life != expected or result.rng_transition.state_changed != (outcome is not None):
+        _invalid("Dying actor state and RNG differ from its typed death-save evidence")
     ledgers = [op for op in operations if type(op) is delta.DeathLedgerUpdate]
-    if dying.entity_id == request.actor_id or (
-        dying.death_saves is not None and dying.death_saves.is_stable
-    ):
-        if tail or life or ledgers or result.rng_transition.state_changed:
-            _invalid("Dying Pass without a due save cannot alter life state or RNG")
-        _turn_intent_scope(request, result)
-        return delta_changes(request, result)
-
-    if len(life) != 1 or not result.rng_transition.state_changed:
-        _invalid("Dying TurnStart requires one life update and the save's RNG transition")
-    outcome = _death_save_evidence(dying, tail, life[0])
     dead = outcome == "dead"
     if len(ledgers) != int(dead) or (
         dead
@@ -934,7 +1001,12 @@ def _dying_pass_changes(request, result, dying):
         life_operations += (delta.HPDelta, delta.ConditionsUpdate)
         condition_changes = {actor_id: expected}
     _turn_intent_scope(
-        request, result, effect_operations=life_operations, condition_changes=condition_changes
+        request,
+        result,
+        effect_operations=life_operations,
+        condition_changes=condition_changes,
+        newly_dead=(dying.entity_id,) if dead else (),
+        death_round=death_round,
     )
     return delta_changes(request, result, turn_life_target=dying.entity_id)
 
@@ -1039,7 +1111,7 @@ def _concentration_cast_changes(request, result, graph):
         component = "haste_graph"
         haste_cast_admission(request, result, graph)
         condition_changes = None
-        effect_movement = (graph.target_id, (graph.effect,))
+        effect_movement = ((graph.target_id,), (graph.effect,))
     _turn_intent_scope(
         request,
         result,
@@ -1053,133 +1125,143 @@ def _concentration_cast_changes(request, result, graph):
     return (*base, (component, graph.source_id, "create", graph))
 
 
-def _hold_pass_boundaries(request, result, source, lifecycles):
-    """Bind each member transition to the already-verified Pass TurnEnd and its evidence."""
-    combat = request.state_snapshot.combat_state
-    actor_id = request.actor_id
-    expired = [event for event in result.proposed_events if event.type == "effect_expired"]
-    reasons = {(event.target_id, event.effect_id, event.origin): event.reason for event in expired}
-    if len(reasons) != len(expired) or reasons.keys() != {
-        op.identity for op in lifecycles if op.effect is None
-    }:
-        _invalid("Hold Person expiry evidence differs from the removed members")
-    saves = [event for event in result.proposed_events if event.type == "save_rolled"]
-    caster_duration_ended = (
-        actor_id == source and combat.concentration_rounds_remaining[source] == 1
+def _ordered_effect_pass_boundaries(request, result, lifecycles, *, source=None):
+    """Check ordered Hold Person and Poison evidence at all actual Turn phases."""
+    snapshot = request.state_snapshot
+    combat = snapshot.combat_state
+    phases, endings = _turn_phase_payloads(
+        result.proposed_events, request.actor_id, combat.turn_serial
     )
-    if caster_duration_ended and reasons != dict.fromkeys(
-        combat.concentration_chain[source], "duration"
-    ):
-        _invalid("Hold Person caster duration must expire every member at its final TurnEnd")
-    for op in lifecycles:
-        clock = op.expected_lifecycle.state if op.expected_lifecycle is not None else None
-        reason = reasons.get(op.identity)
-        if reason == "duration":
-            if not caster_duration_ended and (
-                clock is None
-                or not clock.expires_at(actor_id, "end", combat.turn_serial, combat.round_number)
-            ):
-                _invalid("Hold Person member duration is outside its TurnEnd boundary")
-            continue
-        if (
-            reason not in (None, "save_succeeded")
-            or clock is None
-            or not clock.repeats_at(actor_id, combat.turn_serial)
-            or clock.application.save_ability != "wis"
-            or [
-                (save.ability, save.dc, save.succeeded)
-                for save in saves
-                if save.target_id == actor_id
+    serials = {(actor, rnd): serial for actor, rnd, serial in endings}
+    original = {record.identity: record.state for record in combat.effect_lifecycles}
+    links = {record.identity: record.statuses for record in combat.conditions_by_effect}
+    clocks = {
+        effect_identity(effect): original.get(effect_identity(effect))
+        for effect in snapshot.effect_states
+    }
+    original_chain = tuple(combat.concentration_chain.get(source, ()))
+    chain = list(original_chain)
+    original_remaining = combat.concentration_rounds_remaining.get(source)
+    if clocks.keys() != links.keys() or (chain and original_remaining is None):
+        _invalid("TurnEnd evidence requires the complete fixed effect graph")
+    remaining = original_remaining
+    verified_skips = set()
+    rolled = False
+    original_conditions = {
+        actor.entity_id: tuple(actor.conditions) for actor in snapshot.character_states
+    }
+    conditions = dict(original_conditions)
+
+    def verify_expiry(events, identity, reason):
+        """Consume the exact effect and linked condition evidence at this boundary."""
+        target, effect_id, origin = identity[:3]
+        del clocks[identity]
+        if identity in chain:
+            chain.remove(identity)
+        shared = {
+            status for other in clocks if other[:2] == identity[:2] for status in links[other]
+        }
+        conditions[target] = tuple(
+            condition
+            for condition in conditions[target]
+            if not (
+                condition.source_effect_id == effect_id
+                and condition.condition in links[identity]
+                and condition.condition not in shared
+            )
+        )
+        remaining_statuses = {condition.condition for condition in conditions[target]}
+        expected = (
+            EffectExpired(
+                target_id=target,
+                effect_id=effect_id,
+                origin=origin,
+                reason=reason,
+                effect_instance_id=identity[3] if len(identity) == 4 else None,
+            ),
+            *(
+                ConditionRemoved(target_id=target, condition=status)
+                for status in links[identity]
+                if status not in remaining_statuses
+            ),
+        )
+        for event in expected:
+            if next(events, None) != event:
+                _invalid("Effect expiry lacks its ordered TurnEnd evidence")
+
+    for (actor, phase, rnd), packet in phases.items():
+        if phase == "turn_start":
+            statuses = [
+                status for identity in clocks if identity[0] == actor for status in links[identity]
             ]
-            != [("wis", clock.application.save_dc, reason == "save_succeeded")]
-        ):
-            _invalid("Hold Person member transition lacks its due TurnEnd save evidence")
+            if conditions_block_actions(statuses):
+                verified_skips.add((rnd, actor))
+        if phase != "turn_end":
+            if packet:
+                _invalid("Turn effects were proposed outside a supported TurnEnd")
+            continue
+        events = iter(packet)
+        serial = serials[actor, rnd]
+        for identity, clock in tuple(clocks.items()):
+            if clock is None or actor in combat.dead_ids:
+                continue
+            if clock.repeats_at(actor, serial):
+                save = next(events, None)
+                app = clock.application
+                if (
+                    save is None
+                    or save.type != "save_rolled"
+                    or (save.target_id, save.ability, save.dc)
+                    != (actor, app.save_ability, app.save_dc)
+                ):
+                    _invalid("Effect repeat lacks its ordered TurnEnd save evidence")
+                rolled = True
+                clock = clocks[identity] = clock.repeated(serial)
+                if save.succeeded:
+                    verify_expiry(events, identity, "save_succeeded")
+                    continue
+            if clock.expires_at(actor, "end", serial, rnd):
+                verify_expiry(events, identity, "duration")
+        if actor == source and chain:
+            remaining = concentration_rounds_after_turn_end(remaining)
+            if remaining is None:
+                for identity in tuple(chain):
+                    if next(events, None) != ConcentrationDropped(
+                        target_id=source, effect_name=identity[1]
+                    ):
+                        _invalid("Concentration duration lacks its ordered TurnEnd evidence")
+                    verify_expiry(events, identity, "duration")
+        if next(events, None) is not None:
+            _invalid("TurnEnd contains an extra save or expiry event")
 
-
-def _ordered_effect_pass_boundaries(request, result, lifecycles, *, source=None, hold=None):
-    """Bind each ordered repeat and expiry to its own clock and TurnEnd evidence."""
-    combat = request.state_snapshot.combat_state
-    actor_id = request.actor_id
-    expired = [event for event in result.proposed_events if event.type == "effect_expired"]
-    reasons = {(event.target_id, event.effect_id, event.origin): event.reason for event in expired}
-    if len(reasons) != len(expired) or reasons.keys() != {
-        op.identity for op in lifecycles if op.effect is None
-    }:
-        _invalid("Paired effect expiry evidence differs from removed identities")
-    events = result.proposed_events
-    phase = [
-        index
-        for index, event in enumerate(events)
-        if event.type == "turn_phase" and event.phase == "turn_end" and event.actor_id == actor_id
+    changed = {
+        identity: clocks.get(identity)
+        for identity in links
+        if identity not in clocks or clocks[identity] != original.get(identity)
+    }
+    proposed = {
+        op.identity: None if op.lifecycle is None else op.lifecycle.state for op in lifecycles
+    }
+    if len(proposed) != len(lifecycles) or proposed != changed:
+        _invalid("Effect transitions differ from their actual TurnEnd evidence")
+    expected_concentration = (tuple(chain), remaining if chain else None)
+    concentrations = [
+        (op.chain, op.rounds)
+        for op in result.state_delta.operations
+        if type(op) is delta.ConcentrationUpdate
     ]
-    ended = [
-        index
-        for index, event in enumerate(events)
-        if event.type == "turn_ended" and event.actor_id == actor_id
-    ]
-    if len(phase) != 1 or len(ended) != 1 or phase[0] >= ended[0]:
-        _invalid("Effect boundary lacks its outgoing actor's TurnEnd")
-    if any(
-        not phase[0] < index < ended[0]
-        for index, event in enumerate(events)
-        if event.type in {"save_rolled", "effect_expired", "condition_removed"}
+    if concentrations != (
+        []
+        if expected_concentration == (original_chain, original_remaining)
+        else [expected_concentration]
     ):
-        _invalid("Effect consequence is outside its outgoing TurnEnd")
-    saves = [(index, event) for index, event in enumerate(events) if event.type == "save_rolled"]
-    updates = {op.identity: op for op in lifecycles}
-    due = []
-    save_index = 0
-    for effect in request.state_snapshot.effect_states:
-        identity = effect_identity(effect)
-        clock = next(
-            record.state for record in combat.effect_lifecycles if record.identity == identity
-        )
-        reason = reasons.get(identity)
-        cap_due = clock.expires_at(actor_id, "end", combat.turn_serial, combat.round_number)
-        source_duration = (
-            identity == hold
-            and actor_id == source
-            and combat.concentration_rounds_remaining[source] == 1
-        )
-        repeat = clock.repeats_at(actor_id, combat.turn_serial)
-        if repeat:
-            if save_index >= len(saves):
-                _invalid("Paired effect omitted its due repeat save")
-            at, save = saves[save_index]
-            save_index += 1
-            if (save.target_id, save.ability, save.dc) != (
-                actor_id,
-                clock.application.save_ability,
-                clock.application.save_dc,
-            ):
-                _invalid("Paired effect save differs from its fixed clock")
-            due.append(at)
-            expected_reason = (
-                "save_succeeded" if save.succeeded else "duration" if cap_due else None
-            )
-        else:
-            expected_reason = "duration" if cap_due or source_duration else None
-        if reason != expected_reason or (identity in updates) != (
-            repeat or expected_reason is not None
-        ):
-            _invalid("Paired effect transition differs from its due clock and result")
-        if identity in updates and (updates[identity].effect is None) != (
-            expected_reason is not None
-        ):
-            _invalid("Paired effect update does not match its expiry")
-        if expected_reason is not None:
-            expiry_at = next(
-                index
-                for index, event in enumerate(events)
-                if event.type == "effect_expired"
-                and (event.target_id, event.effect_id, event.origin) == identity
-            )
-            if repeat and expiry_at <= due[-1]:
-                _invalid("Paired expiry preceded its repeat save")
-            if save_index < len(saves) and expiry_at >= saves[save_index][0]:
-                _invalid("Paired expiry followed the next effect save")
-    if save_index != len(saves):
-        _invalid("Paired effect emitted an extra save")
+        _invalid("Concentration transition differs from the actual caster TurnEnd")
+    if result.rng_transition.state_changed != rolled:
+        _invalid("TurnEnd RNG transition differs from its repeat saves")
+    changed_conditions = {
+        actor: value for actor, value in conditions.items() if value != original_conditions[actor]
+    }
+    return verified_skips, changed_conditions
 
 
 def _hold_knockout(request, result, caster, chain):
@@ -1267,8 +1349,8 @@ def _hold_knockout(request, result, caster, chain):
         _invalid("Knockout cannot change death saves outside the dying actor's TurnStart")
 
 
-def hold_effect_changes(request, result, source, pair=None):
-    """Guard Hold Person and its optional Poison peer against fixed encounter input."""
+def hold_effect_changes(request, result, source):
+    """Guard Hold Person and independently timed effects against fixed encounter input."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     payload = request.payload
@@ -1280,15 +1362,6 @@ def hold_effect_changes(request, result, source, pair=None):
     old_links = {e.identity: e for e in combat.conditions_by_effect}
     if len(old_effects) != len(snapshot.effect_states) or len(concentrations) > 1:
         _invalid("Duplicate effect or concentration transition")
-    if pair is not None and (
-        set(old_effects) != set(pair)
-        or set(old_clocks) != set(pair)
-        or set(old_links) != set(pair)
-        or len(old_clocks) != 2
-        or len(old_links) != 2
-        or combat.concentration_chain != {source: [pair[0]]}
-    ):
-        _invalid("Paired effect graph differs from its complete fixed identities")
     actors = {a.entity_id: a for a in snapshot.character_states}
     caster = actors[source]
     damage = sum(
@@ -1348,30 +1421,18 @@ def hold_effect_changes(request, result, source, pair=None):
             _invalid("Effect lifecycle pre-value differs from fixed input")
         if op.effect is None:
             if not any(
-                event.type == "effect_expired"
-                and (event.target_id, event.effect_id, event.origin) == op.identity
+                event.type == "effect_expired" and event.identity == op.identity
                 for event in result.proposed_events
             ):
                 _invalid("Effect removal lacks matching expiry evidence")
             final_effects.pop(op.identity)
         else:
             if (
-                op.lifecycle.state.last_repeat_turn_serial != combat.turn_serial
-                or not any(
-                    event.type == "turn_phase"
-                    and event.phase == "turn_end"
-                    and event.actor_id == op.identity[0]
-                    for event in result.proposed_events
-                )
-                or not any(
-                    event.type == "save_rolled"
-                    and event.target_id == op.identity[0]
-                    and event.ability == op.lifecycle.state.application.save_ability
-                    and not event.succeeded
-                    for event in result.proposed_events
-                )
+                payload.intent_type != "pass"
+                or op.effect != op.expected_effect
+                or op.lineage != op.expected_lineage
             ):
-                _invalid("Repeat-save clock lacks its target TurnEnd evidence")
+                _invalid("Repeat-save clock may only advance unchanged facts at an actual TurnEnd")
             final_effects[op.identity] = op.effect
     if len({op.identity for op in lifecycles}) != len(lifecycles):
         _invalid("Duplicate effect lifecycle transition")
@@ -1402,12 +1463,10 @@ def hold_effect_changes(request, result, source, pair=None):
         chain = op.chain
     else:
         chain = tuple(combat.concentration_chain[source])
-    expected_chain = (
-        set(final_effects) if pair is None else set(final_effects).intersection({pair[0]})
-    )
+    expected_chain = set(final_effects).intersection(combat.concentration_chain[source])
     if set(chain) != expected_chain or len(chain) != len(expected_chain):
         _invalid("Hold Person graph transition is incomplete")
-    if payload.intent_type == "pass" or zero_hp:
+    if zero_hp:
         expected_conditions = {}
         removed_effect_ids = {}
         for op in lifecycles:
@@ -1431,6 +1490,11 @@ def hold_effect_changes(request, result, source, pair=None):
         if condition_changes != expected_conditions:
             _invalid("Hold Person conditions do not match its graph transition")
     if payload.intent_type == "pass":
+        verified_skips, expected_conditions = _ordered_effect_pass_boundaries(
+            request, result, lifecycles, source=source
+        )
+        if condition_changes != expected_conditions:
+            _invalid("Hold Person conditions do not match its graph transition")
         _turn_intent_scope(
             request,
             result,
@@ -1440,13 +1504,8 @@ def hold_effect_changes(request, result, source, pair=None):
                 delta.ConditionsUpdate,
             ),
             condition_changes=expected_conditions,
+            verified_skips=verified_skips,
         )
-        if pair is None:
-            _hold_pass_boundaries(request, result, source, lifecycles)
-        else:
-            _ordered_effect_pass_boundaries(
-                request, result, lifecycles, source=source, hold=pair[0]
-            )
     base = delta_changes(
         request,
         result,
@@ -1460,55 +1519,45 @@ def hold_effect_changes(request, result, source, pair=None):
 
 
 def poison_effect_changes(request, result, loader):
-    """Adopt one surviving canonical Poison clock through a public Pass only."""
+    """Adopt independently timed canonical Poison sources through a public Pass."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     if not _poison_only(snapshot) or effect_turn_support_failure(snapshot, loader) is not None:
         _invalid("Poison continuation differs from its complete bound graph")
-    (effect,) = snapshot.effect_states
-    identity = effect_identity(effect)
-    clocks = combat.effect_lifecycles
-    links = combat.conditions_by_effect
+    effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
+    clocks = {clock.identity: clock for clock in combat.effect_lifecycles}
+    links = {link.identity: link for link in combat.conditions_by_effect}
     if (
         combat.concentration_chain
         or combat.concentration_rounds_remaining
-        or len(clocks) != 1
-        or len(links) != 1
-        or clocks[0].identity != identity
-        or links[0].identity != identity
+        or clocks.keys() != effects.keys()
+        or links.keys() != effects.keys()
+        or len(effects) != len(snapshot.effect_states)
+        or len(clocks) != len(combat.effect_lifecycles)
+        or len(links) != len(combat.conditions_by_effect)
     ):
         _invalid("Poison continuation has an unrelated effect owner")
     operations = result.state_delta.operations
     updates = [op for op in operations if type(op) is delta.EffectLifecycleUpdate]
-    if len(updates) > 1 or any(type(op) is delta.ConcentrationUpdate for op in operations):
+    if any(type(op) is delta.ConcentrationUpdate for op in operations):
         _invalid("Poison continuation proposed an unrelated graph transition")
-    if updates:
-        op = updates[0]
+    for op in updates:
+        effect = effects.get(op.identity)
         if (
             op.combat_id != combat.combat_id
-            or op.identity != identity
+            or effect is None
             or op.expected_effect != effect
-            or op.expected_lifecycle != clocks[0]
-            or op.expected_lineage != links[0]
+            or op.expected_lifecycle != clocks[op.identity]
+            or op.expected_lineage != links[op.identity]
         ):
             _invalid("Poison lifecycle pre-value differs from fixed input")
         if op.effect is not None and (
-            op.effect != effect
-            or op.lineage != links[0]
-            or op.lifecycle is None
-            or op.lifecycle.state.last_repeat_turn_serial != combat.turn_serial
+            op.effect != effect or op.lineage != links[op.identity] or op.lifecycle is None
         ):
             _invalid("Poison repeat changed unrelated effect facts")
         if op.effect is None and (op.lifecycle is not None or op.lineage is not None):
             _invalid("Poison expiry retained a clock or condition lineage")
-    _ordered_effect_pass_boundaries(request, result, updates)
-    target = next(actor for actor in snapshot.character_states if actor.entity_id == identity[0])
-    removed = bool(updates and updates[0].effect is None)
-    expected_conditions = (
-        {identity[0]: tuple(c for c in target.conditions if c.source_effect_id != identity[1])}
-        if removed and links[0].statuses
-        else {}
-    )
+    _, expected_conditions = _ordered_effect_pass_boundaries(request, result, updates)
     actual_conditions = {
         op.target_id: op.value for op in operations if type(op) is delta.ConditionsUpdate
     }
@@ -1516,12 +1565,6 @@ def poison_effect_changes(request, result, loader):
         type(op) is delta.ConditionsUpdate for op in operations
     ):
         _invalid("Poison condition transition differs from its expiry")
-    if [
-        (event.target_id, event.condition)
-        for event in result.proposed_events
-        if event.type == "condition_removed"
-    ] != ([(identity[0], status) for status in links[0].statuses] if removed else []):
-        _invalid("Poison condition removal lacks exact event evidence")
     _turn_intent_scope(
         request,
         result,
@@ -1529,19 +1572,25 @@ def poison_effect_changes(request, result, loader):
         condition_changes=expected_conditions,
     )
     base = delta_changes(request, result, effect_operations=(delta.EffectLifecycleUpdate,))
-    return (*base, *(("effect_lifecycle", identity, "update", op) for op in updates))
+    return (*base, *(("effect_lifecycle", op.identity, "update", op) for op in updates))
 
 
 def haste_effect_changes(request, result):
     """Admit bounded Haste turn effects and the ordinary handoff."""
-    adopted, condition_changes, target, final_effects = haste_pass_admission(request, result)
+    phases, endings = _turn_phase_payloads(
+        result.proposed_events, request.actor_id, request.state_snapshot.combat_state.turn_serial
+    )
+    adopted, condition_changes, target, final_effects, skipped_actor = haste_pass_admission(
+        request, result, phases, endings
+    )
     effect_operations = HASTE_LIFECYCLE_OPERATIONS
     _turn_intent_scope(
         request,
         result,
         effect_operations=(*effect_operations, delta.ConditionsUpdate),
         condition_changes=condition_changes,
-        effect_movement=(target, final_effects),
+        effect_movement=((target,), final_effects),
+        skipped_actor=skipped_actor,
     )
     base = delta_changes(
         request, result, effect_operations=effect_operations, effect_targets=(target,)
@@ -1552,7 +1601,7 @@ def haste_effect_changes(request, result):
 def _turn_phase_payloads(events, actor_id, serial):
     """Collect rule consequences and clock inputs at the emitted turn phases."""
     if not events or events[0] != IntentSubmitted(actor_id=actor_id, intent_type="pass"):
-        _invalid("TurnStart damage lacks its authorized Pass")
+        _invalid("Turn phase evidence lacks its authorized Pass")
     payloads = {}
     endings = []
     phase = None
@@ -1664,7 +1713,7 @@ def _burning_pass_changes(request, result, plain, target_id, source_id, loader):
         adopted, conditions, phase, expiry, target, effects = lethargy_pass_expiry(
             plain, result, endings
         )
-        movement = (target, effects)
+        movement = ((target,), effects)
         if phase is not None and tuple(phases.pop(phase)) != expiry:
             _invalid("Lethargy lacks ordered expiry evidence at the covered TurnEnd")
 
@@ -2080,6 +2129,11 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
                 _invalid("Proposed mechanical event refers to an actor outside the snapshot")
     if result.status != "accepted":
         return result, ()
+    if closed_rounds(result) and not (
+        request.operation_kind == "combat.close"
+        or (request.operation_kind == "combat.intent" and request.payload.intent_type == "pass")
+    ):
+        _invalid("Only a Pass or CombatClose can propose a Round closure")
     if (
         request.operation_kind == "combat.intent"
         and request.payload.intent_type == "attack"
@@ -2262,7 +2316,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         and (
             source := _hold_source(request.state_snapshot)
             or (
-                _hold_poison_source(request.state_snapshot)
+                hold_poison_source(request.state_snapshot)
                 if request.payload.intent_type == "pass"
                 else None
             )
@@ -2270,9 +2324,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         is not None
         and (request.payload.intent_type == "pass" or request.payload.target_id == source)
     ):
-        return result, hold_effect_changes(
-            request, result, source, hold_poison_pair(request.state_snapshot)
-        )
+        return result, hold_effect_changes(request, result, source)
     if (
         request.operation_kind == "combat.intent"
         and request.payload.intent_type == "pass"
@@ -2302,20 +2354,21 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         if has_haste_effects(request.state_snapshot):
             return result, haste_effect_changes(request, result)
         snapshot = request.state_snapshot
-        if has_speed_effects(snapshot):
+        if snapshot.duration_clocks or has_speed_effects(snapshot):
             if loader is None or speed_effect_support_failure(snapshot, loader) is not None:
                 _invalid("Pass result requires the bound speed effect graph")
-            adopted, target, final_effects = speed_effect_pass_admission(request, result)
-            operations = (delta.EffectLifecycleUpdate,)
+            adopted, final_effects = speed_effect_pass_admission(request, result)
+            targets = {effect.target_id for effect in snapshot.effect_states}
+            operations = (delta.EffectLifecycleUpdate, delta.CombatDurationClockUpdate)
             _turn_intent_scope(
                 request,
                 result,
                 effect_operations=operations,
-                effect_movement=(target, final_effects),
+                effect_movement=(targets, final_effects),
                 effect_speed=speed_with_effects,
             )
             base = delta_changes(
-                request, result, effect_operations=operations, effect_targets=(target,)
+                request, result, effect_operations=operations, effect_targets=targets
             )
             return result, (*base, *adopted)
         dying = _dying_pass_actor(snapshot, request.actor_id)
@@ -2591,6 +2644,25 @@ class RulesAdapter:
                     }
         try:
             components = self.characters.rule_components(sid, roster)
+            if self.loader.spell_turn_clock_ids:
+                exact_effects = {
+                    effect_reference(
+                        effect["target_id"],
+                        effect["id"],
+                        effect["origin"],
+                        effect.get("effect_instance_id"),
+                    )
+                    for effect in components["effect_states"]
+                }
+                clocks = [
+                    asdict(clock)
+                    for clock in self.characters.effects.combat_duration_clocks(
+                        sid, state["combat_id"]
+                    )
+                    if clock.identity in exact_effects
+                ]
+                if clocks:
+                    components["duration_clocks"] = clocks
             actors = self.characters.combat_rule_actors(
                 sid, roster, components["inventory_state"]["entries"]
             )
@@ -2628,7 +2700,7 @@ class RulesAdapter:
                 snapshot = snapshot.model_copy(
                     update={"combat_state": snapshot.combat_state.model_copy(update=shield_fields)}
                 )
-            if for_pass and not has_speed_effects(snapshot):
+            if for_pass and not (snapshot.duration_clocks or has_speed_effects(snapshot)):
                 independent = self.characters.effects.world_passive_identities(sid, roster)
                 if independent:
                     snapshot = snapshot.model_copy(
@@ -2988,10 +3060,11 @@ class RulesAdapter:
                     and (
                         not _has_combat_effects(snapshot)
                         or _hold_source(snapshot) is not None
-                        or _hold_poison_source(snapshot) is not None
+                        or hold_poison_source(snapshot) is not None
                         or _poison_only(snapshot)
                         or has_haste_effects(snapshot)
                         or has_speed_effects(snapshot)
+                        or snapshot.duration_clocks
                         or supports_fixed_combat_regions(snapshot, self.loader)
                         or any(effect.id == BURNING_EFFECT_ID for effect in snapshot.effect_states)
                     )
@@ -3038,6 +3111,7 @@ class RulesAdapter:
                 "haste_graph",
                 "combat_effect",
                 "effect_lifecycle",
+                "combat_duration_clock",
                 "hold_concentration",
                 "effect_follow_up",
                 "shield_graph",
@@ -3157,6 +3231,10 @@ class RulesAdapter:
                 )
             elif component == "effect_lifecycle":
                 self.characters.effects.apply_lifecycle(sid, value)
+            elif component == "combat_duration_clock":
+                self.characters.effects.apply_combat_duration(
+                    sid, value.combat_id, expected=value.expected, clock=value.value
+                )
             elif component == "effect_follow_up":
                 self.characters.effects.apply_follow_up(sid, value)
             elif component == "hold_concentration":
@@ -3269,7 +3347,10 @@ class RulesAdapter:
                     and command.payload.spell_id is not None
                     and spell_attack_has_speed_effect(self.loader, command.payload.spell_id)
                 )
-                or (command.payload.intent_type in {"move", "pass"} and has_speed_effects(snapshot))
+                or (
+                    command.payload.intent_type in {"move", "pass"}
+                    and (has_speed_effects(snapshot) or snapshot.duration_clocks)
+                )
             )
             else WARD_SPELL_SCHEMA_VERSION
             if type(command.payload) is ExplorationSpellCastPayload

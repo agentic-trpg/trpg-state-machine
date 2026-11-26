@@ -68,6 +68,14 @@ def close_command(sm, sid, package, context, key="close.modern"):
     )
 
 
+def _closure_events(sm, sid, package, context, receipt):
+    return [
+        event.payload["engine_event"]
+        for event in sm.read_events(sid, package, context=context)
+        if event.event_seq in receipt.event_seqs and event.event_type == "combat.engine_event"
+    ]
+
+
 @pytest.mark.parametrize("tpk", [False, True])
 def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, context, tpk):
     sm, sid, package, assets, data = modern_setup(tmp_path, package_data, context, tpk=tpk)
@@ -108,10 +116,21 @@ def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, 
         )
         assert second.error_code == "combat_ended"
         assert sm.read_session(sid, package, context=context).character.xp == saved.character.xp
-        assert (
-            sm.read_events(sid, package, context=context)[-1].payload["engine_event"]["reason"]
-            == closure.reason
-        )
+        combat = before.combat_state
+        current = combat.initiative_ids[combat.current_turn_index]
+        assert after.combat_state.last_ended_turn == (combat.round_number, current)
+        assert after.combat_state.turn_serial == combat.turn_serial
+        assert _closure_events(sm, sid, package, context, receipt) == [
+            {
+                "type": "turn_phase",
+                "actor_id": current,
+                "phase": "turn_end",
+                "round_number": combat.round_number,
+            },
+            {"type": "turn_ended", "actor_id": current},
+            {"type": "round_ended", "round_number": before.combat_state.round_number},
+            {"type": "combat_ended", "reason": closure.reason},
+        ]
         data_path = tmp_path / "package.json"
         data_path.write_text(json.dumps(data), "utf-8")
     worker = subprocess.run(
@@ -150,7 +169,16 @@ def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, 
         "deaths",
         "resources",
         "xp_owner",
+        "outcome",
         "event",
+        "round_missing",
+        "round_wrong",
+        "round_duplicate",
+        "round_misordered",
+        "phase_owner",
+        "phase_missing",
+        "cursor_expected",
+        "cursor_value",
         "missing_close",
         "duplicate",
         "unrelated_operation",
@@ -170,6 +198,8 @@ def test_malformed_real_closure_leaves_all_sqlite_rows_and_allows_retry(
             raw = result.model_dump(mode="json")
             ops = raw["state_delta"]["operations"]
             close = next(op for op in ops if op["kind"] == "combat.close")
+            turn = next(op for op in ops if op["kind"] == "combat.turn_update")
+            events = raw["proposed_events"]
             pc = command.actor_id
             if fault == "combat":
                 close["combat_id"] = "other"
@@ -183,8 +213,26 @@ def test_malformed_real_closure_leaves_all_sqlite_rows_and_allows_retry(
                 close["historical"]["expended_resources"] = {pc: {"spell_slot_1": 1}}
             elif fault == "xp_owner":
                 close["xp_increments"] = {NPC: 25}
+            elif fault == "outcome":
+                close["reason"] = events[-1]["reason"] = "defeat_tpk"
             elif fault == "event":
-                raw["proposed_events"][0]["reason"] = "defeat_tpk"
+                events[-1]["reason"] = "defeat_tpk"
+            elif fault == "round_missing":
+                events.pop(-2)
+            elif fault == "round_wrong":
+                events[-2]["round_number"] += 1
+            elif fault == "round_duplicate":
+                events.insert(-2, events[-2].copy())
+            elif fault == "round_misordered":
+                events[-2:] = events[-2:][::-1]
+            elif fault == "phase_owner":
+                events[0]["actor_id"] = NPC
+            elif fault == "phase_missing":
+                events.pop(0)
+            elif fault == "cursor_expected":
+                turn["expected"]["last_ended_turn"] = [1, NPC]
+            elif fault == "cursor_value":
+                turn["value"]["turn_serial"] += 1
             elif fault == "missing_close":
                 raw["state_delta"]["operations"] = []
             elif fault == "duplicate":
@@ -233,6 +281,76 @@ def test_closure_storage_failure_rolls_back_and_retry_once(tmp_path, package_dat
         after = stored_state(tmp_path / "modern.db")
         assert sm.submit_command(command, package, context=context) == receipt
         assert stored_state(tmp_path / "modern.db") == after
+
+
+@pytest.mark.parametrize("dead_cursor", [False, True], ids=["settled-turn", "dead-cursor"])
+def test_closure_does_not_invent_a_turn_end(tmp_path, package_data, context, dead_cursor):
+    sm, sid, package, _, _ = modern_setup(tmp_path, package_data, context)
+    with sm:
+        session = sm.read_session(sid, package, context=context)
+        if dead_cursor:
+            # Model the cursor left behind by a terminal death in its own TurnStart.
+            combat = sm.read_combat_snapshot(sid, package, context=context).combat_state
+            with sm._transaction(write=True):
+                sm._combat_records.update_rule_state(
+                    sid, "current_turn_index", combat.initiative_ids.index(NPC)
+                )
+                sm._combat_records.update_rule_state(sid, "turn_serial", combat.turn_serial + 1)
+        else:
+            passed = sm.submit_command(
+                TypedCommand(
+                    sid,
+                    "pass.terminal",
+                    session.pc_actor_id,
+                    "combat.intent",
+                    CombatIntentPayload(intent_type="pass"),
+                    session.world_version,
+                ),
+                package,
+                context=context,
+            )
+            assert passed.status == "committed", passed
+        before = sm.read_combat_snapshot(sid, package, context=context).combat_state
+        current = before.initiative_ids[before.current_turn_index]
+        assert current == (NPC if dead_cursor else session.pc_actor_id)
+        if dead_cursor:
+            assert current in before.dead_ids and before.last_ended_turn is None
+        else:
+            assert before.last_ended_turn == (before.round_number, current)
+        rng = sm.read_rng_context(sid, package, context=context)
+        close = close_command(sm, sid, package, context)
+        real = sm._rules._evaluate_dnd
+
+        async def fabricate_phase(request):
+            result = await real(request)
+            raw = result.model_dump(mode="json")
+            raw["proposed_events"][:0] = [
+                {
+                    "type": "turn_phase",
+                    "actor_id": current,
+                    "phase": "turn_end",
+                    "round_number": before.round_number,
+                },
+                {"type": "turn_ended", "actor_id": current},
+            ]
+            return RuleEvaluationResult.model_validate_json(json.dumps(raw))
+
+        sm._rules._evaluate_dnd = fabricate_phase
+        with pytest.raises(StateMachineError) as error:
+            sm.submit_command(close, package, context=context)
+        assert error.value.code == "invalid_rule_result"
+        assert sm.read_combat_snapshot(sid, package, context=context).combat_state == before
+        sm._rules._evaluate_dnd = real
+        receipt = sm.submit_command(close, package, context=context)
+        assert receipt.status == "committed", receipt
+        assert _closure_events(sm, sid, package, context, receipt) == [
+            {"type": "round_ended", "round_number": before.round_number},
+            {"type": "combat_ended", "reason": "victory"},
+        ]
+        after = sm.read_combat_snapshot(sid, package, context=context).combat_state
+        assert after.last_ended_turn == before.last_ended_turn
+        assert after.turn_serial == before.turn_serial
+        assert sm.read_rng_context(sid, package, context=context) == rng
 
 
 def test_nonterminal_conflict_and_revoked_npc_grant(tmp_path, package_data, context):

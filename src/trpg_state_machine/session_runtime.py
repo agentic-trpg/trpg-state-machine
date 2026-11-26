@@ -173,36 +173,88 @@ class SessionRuntime:
         """Delegate completion of a time-wait reply and return its events."""
         return [] if self.time is None else self.time.waits.finish(row, package, command, events)
 
-    def coordinate_combat_time(self, row, package, command_id, previous_round, event_offset=0):
-        """Advance the shared clock once for a committed RE round transition."""
-        import json
+    def coordinate_combat_time(
+        self, row, package, command_id, combat_before, round_ends, event_offset=0
+    ):
+        """Adopt verified Round closures as clock work in the caller's write scope.
 
-        if self.time is None or previous_round is None:
+        The fixed pre-state and staged encounter bind the ordered RoundEnded events.
+        A bounded advance can leave a durable target for the remaining clock work.
+        """
+        if self.time is None or not round_ends:
             return []
-        combat = self._conn.execute(
-            "SELECT state_json FROM combats WHERE session_id=?", (row["session_id"],)
+        sid = row["session_id"]
+        staged = self._conn.execute(
+            "SELECT json_extract(state_json, '$.round_number'), "
+            "json_extract(state_json, '$.ended') FROM combats "
+            "WHERE session_id=? AND combat_id=?",
+            (sid, combat_before.combat_id),
         ).fetchone()
-        state = json.loads(combat[0])
-        rounds = state["round_number"] - previous_round
-        if rounds < 0 or rounds > 1:
-            raise StateMachineError("invalid_rule_result", "Unexpected Round transition")
-        events = []
-        if rounds:
-            binding, current = self.time.world.facts.time_state(row["session_id"])
-            # Legacy ticks retain their historical increment without a seconds conversion.
-            target = (
-                deadline_after_seconds(
-                    binding, current, self.time.world.loader.round_duration_seconds
-                )
-                if type(binding) is TimeBinding
-                else current + 6
+        if staged is None or combat_before.ended:
+            raise StateMachineError("invalid_rule_result", "Round closure differs from Encounter")
+        current_round, ended = staged
+        if len(round_ends) != current_round + int(ended) - combat_before.round_number or any(
+            event.round_number != expected
+            for expected, event in enumerate(round_ends, combat_before.round_number)
+        ):
+            raise StateMachineError(
+                "invalid_rule_result", "Round closures differ from staged rounds"
             )
-            staged_row = dict(row)
-            staged_row["event_seq"] += event_offset
-            events = self.time._advance(staged_row, package, target, command_id, "combat", 8)
-        if rounds or state["ended"]:
-            self.time.invalidate(row["session_id"])
+        binding, current = self.time.world.facts.time_state(sid)
+        # Legacy ticks retain their historical increment without a seconds conversion.
+        round_ticks = (
+            self.time.world.loader.round_duration_seconds if type(binding) is TimeBinding else 6
+        )
+        target = (
+            deadline_after_seconds(binding, current, round_ticks * len(round_ends))
+            if type(binding) is TimeBinding
+            else current + round_ticks * len(round_ends)
+        )
+        if len(round_ends) > 1 and any(
+            due <= target - round_ticks for _, due in self.time.boundaries(sid, package)
+        ):
+            raise StateMachineError(
+                "unsupported_time_consumer",
+                "A world-time consumer precedes a later evaluated Round",
+            )
+        staged_row = dict(row)
+        staged_row["event_seq"] += event_offset
+        events = []
+        for boundary in range(current + round_ticks, target + 1, round_ticks):
+            clock_events = self.time._advance(
+                staged_row, package, boundary, command_id, "combat", 8
+            )
+            events.extend(clock_events)
+            staged_row["event_seq"] += len(clock_events)
+            if boundary < target and self.time.progress(sid)["status"] != "completed":
+                raise StateMachineError(
+                    "unsupported_time_consumer",
+                    "A later Round needs an unavailable time continuation",
+                )
+        if ended:
+            self._restore_closed_round_clocks(sid, target, combat_before.combat_id)
+        self.time.invalidate(sid)
         return events
+
+    def _restore_closed_round_clocks(self, sid, target, combat_id=None):
+        """Restore surviving clocks only from the completed combat-time target."""
+        if self.time.progress(sid)["status"] != "completed":
+            return False
+        world = self.time.world
+        if world.facts.time_state(sid)[1] != target:
+            raise StateMachineError("invalid_time_consumer", "Completed Round missed its target")
+        if combat_id is None:
+            ended = self._conn.execute(
+                "SELECT combat_id FROM combats WHERE session_id=? "
+                "AND json_extract(state_json, '$.ended')=1",
+                (sid,),
+            ).fetchone()
+            if ended is None:
+                return False
+            combat_id = ended[0]
+        from .combat_effect_clocks import restore_elapsed_effect_clocks
+
+        return restore_elapsed_effect_clocks(world, world.loader, sid, combat_id)
 
     def prepare_timed_command(self, command, package, context, fingerprint):
         """Pin the authorized operation's target once, before its business snapshot.
@@ -337,9 +389,12 @@ class SessionRuntime:
             events = self.time._advance(
                 row, package, admission["target_tick"], command.command_id, admission["source"], 8
             )
+            restored = admission["source"] == "combat" and self._restore_closed_round_clocks(
+                sid, admission["target_tick"]
+            )
             version = (
                 self.stage_outcome(effective, row, package, events)
-                if events
+                if events or restored
                 else row["world_version"]
             )
             ready = self.time.progress(sid)["status"] == "completed"

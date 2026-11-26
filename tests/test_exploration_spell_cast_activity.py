@@ -144,7 +144,10 @@ def test_canonical_detect_magic_ritual_hands_focus_to_effect(timed_spell_world, 
         group = sm._world.characters.effects.concentration_group(sid, start.actor_id)
         assert group is not None
         assert group.casting_activity_id is None
-        assert group.actor_members == ((start.actor_id, effects[0].id, effects[0].origin),)
+        assert effects[0].effect_instance_id
+        assert group.actor_members == (
+            (start.actor_id, effects[0].id, effects[0].origin, effects[0].effect_instance_id),
+        )
         assert first_level_balance(sm, start) == 0
         assert _progress(session, start, "detect-ritual").status == "completed"
         continued = submit_time(session, AdvanceSessionTime(617), "detect-continue")

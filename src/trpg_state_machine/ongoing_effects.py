@@ -5,8 +5,14 @@ remain with the bound Rule Engine; every mutation uses the caller's UnitOfWork.
 """
 
 from dataclasses import dataclass
+from uuid import uuid4
 
-from dnd5e_engine.effect_lifecycle import conditions_after_effect_application
+from dnd5e_engine.effect_lifecycle import (
+    EffectIdentity,
+    conditions_after_effect_application,
+    effect_identity,
+    effect_reference,
+)
 from dnd5e_engine.evaluation_aid import reviewed_hp_bonus
 from dnd5e_engine.evaluation_bardic_check import BARDIC_INSPIRATION_DIE_SIDES
 from dnd5e_engine.evaluation_effects import EffectState
@@ -39,7 +45,16 @@ from .spell_cast_activity import CASTING_FOCUS_PREFIX, casting_focus_id
 def _fixed_region_effect(row, statuses):
     """Check source-scoped lineage against the stored metadata and RE identity."""
     return matches_region_effect_statuses(row["effect_id"], row["origin"], statuses) and all(
-        row[key] is None for key in ("concentration_id", "lifecycle_json", "expires_tick")
+        row[key] is None
+        for key in ("concentration_id", "lifecycle_json", "expires_tick", "duration_combat_id")
+    )
+
+
+def stored_effect_identity(row, *, exact=False) -> EffectIdentity:
+    """Project a fixed Rules Engine key or the exact persisted instance key."""
+    identity = (row["target_id"], row["effect_id"], row["origin"])
+    return (
+        (*identity, row["effect_instance_id"]) if exact or row["identity_projected"] else identity
     )
 
 
@@ -51,7 +66,7 @@ class ConcentrationGroup:
     caster_id: str
     effect_id: str
     rounds_remaining: int
-    actor_members: tuple[tuple[str, str, str], ...]
+    actor_members: tuple[EffectIdentity, ...]
     spatial_member: dict | None
     casting_activity_id: str | None = None
     visual_source: dict | None = None
@@ -70,6 +85,39 @@ class BardicInspirationGrant:
     expires_tick: int
 
 
+@dataclass(frozen=True, slots=True)
+class ElapsedEffectClock:
+    """Fix a possible conversion's elapsed deadline and original spell lineage."""
+
+    identity: EffectIdentity
+    expires_tick: int
+    cast_spell_id: str
+    cast_by: str
+    cast_command_id: str
+    cast_slot_level: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCombatDuration:
+    """Project the current countdown and its last actual consumed Turn."""
+
+    identity: EffectIdentity
+    anchor_actor_id: str
+    phase: str
+    remaining_rounds: int
+    last_consumed_turn_serial: int | None
+
+
+def _combat_duration_values(clock):
+    """Bind the stored countdown fields in database column order."""
+    return (
+        clock.anchor_actor_id,
+        clock.phase,
+        clock.remaining_rounds,
+        clock.last_consumed_turn_serial,
+    )
+
+
 class OngoingEffects:
     """Own target effects and concentration groups in the existing Store."""
 
@@ -82,6 +130,52 @@ class OngoingEffects:
     def _conn(self):
         """Return the Store's scoped connection."""
         return self.store.connection
+
+    def _find_effect(self, sid, identity: EffectIdentity, *, cast_command_id=None):
+        """Read a guarded instance or narrow a legacy reference to exactly one row."""
+        key = (
+            "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=? "
+            "AND effect_id=? AND origin=?"
+        )
+        cast = " AND cast_command_id=?" if cast_command_id is not None else ""
+        extra = (cast_command_id,) if cast_command_id is not None else ()
+        if len(identity) == 4:
+            row = self._conn.execute(
+                "SELECT * FROM ongoing_effects WHERE session_id=? AND effect_instance_id=?",
+                (sid, identity[3]),
+            ).fetchone()
+            if row is None or (
+                cast_command_id is not None and row["cast_command_id"] != cast_command_id
+            ):
+                return None
+            if stored_effect_identity(row, exact=True)[:3] != identity[:3]:
+                raise StateMachineError("invalid_effect", "Effect instance metadata differs")
+            return row
+        rows = self._conn.execute(
+            key + cast + " LIMIT 2",
+            (sid, *identity, *extra),
+        ).fetchall()
+        if len(rows) > 1:
+            raise StateMachineError("invalid_effect", "Effect reference is ambiguous")
+        return rows[0] if rows else None
+
+    def _effect_key(self, sid, identity: EffectIdentity):
+        """Resolve an instance and guard its supplied metadata before a keyed mutation."""
+        row = self._find_effect(sid, identity)
+        if row is None:
+            raise StateMachineError("invalid_effect", "Target effect is missing")
+        return stored_effect_identity(row, exact=True)
+
+    def effect_wire(self, row):
+        """Restore the fixed RE payload, including a producer-supplied instance ID."""
+        target_id, effect_id, origin, *instance = stored_effect_identity(row)
+        return {
+            **self.store.memory.json(row["payload_json"]),
+            "target_id": target_id,
+            "id": effect_id,
+            "origin": origin,
+            **({"effect_instance_id": instance[0]} if instance else {}),
+        }
 
     def initialize(self, sid, effects=()):
         """Adopt initial target effects once in the same component write scope."""
@@ -148,11 +242,24 @@ class OngoingEffects:
         cast_command_id=None,
         cast_slot_level=None,
     ):
-        """Persist one target effect and its links, assigning an ordinal when omitted."""
+        """Persist one target effect and its links with a single durable instance ID."""
         self.store.require_write()
         typed = EffectState.model_validate_json(canonical_json(effect)).model_dump(mode="json")
         target, effect_id, origin = (typed.pop(key) for key in ("target_id", "id", "origin"))
-        identity = (target, effect_id, origin)
+        wire_id = typed.pop("effect_instance_id", None)
+        instance_id = wire_id or uuid4().hex
+        identity = (target, effect_id, origin, wire_id) if wire_id else (target, effect_id, origin)
+        if (
+            self._conn.execute(
+                "SELECT 1 FROM ongoing_effects WHERE session_id=? AND target_id=? "
+                "AND effect_id=? AND origin=? AND (identity_projected=0 OR ?=0) LIMIT 1",
+                (sid, target, effect_id, origin, wire_id is not None),
+            ).fetchone()
+            is not None
+        ):
+            raise StateMachineError(
+                "invalid_effect", "Overlapping applications require explicit instance IDs"
+            )
         if conditions is not None:
             conditions = ConditionLink.model_validate_json(
                 canonical_json({"identity": identity, "statuses": conditions})
@@ -167,12 +274,15 @@ class OngoingEffects:
                 (sid,),
             ).fetchone()[0]
         self._conn.execute(
-            "INSERT INTO ongoing_effects(session_id,target_id,effect_id,origin,ordinal,"
+            "INSERT INTO ongoing_effects(session_id,effect_instance_id,identity_projected,"
+            "target_id,effect_id,origin,ordinal,"
             "payload_json,concentration_id,chain_ordinal,conditions_json,"
             "lifecycle_json,expires_tick,cast_by,cast_spell_id,cast_command_id,cast_slot_level) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 sid,
+                instance_id,
+                wire_id is not None,
                 target,
                 effect_id,
                 origin,
@@ -189,6 +299,7 @@ class OngoingEffects:
                 cast_slot_level,
             ),
         )
+        return (*identity[:3], instance_id)
 
     def add_world_effect(self, sid, proposal, *, expires_tick, spell_id, cast_slot_level=None):
         """Persist a world effect, original cast and any one-member concentration."""
@@ -211,7 +322,8 @@ class OngoingEffects:
                 (entry,),
             )
         else:
-            self.add_effect(sid, **entry)
+            return self.add_effect(sid, **entry)
+        return self._effect_key(sid, effect_identity(proposal.effect))
 
     def add_visual_source(self, sid, command_id, proposal, *, expires_tick):
         """Persist one verified visual source and its selected targets atomically.
@@ -294,20 +406,11 @@ class OngoingEffects:
         return source
 
     def _spell_application(self, row):
-        """Project the persisted original cast and active effect from one owner row."""
-        if row is None or row["cast_by"] is None:
+        """Project an application whose elapsed or rest clock belongs to World."""
+        if row is None or row["cast_by"] is None or row["duration_combat_id"] is not None:
             return None
         return SpellApplicationFacts(
-            effect=EffectState.model_validate_json(
-                canonical_json(
-                    {
-                        "target_id": row["target_id"],
-                        "id": row["effect_id"],
-                        "origin": row["origin"],
-                        **self.store.memory.json(row["payload_json"]),
-                    }
-                )
-            ),
+            effect=EffectState.model_validate_json(canonical_json(self.effect_wire(row))),
             caster_id=row["cast_by"],
             spell_id=row["cast_spell_id"],
             cast_command_id=row["cast_command_id"],
@@ -316,14 +419,10 @@ class OngoingEffects:
             cast_slot_level=row["cast_slot_level"],
         )
 
-    def spell_application(self, sid, identity):
-        """Read one cast application by its full key."""
+    def spell_application(self, sid, identity, *, cast_command_id=None):
+        """Resolve a cast application by exact ID or a unique legacy selector."""
         return self._spell_application(
-            self._conn.execute(
-                "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=? "
-                "AND effect_id=? AND origin=?",
-                (sid, *identity),
-            ).fetchone()
+            self._find_effect(sid, identity, cast_command_id=cast_command_id)
         )
 
     def grants_passive_detection(self, sid, actor_id, spell_id):
@@ -351,10 +450,10 @@ class OngoingEffects:
         )
 
     def target_spell_applications(self, sid, target_id, need):
-        """Read declared application facts in the owning target effect-list order."""
+        """Read declared world applications in the owning target effect-list order."""
         rows = self._conn.execute(
             "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND cast_spell_id=?",
+            "AND effect_id=? AND cast_spell_id=? AND duration_combat_id IS NULL",
             (sid, target_id, need.effect_id, need.spell_id),
         )
         # SQL ORDER BY ordinal can choose the session-wide ordinal index.
@@ -400,13 +499,16 @@ class OngoingEffects:
     def apply_rest_expiry(self, sid, expected):
         """Remove one exact recipient-rest application under its current owner guard."""
         self.store.require_write()
-        identity = (expected.target_id, expected.id, expected.origin)
-        payload = expected.model_dump(mode="json", exclude={"target_id", "id", "origin"})
+        identity = self._effect_key(sid, effect_identity(expected))
+        payload = expected.model_dump(
+            mode="json", exclude={"target_id", "id", "origin", "effect_instance_id"}
+        )
         changed = self._conn.execute(
-            "DELETE FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND origin=? AND cast_by IS NOT NULL "
-            "AND expires_tick IS NULL AND concentration_id IS NULL AND payload_json=?",
-            (sid, *identity, canonical_json(payload)),
+            "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
+            "AND cast_by IS NOT NULL "
+            "AND expires_tick IS NULL AND duration_combat_id IS NULL "
+            "AND concentration_id IS NULL AND payload_json=?",
+            (sid, identity[3], canonical_json(payload)),
         ).rowcount
         if changed != 1:
             raise StateMachineError("version_conflict", "Rest spell application changed")
@@ -414,14 +516,7 @@ class OngoingEffects:
     def apply_combat_creation(self, sid, operation):
         """Insert one verified effect, clock and lineage under the keyed absence guard."""
         self.store.require_write()
-        if (
-            self._conn.execute(
-                "SELECT 1 FROM ongoing_effects WHERE session_id=? AND target_id=? "
-                "AND effect_id=? AND origin=?",
-                (sid, *operation.identity),
-            ).fetchone()
-            is not None
-        ):
+        if self._find_effect(sid, operation.identity) is not None:
             raise StateMachineError("invalid_effect", "Combat effect already exists")
         self.add_effect(
             sid,
@@ -448,14 +543,7 @@ class OngoingEffects:
         """Create an independent target effect after its exact parent has been removed."""
         self.store.require_write()
         for identity in (operation.ended_identity, operation.lifecycle.identity):
-            if (
-                self._conn.execute(
-                    "SELECT 1 FROM ongoing_effects WHERE session_id=? AND target_id=? "
-                    "AND effect_id=? AND origin=?",
-                    (sid, *identity),
-                ).fetchone()
-                is not None
-            ):
+            if self._find_effect(sid, identity) is not None:
                 raise StateMachineError("invalid_effect", "Follow-up effect pre-value changed")
         self.add_effect(
             sid,
@@ -483,11 +571,7 @@ class OngoingEffects:
             identity = region_effect_identity(scene_id, source_id, actor_id, rule)
         except ValueError as exc:
             raise StateMachineError("invalid_environment", str(exc)) from exc
-        stored = self._conn.execute(
-            "SELECT effect_id,origin,conditions_json,concentration_id,lifecycle_json,expires_tick "
-            "FROM ongoing_effects WHERE session_id=? AND target_id=? AND effect_id=? AND origin=?",
-            (sid, *identity),
-        ).fetchone()
+        stored = self._find_effect(sid, identity)
         present = stored is not None
         if present and not _fixed_region_effect(
             stored,
@@ -537,37 +621,183 @@ class OngoingEffects:
         elif transition.operation == "remove":
             self.remove_effect(sid, *identity)
 
-    def expire_world_effect(self, sid, identity, expected_tick):
+    def expire_world_effect(self, sid, instance_id, expected_tick):
         """Remove an exact due effect and release its group if it was the last member."""
         self.store.require_write()
-        target, effect_id, origin = identity
         deleted = self._conn.execute(
-            "DELETE FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND origin=? AND expires_tick=? RETURNING concentration_id",
-            (sid, target, effect_id, origin, expected_tick),
+            "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
+            "AND expires_tick=? "
+            "RETURNING concentration_id",
+            (sid, instance_id, expected_tick),
         ).fetchone()
         if deleted is None:
             raise StateMachineError("invalid_effect", "Effect deadline or identity changed")
         self._remove_empty_concentration(sid, deleted[0])
 
-    def remove_effect(self, sid, target_id, effect_id, origin):
+    def next_due_world_effect(self, sid, tick):
+        """Read one due instance by deadline and stable target effect-list order."""
+        return self._conn.execute(
+            "SELECT * FROM ongoing_effects WHERE session_id=? AND expires_tick<=? "
+            "ORDER BY expires_tick,target_id,ordinal LIMIT 1",
+            (sid, tick),
+        ).fetchone()
+
+    @scoped_read
+    def elapsed_combat_candidates(self, sid, target_ids, tick):
+        """Read eligible-domain cast facts in effect order from only the supplied targets.
+
+        The bound RE selects which applications have a battle clock and supplies
+        the actual anchor and countdown. Due elapsed applications stay with World.
+        """
+        rows = sorted(
+            (
+                row
+                for target in target_ids
+                for row in self._target_rows(sid, target)
+                if row["expires_tick"] is not None
+                and row["expires_tick"] > tick
+                and row["cast_by"] is not None
+                and row["lifecycle_json"] is None
+            ),
+            key=lambda row: row["ordinal"],
+        )
+        return tuple(
+            ElapsedEffectClock(
+                stored_effect_identity(row),
+                row["expires_tick"],
+                row["cast_spell_id"],
+                row["cast_by"],
+                row["cast_command_id"],
+                row["cast_slot_level"],
+            )
+            for row in rows
+        )
+
+    @scoped_read
+    def combat_duration_clocks(self, sid, combat_id):
+        """Read this combat's countdowns in effect order, including withdrawn targets."""
+        # Keep the indexed non-NULL comparison in SQLite on a cold range read.
+        return tuple(
+            StoredCombatDuration(
+                stored_effect_identity(row),
+                row["duration_anchor_id"],
+                row["duration_phase"],
+                row["duration_rounds"],
+                row["duration_last_turn_serial"],
+            )
+            for row in self._conn.execute(
+                "SELECT e.target_id,effect_id,origin,effect_instance_id,identity_projected,"
+                "duration_anchor_id,duration_phase,"
+                "duration_rounds,duration_last_turn_serial FROM ongoing_effects AS e "
+                "WHERE session_id=? AND duration_combat_id=? ORDER BY ordinal",
+                (sid, combat_id),
+            )
+        )
+
+    def convert_combat_duration(self, sid, combat_id, *, expected_expires_tick, clock):
+        """Replace a still-live world deadline with the bound RE's combat clock."""
+        self.store.require_write()
+        changed = self._conn.execute(
+            "UPDATE ongoing_effects SET expires_tick=NULL,duration_combat_id=?,"
+            "duration_anchor_id=?,duration_phase=?,duration_rounds=?,duration_last_turn_serial=? "
+            "WHERE session_id=? AND effect_instance_id=? "
+            "AND expires_tick=? AND cast_by IS NOT NULL AND lifecycle_json IS NULL "
+            "AND expires_tick>(SELECT game_tick FROM world_states WHERE session_id=?)",
+            (
+                combat_id,
+                *_combat_duration_values(clock),
+                sid,
+                self._effect_key(sid, clock.identity)[3],
+                expected_expires_tick,
+                sid,
+            ),
+        ).rowcount
+        if changed != 1:
+            raise StateMachineError("invalid_effect", "Effect deadline or identity changed")
+
+    def apply_combat_duration(
+        self,
+        sid,
+        combat_id,
+        *,
+        expected,
+        clock=None,
+        restored_expires_tick=None,
+        expected_tick=None,
+    ):
+        """Adopt a verified combat clock change against the exact persisted pre-value.
+
+        A retained clock updates the same row. A restored deadline must follow
+        the caller-adopted final world tick. With neither replacement, the
+        verified expiration removes the exact effect and releases an empty group.
+        """
+        self.store.require_write()
+        where = (
+            " WHERE session_id=? AND effect_instance_id=? "
+            "AND duration_combat_id=? AND duration_anchor_id=? AND duration_phase=? "
+            "AND duration_rounds=? AND duration_last_turn_serial IS ?"
+        )
+        params = (
+            sid,
+            self._effect_key(sid, expected.identity)[3],
+            combat_id,
+            *_combat_duration_values(expected),
+        )
+        if (restored_expires_tick is None) != (expected_tick is None) or (
+            clock is not None
+            and (restored_expires_tick is not None or clock.identity != expected.identity)
+        ):
+            raise StateMachineError("invalid_effect", "Invalid combat duration replacement")
+        if clock is not None:
+            result = self._conn.execute(
+                "UPDATE ongoing_effects SET duration_anchor_id=?,duration_phase=?,"
+                "duration_rounds=?,duration_last_turn_serial=?" + where,
+                (*_combat_duration_values(clock), *params),
+            )
+        elif restored_expires_tick is not None:
+            result = self._conn.execute(
+                "UPDATE ongoing_effects SET expires_tick=?,duration_combat_id=NULL,"
+                "duration_anchor_id=NULL,duration_phase=NULL,duration_rounds=NULL,"
+                "duration_last_turn_serial=NULL"
+                + where
+                + " AND ?>? AND ?=(SELECT game_tick FROM world_states WHERE session_id=?)",
+                (
+                    restored_expires_tick,
+                    *params,
+                    restored_expires_tick,
+                    expected_tick,
+                    expected_tick,
+                    sid,
+                ),
+            )
+        else:
+            result = self._conn.execute(
+                "DELETE FROM ongoing_effects" + where + " RETURNING concentration_id", params
+            )
+            deleted = result.fetchone()
+            if deleted is not None:
+                self._remove_empty_concentration(sid, deleted[0])
+                return
+            raise StateMachineError("invalid_effect", "Combat duration pre-value changed")
+        if result.rowcount != 1:
+            raise StateMachineError(
+                "invalid_effect", "Combat duration or world time pre-value changed"
+            )
+
+    def remove_effect(self, sid, target_id, effect_id, origin, effect_instance_id=None):
         """Remove exactly one target effect, retaining its concentration siblings."""
         self.store.require_write()
-        old = self._conn.execute(
-            "SELECT concentration_id FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND origin=?",
-            (sid, target_id, effect_id, origin),
-        ).fetchone()
-        if old is None:
-            raise StateMachineError("invalid_effect", "Target effect is missing")
-        result = self._conn.execute(
-            "DELETE FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND origin=?",
-            (sid, target_id, effect_id, origin),
+        key = self._effect_key(
+            sid, effect_reference(target_id, effect_id, origin, effect_instance_id)
         )
-        if result.rowcount != 1:
+        deleted = self._conn.execute(
+            "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
+            "RETURNING concentration_id",
+            (sid, key[3]),
+        ).fetchone()
+        if deleted is None:
             raise StateMachineError("invalid_effect", "Target effect is missing")
-        self._remove_empty_concentration(sid, old[0])
+        self._remove_empty_concentration(sid, deleted[0])
 
     def _remove_empty_concentration(self, sid, group_id):
         """Delete the exact group only after its last actor member is removed."""
@@ -611,20 +841,10 @@ class OngoingEffects:
         UnitOfWork; a last-member deletion does not silently delete its group.
         """
         self.store.require_write()
-        target, effect_id, origin = operation.identity
-        row = self._conn.execute(
-            "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=? "
-            "AND effect_id=? AND origin=?",
-            (sid, target, effect_id, origin),
-        ).fetchone()
+        row = self._find_effect(sid, operation.identity)
         if row is None:
             raise StateMachineError("invalid_effect", "Effect transition lost its source")
-        current = {
-            "id": row["effect_id"],
-            "origin": row["origin"],
-            "target_id": row["target_id"],
-            **self.store.memory.json(row["payload_json"]),
-        }
+        current = self.effect_wire(row)
         if (
             current != operation.expected_effect.model_dump(mode="json")
             or (self.store.memory.json(row["conditions_json"]) if row["conditions_json"] else [])
@@ -637,22 +857,20 @@ class OngoingEffects:
             )
         ):
             raise StateMachineError("invalid_effect", "Effect transition pre-value changed")
+        instance_id = row["effect_instance_id"]
         if operation.effect is None:
             self._conn.execute(
-                "DELETE FROM ongoing_effects WHERE session_id=? AND target_id=? "
-                "AND effect_id=? AND origin=?",
-                (sid, target, effect_id, origin),
+                "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=?",
+                (sid, instance_id),
             )
         else:
             self._conn.execute(
                 "UPDATE ongoing_effects SET lifecycle_json=? WHERE session_id=? "
-                "AND target_id=? AND effect_id=? AND origin=?",
+                "AND effect_instance_id=?",
                 (
                     canonical_json(operation.lifecycle.model_dump(mode="json")["state"]),
                     sid,
-                    target,
-                    effect_id,
-                    origin,
+                    instance_id,
                 ),
             )
 
@@ -688,9 +906,10 @@ class OngoingEffects:
         ):
             raise StateMachineError("invalid_effect", "Concentration pre-value changed")
         current_chain = tuple(
-            (member["target_id"], member["effect_id"], member["origin"])
+            stored_effect_identity(member)
             for member in self._conn.execute(
-                "SELECT target_id,effect_id,origin FROM ongoing_effects WHERE session_id=? "
+                "SELECT target_id,effect_id,origin,effect_instance_id,identity_projected "
+                "FROM ongoing_effects WHERE session_id=? "
                 "AND concentration_id=? ORDER BY chain_ordinal",
                 (sid, row["concentration_id"]),
             )
@@ -720,15 +939,7 @@ class OngoingEffects:
                 (row for target in target_ids for row in self._target_rows(sid, target)),
                 key=lambda row: row["ordinal"],
             )
-        return [
-            {
-                "id": row["effect_id"],
-                "origin": row["origin"],
-                "target_id": row["target_id"],
-                **self.store.memory.json(row["payload_json"]),
-            }
-            for row in rows
-        ]
+        return [self.effect_wire(row) for row in rows]
 
     @scoped_read
     def for_target_effect(self, sid, target_id, effect_id):
@@ -738,15 +949,7 @@ class OngoingEffects:
             "AND effect_id=? ORDER BY ordinal",
             (sid, target_id, effect_id),
         )
-        return [
-            {
-                "id": row["effect_id"],
-                "origin": row["origin"],
-                "target_id": row["target_id"],
-                **self.store.memory.json(row["payload_json"]),
-            }
-            for row in rows
-        ]
+        return [self.effect_wire(row) for row in rows]
 
     def held_bardic_inspiration(self, sid, target_id, tick):
         """Read one active timed Inspired grant by holder and effect ID.
@@ -802,12 +1005,7 @@ class OngoingEffects:
         rows = sorted(self._target_rows(sid, target_id), key=lambda row: row["ordinal"])
         visible = []
         for row in rows:
-            effect = {
-                "id": row["effect_id"],
-                "origin": row["origin"],
-                "target_id": row["target_id"],
-                **self.store.memory.json(row["payload_json"]),
-            }
+            effect = self.effect_wire(row)
             if not effect["disabled"] or (
                 effect["id"] == "effect:imperceptible_barrier"
                 and row["conditions_json"] == "[]"
@@ -826,12 +1024,16 @@ class OngoingEffects:
         identities = set()
         for target_id in target_ids:
             for row in self._target_rows(sid, target_id):
-                if (row["expires_tick"] is None and row["cast_by"] is None) or any(
-                    row[name] is not None
-                    for name in ("concentration_id", "lifecycle_json", "conditions_json")
+                if (
+                    row["duration_combat_id"] is not None
+                    or (row["expires_tick"] is None and row["cast_by"] is None)
+                    or any(
+                        row[name] is not None
+                        for name in ("concentration_id", "lifecycle_json", "conditions_json")
+                    )
                 ):
                     continue
-                identity = (target_id, row["effect_id"], row["origin"])
+                identity = stored_effect_identity(row)
                 effect = self.store.memory.json(row["payload_json"])
                 if row["expires_tick"] is None:
                     if effect["duration"].get("until_long_rest"):
@@ -880,9 +1082,10 @@ class OngoingEffects:
             (sid, group_id),
         ).fetchone()
         members = tuple(
-            tuple(member)
+            stored_effect_identity(member)
             for member in self._conn.execute(
-                "SELECT target_id,effect_id,origin FROM ongoing_effects WHERE session_id=? "
+                "SELECT target_id,effect_id,origin,effect_instance_id,identity_projected "
+                "FROM ongoing_effects WHERE session_id=? "
                 "AND concentration_id=? ORDER BY chain_ordinal",
                 (sid, group_id),
             )
@@ -1079,7 +1282,7 @@ class OngoingEffects:
         by_group = {group["caster_id"]: [] for group in groups}
         conditions, lifecycles = [], []
         for row in rows:
-            identity = [row["target_id"], row["effect_id"], row["origin"]]
+            identity = list(stored_effect_identity(row))
             if row["concentration_id"] is not None:
                 caster = group_caster.get(row["concentration_id"])
                 if caster is None:

@@ -1,0 +1,230 @@
+"""Exercise verified actual TurnStart through the public encounter-open command."""
+
+from dataclasses import replace
+from random import Random
+
+import pytest
+from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
+from dnd5e_engine.evaluation_ruleset import RulesetOverlay
+from dnd5e_engine.types.conditions import ActiveCondition
+from dnd_support import NPC, create
+from test_combat_converted_effect_clock import _clock_overlay
+from test_combat_start import start_command
+from test_combat_turn_start_effect import (
+    actor,
+    receipt_events,
+    seed_burning,
+    turn_assets,
+    turn_package,
+)
+from test_session_time_coordination import submit
+from test_timed_spell_cast import cast_command
+from test_timed_spell_cast import timed_spell_world as timed_spell_world
+
+from trpg_state_machine import AdvanceSessionTime, StateMachine, StateMachineError, combat_handler
+
+
+def seed_entry_life(sm, sid, pc, *, hp, failures=0, seed=5):
+    """Set exact development-fixture entry life and random stream through the owners."""
+    with sm._transaction(write=True):
+        sm._characters.set_hp(sid, pc, hp)
+        if hp == 0:
+            sm._characters.add_condition(
+                sid,
+                pc,
+                ActiveCondition(
+                    condition="unconscious", source_entity_id="implied:event", scope="combat"
+                ),
+            )
+            if failures:
+                sm._characters.update_rule_metadata(
+                    sid,
+                    pc,
+                    "death_saves",
+                    {"successes": 0, "failures": failures, "is_stable": False},
+                )
+        rng = sm._session_runtime.rng_context({"session_id": sid})
+        sm._session_runtime.advance_rule_rng(sid, RNGTransition.between(rng, Random(seed)), rng)
+
+
+@pytest.mark.parametrize("entry_hp", [1, 0])
+def test_actual_opening_burning_and_its_ordered_handoff(
+    tmp_path, package_data, context, monkeypatch, entry_hp
+):
+    assets = turn_assets()
+    package = turn_package(package_data, assets)
+    host = replace(context, can_start_combat=True)
+    path = tmp_path / "opening.db"
+    with StateMachine(path, dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        seed_entry_life(sm, sid, pc, hp=entry_hp)
+        burning = seed_burning(sm, sid, pc, assets)
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        rng_before = sm.read_rng_context(sid, package, context=host)
+        command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
+        original = combat_handler.evaluate_opening_turn
+        evaluations = []
+
+        def observe_scope(*args, **kwargs):
+            assert not sm._conn.in_transaction
+            evaluations.append(kwargs["rng_context"])
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(combat_handler, "evaluate_opening_turn", observe_scope)
+        sm._conn.execute(
+            "CREATE TEMP TRIGGER fail_opening_receipt BEFORE INSERT ON command_receipts "
+            "BEGIN SELECT RAISE(ABORT,'late opening failure'); END"
+        )
+        with pytest.raises(StateMachineError) as fault:
+            sm.submit_command(command, package, context=host)
+        assert fault.value.code == "storage_error"
+        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
+        assert sm.read_rng_context(sid, package, context=host) == rng_before
+        assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+        assert sm.read_combat_region(sid, package, context=host) is None
+        sm._conn.execute("DROP TRIGGER fail_opening_receipt")
+
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [event["type"] for event in events[:4]] == [
+            "round_started",
+            "turn_phase",
+            "turn_started",
+            "turn_phase",
+        ]
+        assert (events[1]["phase"], events[2]["actor_id"], events[3]["phase"]) == (
+            "round_start",
+            pc,
+            "turn_start",
+        )
+        assert [
+            event["type"]
+            for event in events
+            if event["type"] in {"death_save_rolled", "damage_applied"}
+        ] == (["death_save_rolled", "damage_applied"] if entry_hp == 0 else ["damage_applied"])
+        assert [event["actor_id"] for event in events if event["type"] == "turn_ended"] == [pc]
+        assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == [
+            pc,
+            NPC,
+        ]
+        assert not any(event["type"] in {"round_ended", "intent_submitted"} for event in events)
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == 0
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        state = combat.combat_state
+        assert (state.turn_serial, state.current_turn_index, state.last_ended_turn) == (
+            2,
+            1,
+            (1, pc),
+        )
+        assert combat.effect_states == (burning,)
+        assert actor(combat, pc).is_alive and actor(combat, pc).hp_current == 0
+        expected = rng_before.state.restore()
+        if entry_hp == 0:
+            assert sm.get_command_rolls(sid, command.command_id, package, context=host)["rolls"][0][
+                "natural"
+            ] == expected.randint(1, 20)
+        damage = next(event for event in events if event["type"] == "damage_applied")
+        assert damage["amount"] == expected.randint(1, 4)
+        rng = sm.read_rng_context(sid, package, context=host)
+        assert rng.version == rng_before.version + 1
+        assert rng.state == RNGState.capture(expected)
+        assert sm.submit_command(command, package, context=host) == receipt
+        assert evaluations == [rng_before, rng_before]
+
+    with StateMachine(path, dnd_loader=assets) as reopened:
+        assert reopened.submit_command(command, package, context=host) == receipt
+        assert reopened.read_rng_context(sid, package, context=host) == rng
+        assert evaluations == [rng_before, rng_before]
+
+
+def test_terminal_first_death_save_closes_only_the_started_round(
+    tmp_path, package_data, context, monkeypatch
+):
+    assets = turn_assets()
+    package = turn_package(package_data, assets)
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "opening-terminal.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        seed_entry_life(sm, sid, pc, hp=0, failures=2, seed=2)
+        command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        real_opening = combat_handler.evaluate_opening_turn
+
+        def wrong_death_attribution(*args, **kwargs):
+            proposal = real_opening(*args, **kwargs)
+            candidate = proposal.candidate_state
+            state = candidate.combat_state
+            (death,) = state.deaths_recorded
+            forged = state.model_copy(
+                update={"deaths_recorded": [death.model_copy(update={"killer_id": NPC})]}
+            )
+            return replace(
+                proposal, candidate_state=candidate.model_copy(update={"combat_state": forged})
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(combat_handler, "evaluate_opening_turn", wrong_death_attribution)
+            with pytest.raises(StateMachineError, match="life ledger") as fault:
+                sm.submit_command(command, package, context=host)
+            assert fault.value.code == "invalid_rule_result"
+        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == [pc]
+        assert [event["round_number"] for event in events if event["type"] == "round_ended"] == [1]
+        assert events[-1]["type"] == "combat_ended"
+        assert events[-1]["reason"] == "defeat_tpk"
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == 6
+        state = sm.read_combat_snapshot(sid, package, context=host).combat_state
+        assert state.ended and state.dead_ids == {pc} and state.round_number == 1
+        (death,) = state.deaths_recorded
+        assert (death.target_id, death.target_kind, death.reason, death.killer_id) == (
+            pc,
+            "character",
+            "death_saves",
+            None,
+        )
+        assert sm.submit_command(command, package, context=host) == receipt
+
+
+@pytest.mark.parametrize(("tick", "remaining"), [(53, 1), (59, 0)])
+def test_opening_consumes_only_the_bound_actual_start(timed_spell_world, tick, remaining):
+    data = _clock_overlay().model_dump()
+    data["spell_turn_clocks"]["longstrider"]["phase"] = "turn_start"
+    sm, sid, package, context = timed_spell_world(
+        ruleset_overlay=RulesetOverlay.model_validate(data)
+    )
+    host = replace(context, can_start_combat=True)
+    with sm:
+        session = (sm, sid, package, host)
+        cast = cast_command(session)
+        assert sm.submit_command(cast, package, context=host).status == "committed"
+        assert submit(session, AdvanceSessionTime(tick), "before-opening").status == "committed"
+        initial = sm.read_noncombat_snapshot(sid, package, context=host)
+        (effect,) = initial.effect_states
+        command = start_command(
+            sm, sid, package, host, initiative_order=(cast.actor_id, NPC), opponent_profiles=()
+        )
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        assert combat.combat_state.turn_serial == 1
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == tick
+        assert not any(event["type"] in {"turn_ended", "round_ended"} for event in events)
+        expiries = [event for event in events if event["type"] == "effect_expired"]
+        assert len(expiries) == int(not remaining)
+        if remaining:
+            (clock,) = combat.duration_clocks
+            assert (clock.remaining_rounds, clock.last_consumed_turn_serial) == (remaining, 1)
+            assert combat.effect_states == (effect,)
+        else:
+            assert not combat.duration_clocks and not combat.effect_states
+        holder = actor(combat, cast.actor_id)
+        assert holder.movement_remaining == holder.base_speed + (10 if remaining else 0)
+        assert sm.submit_command(command, package, context=host) == receipt

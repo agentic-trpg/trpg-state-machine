@@ -2,6 +2,7 @@
 
 from dnd5e_engine import evaluation_delta as delta
 from dnd5e_engine.damage_rules import healing_balance
+from dnd5e_engine.effect_identity import allocate_effect_instance_id
 from dnd5e_engine.evaluation_aid import (
     effective_hp_bonus,
     paired_hp_transition,
@@ -160,6 +161,13 @@ def casting_activity_changes(request, result, loader):
                 target_id=request.actor_id,
                 caster_id=request.actor_id,
                 casting_activity=True,
+            )
+            effect = effect.model_copy(
+                update={
+                    "effect_instance_id": allocate_effect_instance_id(
+                        request.session_id, request.command_id
+                    )
+                }
             )
             if (
                 operations[-1].value.effect != effect_state(effect)

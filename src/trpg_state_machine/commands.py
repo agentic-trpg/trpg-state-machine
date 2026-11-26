@@ -889,6 +889,24 @@ class CommandRuntime:
                 if replay := self._command_replay(command, fingerprint):
                     return replay
                 prepared = self._prepare_combat(dict(row), package)
+        elif type(command.payload) is StartCombat:
+            with self._transaction():
+                row = self._session(command.session_id, package, context)
+                self._authorize_command(row, command.actor_id, command.payload, context)
+                self._session_runtime.authorize_time_wait_reply(row, package, command, context)
+                self._npc_handoff_command_guard(command)
+                if replay := self._command_replay(command, fingerprint):
+                    return replay
+                if not self._session_runtime.version_conflict(row, command):
+                    try:
+                        prepared = self._combat.prepare_start(row, package, command)
+                    except StateMachineError as exc:
+                        prepared = exc
+            if prepared is not None and not isinstance(prepared, StateMachineError):
+                try:
+                    prepared = self._combat.evaluate_start(command, package, prepared)
+                except StateMachineError as exc:
+                    prepared = exc
         return self._commit_world_command(
             command,
             package,
@@ -963,7 +981,11 @@ class CommandRuntime:
                     elif type(command.payload) is InitializeCombat:
                         events = self._initialize_combat(row, package, prepared)
                     elif type(command.payload) is StartCombat:
-                        events = self._combat.start(row, package, command)
+                        if isinstance(prepared, StateMachineError):
+                            raise prepared
+                        if prepared is None:
+                            raise StateMachineError("version_conflict", "Opening facts changed")
+                        events = self._combat.start(row, package, command, prepared)
                     elif type(command.payload) is CombatOpportunity:
                         events = self._combat.declare_opportunity(row, package, command)
                     else:
@@ -993,7 +1015,18 @@ class CommandRuntime:
                         )
                         source_token = self._objects.mechanisms._source_command.set(command)
                         try:
-                            events = self._expand_events(row, package, events, command.command_id)
+                            if type(command.payload) is StartCombat:
+                                events = self._package_effects._expand_events(
+                                    row,
+                                    package,
+                                    events,
+                                    command.command_id,
+                                    pass_audit_count=len(prepared.events),
+                                )
+                            else:
+                                events = self._expand_events(
+                                    row, package, events, command.command_id
+                                )
                             if step_saves:
                                 raise StateMachineError(
                                     "version_conflict", "Prepared ordered save source changed"
@@ -1001,6 +1034,12 @@ class CommandRuntime:
                         finally:
                             self._objects.mechanisms._source_command.reset(source_token)
                             self._objects.mechanisms._prepared_saves.reset(token)
+                    if type(command.payload) is StartCombat:
+                        events.extend(
+                            self._combat.coordinate_opening_time(
+                                row, package, command, prepared, len(events)
+                            )
+                        )
                     if _step_probe:
                         raise _DiscardStepCandidate
                     if type(command.payload) not in (InitializeCombat, StartCombat):

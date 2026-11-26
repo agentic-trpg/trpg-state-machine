@@ -26,15 +26,15 @@ def _invalid(message):
     raise StateMachineError("invalid_rule_result", message)
 
 
-def refresh_world_walk_expiry(world, sid, expired):
-    """Refresh one combat movement mirror after a supported elapsed walk modifier ends."""
-    if not any(change.key == "system.attributes.movement.walk" for change in expired.changes):
+def refresh_world_walk_modifier(world, sid, effect):
+    """Refresh one movement mirror after a supported elapsed walk modifier changes."""
+    if not any(change.key == "system.attributes.movement.walk" for change in effect.changes):
         return
     try:
-        world_spell_combat_modifiers((expired,))
+        world_spell_combat_modifiers((effect,))
     except ValueError:
         return
-    target = expired.target_id
+    target = effect.target_id
     ledger_json = world.combats.active_movement_ledger(sid, target)
     if ledger_json is None:
         return

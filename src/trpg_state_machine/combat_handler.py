@@ -1,10 +1,13 @@
 """Real pinned evaluate(), closed delta validation and one SQLite commit boundary."""
 
 import json
-from types import MappingProxyType
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
 
 from dnd5e_engine.evaluation_bardic_grant import ExplorationFeaturePayload
+from dnd5e_engine.evaluation_closure import evaluate_closure
 from dnd5e_engine.evaluation_contracts import (
     CheckPayload,
     CombatClosePayload,
@@ -16,6 +19,9 @@ from dnd5e_engine.evaluation_contracts import (
     ItemUsePayload,
     SavePayload,
 )
+from dnd5e_engine.evaluation_turn import evaluate_opening_turn
+from dnd5e_engine.events import RoundEnded
+from dnd5e_engine.outcome_rules import derive_ended_reason
 
 from .combat import (
     DistanceWithdrawal,
@@ -24,14 +30,46 @@ from .combat import (
     process_id,
     validate_noncombat_foundation,
 )
+from .combat_effect_clocks import (
+    adopt_opening_effect_clocks,
+    convert_opening_effect_clocks,
+    opening_clock_inputs,
+    propose_opening_effect_clocks,
+)
 from .combat_regions import adopt_combat_region_turn_start
-from .combat_start_rules import prepare_start
+from .combat_start_rules import opening_changes, prepare_start
 from .combat_withdrawal import CombatWithdraw
 from .commands import validate_command
+from .dnd_closure import closure_changes
 from .errors import StateMachineError
 from .grid import cell_in_bounds
 from .package import canonical_json
 from .rest_activity import LongRest, ShortRest
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningFacts:
+    """Authorized encounter facts fixed in a single read scope."""
+
+    snapshot: object
+    positions: dict
+    withdrawal: EncounterRegion | DistanceWithdrawal
+    binding: object
+    rng: object
+    clock_inputs: tuple
+    session_row: dict
+
+
+@dataclass(frozen=True, slots=True)
+class _OpeningPlan:
+    """New encounter foundation and verified proposals from its actual first Turn."""
+
+    facts: _OpeningFacts
+    snapshot: object
+    conversions: tuple
+    events: tuple
+    changes: tuple
+    transition: object
 
 
 class CombatHandler:
@@ -176,6 +214,7 @@ class CombatHandler:
         self.records.initialize(sid, snapshot, process_id=process_id())
         combat = snapshot.combat_state
         if not combat.ended:
+            convert_opening_effect_clocks(self.world, self.rules.loader, sid, combat)
             adopt_combat_region_turn_start(
                 self.world, row, snapshot, combat.initiative_ids[combat.current_turn_index]
             )
@@ -192,9 +231,8 @@ class CombatHandler:
             )
         ]
 
-    def start(self, row, package, command):
-        """Adopt one trusted encounter with fixed withdrawal and closure policy identities."""
-        self.store.require_write()
+    def prepare_start(self, row, package, command):
+        """Fix the authorized roster, geometry, settled effect time and RNG for opening."""
         sid, scene_id = row["session_id"], row["current_scene_id"]
         payload = command.payload
         if payload.end_condition_id is not None and (
@@ -222,43 +260,149 @@ class CombatHandler:
         if self.world.closed_combat_passage_cells(sid, scene_id, cells=positions.values()):
             raise StateMachineError("invalid_combat_region", "A participant is on a closed doorway")
         self.world._spatial_combat_guard(sid, scene_id, package, project_passage_doors=True)
-        candidate, budgets = prepare_start(
+        return _OpeningFacts(
             snapshot,
-            payload,
-            row["pc_actor_id"],
-            combat_id,
             positions,
+            withdrawal,
             self.rules.session_binding(row),
+            self.rules._rng_context(row),
+            opening_clock_inputs(self.world, self.rules.loader, sid, participant_ids),
+            dict(row),
+        )
+
+    def evaluate_start(self, command, package, facts):
+        """Prepare conversions and verify RE's actual opening outside transaction scopes."""
+        candidate = prepare_start(
+            facts.snapshot,
+            command.payload,
+            command.actor_id,
+            facts.withdrawal.combat_id,
+            facts.positions,
+            facts.binding,
             self.rules.loader,
         )
+        conversions = propose_opening_effect_clocks(self.rules.loader, facts.clock_inputs)
+        candidate = candidate.model_copy(
+            update={"duration_clocks": tuple(clock for _, clock in conversions)}
+        )
+        proposal = evaluate_opening_turn(
+            deepcopy(candidate),
+            schema_version="engine-evaluation/30",
+            ruleset_binding=facts.binding,
+            rng_context=facts.rng,
+            loader=self.rules.loader,
+        )
+        events, transition, changes = opening_changes(
+            candidate, command.payload, facts.rng, proposal, self.rules.loader
+        )
+        after = proposal.candidate_state
+        combat = after.combat_state
+        if derive_ended_reason((), combat.party_ids, combat.encounter_ids, combat.dead_ids) in {
+            "victory",
+            "defeat_tpk",
+        }:
+            close_request = self.rules.request(
+                replace(
+                    command,
+                    command_type="combat.close",
+                    payload=CombatClosePayload(kind="combat.close"),
+                ),
+                package,
+                after,
+                facts.rng.model_copy(
+                    update={
+                        "state": transition.next_state,
+                        "version": facts.rng.version + int(transition.state_changed),
+                    }
+                ),
+                row=facts.session_row,
+            )
+            result = SimpleNamespace(**evaluate_closure(close_request, self.rules.loader))
+            if result.status != "accepted":
+                raise StateMachineError(result.error.code, result.error.reason)
+            result.rng_transition.verify_input(close_request.rng_context)
+            events = (*events, *result.proposed_events)
+            changes = (*changes, *closure_changes(close_request, result))
+        return _OpeningPlan(facts, candidate, conversions, events, changes, transition)
+
+    def start(self, row, package, command, plan):
+        """Publish the verified first Turn and encounter together in the command savepoint."""
+        self.store.require_write()
+        sid, scene_id = row["session_id"], row["current_scene_id"]
+        fixed, candidate = plan.facts, plan.snapshot
+        combat = candidate.combat_state
+        if (
+            candidate.world_version != row["world_version"]
+            or candidate.scene_state.scene_id != scene_id
+            or self.rules.session_binding(row) != fixed.binding
+            or self.rules._rng_context(row) != fixed.rng
+            or opening_clock_inputs(self.world, self.rules.loader, sid, combat.initiative_ids)
+            != fixed.clock_inputs
+        ):
+            raise StateMachineError("version_conflict", "Opening dependencies changed")
         self.records.initialize(
             sid,
             candidate,
             process_id=process_id(),
-            withdrawal=withdrawal,
-            end_condition_id=payload.end_condition_id,
+            withdrawal=fixed.withdrawal,
+            end_condition_id=command.payload.end_condition_id,
         )
-        for actor in candidate.character_states:
-            changed = budgets[actor.entity_id]
+        actor_before = {actor.entity_id: actor for actor in fixed.snapshot.character_states}
+        for changed in candidate.character_states:
+            actor = actor_before[changed.entity_id]
             for field in sorted(self.characters.RULE_FIELDS):
                 if getattr(actor, field) != getattr(changed, field):
                     self.characters.update_rule_metadata(
                         sid, actor.entity_id, field, getattr(changed, field)
                     )
-        adopt_combat_region_turn_start(
-            self.world, row, candidate, candidate.combat_state.initiative_ids[0]
+        adopt_opening_effect_clocks(self.world, sid, combat, plan.conversions)
+        self.rules._apply_dnd_changes(
+            row,
+            plan.changes,
+            command_id=command.command_id,
+            snapshot=candidate,
+            turn_starts=tuple(e.actor_id for e in plan.events if e.type == "turn_started"),
         )
+        if plan.transition.state_changed:
+            self.runtime.advance_rule_rng(sid, plan.transition, fixed.rng)
         if self.runtime.time:
             self.runtime.time.invalidate(sid)
-        return [
+        events = [
             self.capture._capture_event(
                 sid,
                 package,
                 "combat.started",
-                {"scene_id": scene_id, "combat_id": combat_id},
+                {"scene_id": scene_id, "combat_id": combat.combat_id},
                 phase="combat.after_initialization",
             )
         ]
+        events.extend(
+            self.capture._capture_event(
+                sid,
+                package,
+                "combat.engine_event",
+                {
+                    "combat_id": combat.combat_id,
+                    "scene_id": scene_id,
+                    "engine_event": event.model_dump(mode="json"),
+                },
+                phase="engine.intermediate_phase_unavailable",
+                unresolved=True,
+            )
+            for event in plan.events
+        )
+        return events
+
+    def coordinate_opening_time(self, row, package, command, plan, event_offset):
+        """Settle actual Round closes after the opening event cascade fixes its identities."""
+        return self.runtime.coordinate_combat_time(
+            row,
+            package,
+            command.command_id,
+            plan.snapshot.combat_state,
+            tuple(event for event in plan.events if type(event) is RoundEnded),
+            event_offset,
+        )
 
     def declare_opportunity(self, row, package, command):
         """Persist one PC-owned OA decision before the named NPC's movement."""

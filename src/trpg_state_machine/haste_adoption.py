@@ -14,6 +14,7 @@ from dnd5e_engine.events import (
     IntentSubmitted,
 )
 from dnd5e_engine.intents import IntentRejectedError
+from dnd5e_engine.rules.conditions import active_condition_names, conditions_block_actions
 from dnd5e_engine.turn_rules import ordinary_action_payment, spend_attack_budget
 
 from .concentration_adoption import (
@@ -297,11 +298,52 @@ def haste_attack_admission(request, result):
     return adopted, effect.target_id
 
 
-def haste_pass_admission(request, result):
-    """Guard terminal lifecycle edits, linked conditions and concentration during Pass."""
+def _require_expiry(removal, combat_id, effect, clock, link):
+    """Require a terminal change from the exact effect, clock and lineage at its phase."""
+    if (
+        removal is None
+        or removal.combat_id != combat_id
+        or removal.expected_effect != effect
+        or removal.expected_lifecycle != clock
+        or removal.expected_lineage != link
+        or any(value is not None for value in (removal.effect, removal.lifecycle, removal.lineage))
+    ):
+        _invalid("Haste Pass effect removal differs from the effect, clock or lineage at its phase")
+
+
+def _duration_events(effect, ended):
+    """Return expiry and the loss of condition names no longer supplied by any source."""
+    return (
+        EffectExpired(
+            target_id=effect.target_id, effect_id=effect.id, origin=effect.origin, reason="duration"
+        ),
+        *(
+            ConditionRemoved(target_id=effect.target_id, condition=name)
+            for name in sorted(ended.get(effect.target_id, ()))
+        ),
+    )
+
+
+def _lethargy_end(clock, endings):
+    """Locate the first actual TurnEnd that can consume this exact clock."""
+    return next(
+        (
+            (actor, "turn_end", round_number)
+            for actor, round_number, serial in endings
+            if clock.state.expires_at(actor, "end", serial, round_number)
+        ),
+        None,
+    )
+
+
+def haste_pass_admission(request, result, phases, endings):
+    """Guard each Haste graph transition at its actual phase within a fixed Pass.
+
+    A child may block its target's turn and expire before the final snapshot. Verify
+    those intermediate facts before returning the ordered writes and net conditions.
+    """
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
-    actor_id = request.actor_id
     actors = {actor.entity_id: actor for actor in snapshot.character_states}
     if (
         len(snapshot.effect_states) != 1
@@ -312,10 +354,10 @@ def haste_pass_admission(request, result):
         _invalid("Haste Pass requires one fixed target effect and its clock and lineage")
     (effect,) = snapshot.effect_states
     identity = effect_identity(effect)
-    effects = {identity: effect}
     (clock,) = combat.effect_lifecycles
     (link,) = combat.conditions_by_effect
-    if effect.target_id not in actors or clock.identity != identity or link.identity != identity:
+    target = effect.target_id
+    if target not in actors or clock.identity != identity or link.identity != identity:
         _invalid("Haste Pass effect identity differs from the fixed roster, clock or lineage")
     operations = result.state_delta.operations
     lifecycles = _indexed_operations(
@@ -323,30 +365,30 @@ def haste_pass_admission(request, result):
     )
     groups = _indexed_operations(operations, delta.ConcentrationUpdate, lambda op: op.source_id)
     conditions = _indexed_operations(operations, delta.ConditionsUpdate, lambda op: op.target_id)
-    removed = lifecycles.get(identity)
-    if result.rng_transition.state_changed or set(lifecycles) - {identity}:
-        _invalid("Haste Pass exceeds its effect scope or consumes RNG")
-    if removed is not None and (
-        removed.combat_id != combat.combat_id
-        or removed.expected_effect != effect
-        or removed.expected_lifecycle != clock
-        or removed.expected_lineage != link
-        or any(value is not None for value in (removed.effect, removed.lifecycle, removed.lineage))
-    ):
-        _invalid("Haste Pass effect removal differs from the fixed effect, clock or lineage")
+    if result.rng_transition.state_changed:
+        _invalid("Haste Pass consumes RNG")
 
     group = None
+    parent_end = None
+    child = None
     if combat.concentration_chain:
         source, chain = next(iter(combat.concentration_chain.items()))
         rounds = combat.concentration_rounds_remaining.get(source)
-        if source not in actors or tuple(chain) != (identity,) or rounds is None:
+        if source not in actors or tuple(chain) != (identity,) or rounds is None or rounds < 1:
             _invalid("Haste effect differs from the fixed concentration membership")
-        if actor_id == source:
+        caster_endings = [
+            (round_number, serial) for actor, round_number, serial in endings if actor == source
+        ]
+        if caster_endings:
             group = groups.get(source)
+            remaining = rounds - len(caster_endings)
+            if remaining <= 0:
+                end_round, end_serial = caster_endings[rounds - 1]
+                parent_end = (source, "turn_end", end_round)
             expected_after = (
                 (None, (), None)
-                if removed is not None
-                else (actors[source].concentration_effect_id, (identity,), rounds - 1)
+                if parent_end is not None
+                else (actors[source].concentration_effect_id, (identity,), remaining)
             )
             if (
                 group is None
@@ -354,80 +396,103 @@ def haste_pass_admission(request, result):
                 or group.expected_effect_id != actors[source].concentration_effect_id
                 or group.expected_chain != tuple(chain)
                 or group.expected_rounds != rounds
-                or (removed is not None) != (rounds == 1)
                 or (group.effect_id, group.chain, group.rounds) != expected_after
             ):
-                _invalid("Haste concentration differs from the fixed caster turn or group")
-        elif removed is not None:
-            _invalid("Haste concentration ended outside its caster's TurnEnd")
+                _invalid("Haste concentration differs from the caster's actual TurnEnd or group")
+        if parent_end is not None:
+            follow_ups = follow_up_creations(request, result, lifecycles, {identity: effect})
+            child = follow_ups.get(identity)
+            if follow_ups.keys() != {identity} or (child.effect,) != effect.end_effects:
+                _invalid("Haste duration must apply its exact captured follow-up")
+            child_effect, child_clock, child_link = child.effect, child.lifecycle, child.lineage
+            if (child_clock.state.applied_round, child_clock.state.applied_turn_serial) != (
+                end_round,
+                end_serial,
+            ):
+                _invalid("Haste Pass follow-up clock differs from the caster's actual TurnEnd")
+        else:
+            child_effect, child_clock, child_link = None, None, None
     else:
-        target_end = (
-            clock.state.expiry_actor_id == actor_id
-            and clock.state.applied_turn_serial < combat.turn_serial
-        )
-        if (removed is not None) != target_end:
-            _invalid("Follow-up expiration differs from its later target TurnEnd")
+        child_effect, child_clock, child_link = effect, clock, link
     if set(groups) != ({group.source_id} if group else set()):
         _invalid("Haste Pass changed an unrelated concentration group")
 
-    follow_ups = follow_up_creations(request, result, lifecycles, effects)
-    expected, ended, applied = condition_transition(
-        actors, effects, {identity: link}, lifecycles, follow_ups
+    actual_graph_ops = tuple(
+        op
+        for op in operations
+        if type(op) in (delta.EffectLifecycleUpdate, delta.EffectFollowUpCreate)
     )
-    if {target: (op.expected, op.value) for target, op in conditions.items()} != expected:
-        _invalid("Haste Pass conditions do not match the changed effect lineage")
-
-    events = result.proposed_events
-    if (
-        len(events) < 5
-        or events[0] != IntentSubmitted(actor_id=actor_id, intent_type="pass")
-        or events[1].type != "turn_phase"
-        or events[1].phase != "turn_end"
-    ):
-        _invalid("Haste Pass has no submitted intent and TurnEnd boundary")
-    boundary = []
+    expected_graph_ops = []
+    expected_payloads = {}
     adopted = []
-    if removed is not None:
-        if group is not None:
-            boundary.append(ConcentrationDropped(target_id=actor_id, effect_name=effect.id))
-        boundary.append(
-            EffectExpired(
-                target_id=effect.target_id,
-                effect_id=effect.id,
-                origin=effect.origin,
-                reason="duration",
+    before = tuple(actors[target].conditions)
+    if child is not None:
+        removed = lifecycles.get(identity)
+        _require_expiry(removed, combat.combat_id, effect, clock, link)
+        changed, ended, applied = condition_transition(
+            actors, {identity: effect}, {identity: link}, (identity,), {identity: child}
+        )
+        boundary = (
+            ConcentrationDropped(target_id=group.source_id, effect_name=effect.id),
+            *_duration_events(effect, ended),
+        )
+        payload = phases[parent_end]
+        if len(payload) <= len(boundary):
+            _invalid("Haste Pass follow-up lacks application evidence")
+        event = payload[len(boundary)]
+        require_effect_applied(event, child.effect)
+        expected_payloads[parent_end] = (*boundary, event, *applied[identity])
+        if target in changed:
+            actors[target] = actors[target].model_copy(update={"conditions": changed[target][1]})
+        expected_graph_ops.extend((removed, child))
+        adopted.extend(
+            (
+                ("effect_lifecycle", identity, "update", removed),
+                ("effect_follow_up", child_clock.identity, "create", child),
             )
         )
-        boundary.extend(
-            ConditionRemoved(target_id=effect.target_id, condition=name)
-            for name in sorted(ended.get(effect.target_id, ()))
-        )
-        adopted.append(("effect_lifecycle", identity, "update", removed))
-        if follow_up := follow_ups.get(identity):
-            position = 2 + len(boundary)
-            if position >= len(events):
-                _invalid("Haste Pass follow-up lacks application evidence")
-            require_effect_applied(events[position], follow_up.effect)
-            boundary.append(events[position])
-            boundary.extend(applied[identity])
-            adopted.append(
-                ("effect_follow_up", effect_identity(follow_up.effect), "create", follow_up)
+
+    skipped_actor = None
+    after_effects = (effect,)
+    if child_clock is not None:
+        child_end = _lethargy_end(child_clock, endings)
+        order = tuple(phases)
+        start = order.index(parent_end) + 1 if parent_end is not None else 0
+        end = order.index(child_end) if child_end is not None else len(order)
+        if conditions_block_actions(active_condition_names(actors[target].conditions)) and any(
+            actor == target and phase == "turn_start" for actor, phase, _ in order[start:end]
+        ):
+            skipped_actor = target
+        after_effects = (child_effect,)
+        if child_end is not None:
+            child_id = child_clock.identity
+            removed = lifecycles.get(child_id)
+            _require_expiry(removed, combat.combat_id, child_effect, child_clock, child_link)
+            changed, ended, _ = condition_transition(
+                actors, {child_id: child_effect}, {child_id: child_link}, (child_id,), {}
             )
+            expected_payloads[child_end] = _duration_events(child_effect, ended)
+            if target in changed:
+                actors[target] = actors[target].model_copy(
+                    update={"conditions": changed[target][1]}
+                )
+            expected_graph_ops.append(removed)
+            adopted.append(("effect_lifecycle", child_id, "update", removed))
+            after_effects = ()
     if group is not None:
         adopted.append(("hold_concentration", group.source_id, "update", group))
-    end = 2 + len(boundary)
+
+    after = tuple(actors[target].conditions)
+    expected = {target: (before, after)} if before != after else {}
+    if {owner: (op.expected, op.value) for owner, op in conditions.items()} != expected:
+        _invalid("Haste Pass conditions do not match the changed effect lineage")
     if (
-        tuple(boundary) != events[2:end]
-        or end >= len(events)
-        or events[end].type != "turn_ended"
-        or any(
-            event.type not in {"turn_ended", "turn_started", "round_started", "turn_phase"}
-            for event in events[end:]
-        )
+        actual_graph_ops != tuple(expected_graph_ops)
+        or {phase: tuple(payload) for phase, payload in phases.items() if payload}
+        != expected_payloads
     ):
-        _invalid("Haste Pass effects do not match its ordered TurnEnd evidence")
-    after = (effect,) if removed is None else tuple(op.effect for op in follow_ups.values())
-    return adopted, {target: pair[1] for target, pair in expected.items()}, effect.target_id, after
+        _invalid("Haste Pass effects do not match the ordered operations and TurnEnd evidence")
+    return adopted, {target: after} if expected else {}, target, after_effects, skipped_actor
 
 
 def lethargy_pass_expiry(snapshot, result, endings):
@@ -446,14 +511,7 @@ def lethargy_pass_expiry(snapshot, result, endings):
     (link,) = combat.conditions_by_effect
     if clock.identity != identity or link.identity != identity:
         _invalid("Lethargy clock or lineage differs from the fixed effect")
-    phase = next(
-        (
-            (actor, "turn_end", round_number)
-            for actor, round_number, serial in endings
-            if clock.state.expires_at(actor, "end", serial, round_number)
-        ),
-        None,
-    )
+    phase = _lethargy_end(clock, endings)
     updates = _indexed_operations(
         result.state_delta.operations, delta.EffectLifecycleUpdate, lambda op: op.identity
     )
@@ -463,27 +521,12 @@ def lethargy_pass_expiry(snapshot, result, endings):
         return (), {}, None, (), effect.target_id, (effect,)
 
     removal = updates[identity]
-    if (
-        removal.combat_id != combat.combat_id
-        or removal.expected_effect != effect
-        or removal.expected_lifecycle != clock
-        or removal.expected_lineage != link
-        or any(value is not None for value in (removal.effect, removal.lifecycle, removal.lineage))
-    ):
-        _invalid("Lethargy expiry rewrites the fixed effect, clock or lineage")
+    _require_expiry(removal, combat.combat_id, effect, clock, link)
     actors = {actor.entity_id: actor for actor in snapshot.character_states}
     conditions, ended, _ = condition_transition(
         actors, {identity: effect}, {identity: link}, updates, {}
     )
-    events = (
-        EffectExpired(
-            target_id=effect.target_id, effect_id=effect.id, origin=effect.origin, reason="duration"
-        ),
-        *(
-            ConditionRemoved(target_id=effect.target_id, condition=name)
-            for name in sorted(ended.get(effect.target_id, ()))
-        ),
-    )
+    events = _duration_events(effect, ended)
     changes = (("effect_lifecycle", identity, "update", removal),)
     return (
         changes,

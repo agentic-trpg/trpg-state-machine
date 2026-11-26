@@ -40,7 +40,9 @@ def test_cast_light_ends_invisibility_in_same_retriable_commit(
         assert [condition.condition for condition in caster.conditions] == ["invisible"]
         assert caster.concentration_effect_id == "effect:invisibility"
         (application,) = hidden.effect_states
-        identity = (application.target_id, application.id, application.origin)
+        from dnd5e_engine.effect_identity import effect_identity
+
+        identity = effect_identity(application)
         rejected = prepare_cast(
             session, "invalid-light", "light", 0, {"kind": "item", "item_id": "missing"}
         )
@@ -141,7 +143,7 @@ def test_dismiss_longstrider_selects_one_original_cast_without_payment(timed_spe
             sid,
             package,
             context,
-            DismissWorldSpell(*other.identity, other.command_id),
+            DismissWorldSpell(*other.identity[:3], other.command_id),
             "foreign",
         )
         refused = sm.submit_command(foreign, package, context=context)
@@ -232,7 +234,9 @@ def test_light_endings_follow_target_effect_order_across_sources(timed_spell_wor
         assert sm.submit_command(first, package, context=context).status == "committed"
         before = sm.read_noncombat_snapshot(sid, package, context=context)
         (effect,) = before.effect_states
-        later = effect.model_copy(update={"origin": f"cast:invisibility:{NPC}"})
+        later = effect.model_copy(
+            update={"origin": f"cast:invisibility:{NPC}", "effect_instance_id": None}
+        )
         # Exploration admission currently casts only from the selected PC.
         # Install the later caster's canonical application at the trusted owner.
         with sm._store.transaction(write=True):

@@ -18,6 +18,7 @@ from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
 from trpg_state_machine.package import _validate, canonical_json
 
 SECOND_TARGET = "npc.attendant"
+UNHELD_OPPONENT = "npc.guard"
 
 
 def hold_world(
@@ -28,9 +29,10 @@ def hold_world(
     invalid_ac=False,
     caster_hp=30,
     two_targets=False,
+    unheld_opponent=False,
     poison_assets=False,
 ):
-    """Author a Wizard 5, one pouch and one or two living Humanoids in the encounter."""
+    """Author a Wizard 5, one pouch and the requested living Humanoid roster."""
     canonical = BundledAssetLoader()
     base = item_loader()
     wizard = canonical.get_class("wizard")
@@ -80,16 +82,19 @@ def hold_world(
     )
     first = next(actor for actor in data["actors"] if actor["actor_id"] == NPC)
     first["initial_cell"] = "1,0"
-    if two_targets:
+    opponents = [(SECOND_TARGET, "Attendant", "2,0")] if two_targets else []
+    if unheld_opponent:
+        opponents.append((UNHELD_OPPONENT, "Guard", "2,2"))
+    for identity, name, cell in opponents:
         second = deepcopy(first)
-        second.update(actor_id=SECOND_TARGET, name="Attendant", initial_cell="2,0")
+        second.update(actor_id=identity, name=name, initial_cell=cell)
         second["npc_state"].update(
             initial_knowledge_ids=[], memories=[], beliefs=[], relationships=[], goals=[], plans=[]
         )
         data["actors"].append(second)
-        data["scenes"][0]["actor_ids"].append(SECOND_TARGET)
+        data["scenes"][0]["actor_ids"].append(identity)
         data["navigation"]["actor_grants"].append(
-            {"actor_id": SECOND_TARGET, "region_ids": ["region.public"]}
+            {"actor_id": identity, "region_ids": ["region.public"]}
         )
     weapon_grants = proficiency_grants([(wizard, 5, "primary")])
     for foundation in data["rule_bindings"].values():
@@ -123,19 +128,19 @@ def hold_world(
         pc.pop("spells_known", None)
         npc.update(hp_current=40, hp_max=40, creature_type="humanoid", granted_features=[])
         npc.pop("spells_known", None)
-        if two_targets:
+        for identity, name, cell in opponents:
             snapshot["character_states"].append(
-                {**deepcopy(npc), "entity_id": SECOND_TARGET, "name": "Attendant", "initiative": 0}
+                {**deepcopy(npc), "entity_id": identity, "name": name, "initiative": 0}
             )
             if "combat_state" in snapshot:
                 combat = snapshot["combat_state"]
                 for key in ("initiative_ids", "encounter_ids"):
-                    combat[key].append(SECOND_TARGET)
-                combat["actor_zone"][SECOND_TARGET] = "2,0"
+                    combat[key].append(identity)
+                combat["actor_zone"][identity] = cell
                 for key in ("movement_ledgers", "monster_slug_by_entity", "xp_value_by_entity"):
-                    combat[key][SECOND_TARGET] = deepcopy(combat[key][NPC])
+                    combat[key][identity] = deepcopy(combat[key][NPC])
             else:
-                foundation["xp"][SECOND_TARGET] = 0
+                foundation["xp"][identity] = 0
         snapshot["inventory_state"]["entries"] = [
             {
                 "instance_id": "object.pouch",
@@ -368,14 +373,14 @@ def test_hold_level_below_spell_is_rejected_by_rules_engine(tmp_path, context, m
 
 @pytest.mark.parametrize("seed", [0, 1])
 def test_hold_public_target_turn(tmp_path, context, seed):
-    """Use the same RE graph for a target repeat save or empty anchor turn."""
+    """A Paralyzed target's actual TurnEnd repeats the save during automatic handoff."""
     sm, sid, package, _, _ = hold_world(tmp_path, context, seed=seed)
     with sm:
         cast = hold_cast_command(sm, sid, package, context)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        before = pass_after_hold_cast(sm, sid, package, context)
+        before = sm.read_combat_snapshot(sid, package, context=context)
         turn = pass_command(sid, before, "hold.target.turn")
-        assert turn.actor_id == NPC
+        assert turn.actor_id == cast.actor_id
         receipt = sm.submit_command(turn, package, context=context)
         assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
@@ -384,7 +389,38 @@ def test_hold_public_target_turn(tmp_path, context, seed):
         assert bool(target.conditions) == (seed == 0)
         assert bool(after.combat_state.concentration_chain) == (seed == 0)
         assert after.world_version > before.world_version
-        assert after.combat_state.current_turn_index != before.combat_state.current_turn_index
+        assert after.combat_state.current_turn_index == before.combat_state.current_turn_index
+        assert after.combat_state.round_number == before.combat_state.round_number + 1
+        events = [
+            event.payload["engine_event"]
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs and event.event_type == "combat.engine_event"
+        ]
+        npc_events = [
+            event for event in events if NPC in (event.get("actor_id"), event.get("target_id"))
+        ]
+        assert [
+            (event["type"], event.get("phase"))
+            for event in npc_events
+            if event["type"] in {"turn_started", "turn_phase", "save_rolled", "turn_ended"}
+        ] == [
+            ("turn_started", None),
+            ("turn_phase", "turn_start"),
+            ("turn_phase", "turn_end"),
+            ("save_rolled", None),
+            ("turn_ended", None),
+        ]
+        if seed == 1:
+            assert [event["type"] for event in npc_events[3:]] == [
+                "save_rolled",
+                "effect_expired",
+                "condition_removed",
+                "turn_ended",
+            ]
+            next_pass = pass_command(sid, after, "hold.after-recovery")
+            assert sm.submit_command(next_pass, package, context=context).status == "committed"
+            recovered = sm.read_combat_snapshot(sid, package, context=context).combat_state
+            assert recovered.initiative_ids[recovered.current_turn_index] == NPC
 
 
 def test_hold_public_caster_turn_decrements(tmp_path, context):
@@ -393,9 +429,11 @@ def test_hold_public_caster_turn_decrements(tmp_path, context):
     with sm:
         cast = hold_cast_command(sm, sid, package, context)
         assert sm.submit_command(cast, package, context=context).status == "committed"
-        first = pass_after_hold_cast(sm, sid, package, context)
-        target_turn = pass_command(sid, first, "hold.target.turn")
-        assert target_turn.actor_id == NPC
+        opened = sm.read_combat_snapshot(sid, package, context=context)
+        first_pass = pass_command(sid, opened, "hold.cast.pass")
+        assert sm.submit_command(first_pass, package, context=context).status == "committed"
+        first = sm.read_combat_snapshot(sid, package, context=context)
+        target_turn = replace(pass_command(sid, first, "hold.target.turn"), actor_id=NPC)
         rng = sm.read_rng_context(sid, package, context=context)
         wrong_context = replace(context, controlled_npc_ids=())
         with pytest.raises(StateMachineError) as error:
@@ -404,7 +442,6 @@ def test_hold_public_caster_turn_decrements(tmp_path, context):
         assert sm.get_command_receipt(sid, target_turn.command_id, package, context=context) is None
         assert sm.read_combat_snapshot(sid, package, context=context) == first
         assert sm.read_rng_context(sid, package, context=context) == rng
-        assert sm.submit_command(target_turn, package, context=context).status == "committed"
         before = sm.read_combat_snapshot(sid, package, context=context)
         assert before.combat_state.concentration_rounds_remaining[cast.actor_id] == 9
         caster_turn = pass_command(sid, before, "hold.caster.turn")

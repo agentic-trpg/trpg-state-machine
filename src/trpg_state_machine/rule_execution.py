@@ -103,7 +103,7 @@ from .rest_activity import (
     rest_snapshot_after_time,
 )
 from .rule_sight import read_creature_sight
-from .rules_adapter import UnsupportedEffectConsequence, validate_dnd_result
+from .rules_adapter import UnsupportedEffectConsequence, closed_rounds, validate_dnd_result
 from .shield_adoption import UnsupportedShieldKnockout, UnsupportedShieldTerminal
 from .shield_window import ShieldWindows, guard_shield_window
 from .spatial import SpatialPosition
@@ -276,19 +276,23 @@ class RuleExecution:
         return turn_input, turn_result, turn_changes, next_actor
 
     def _adopt_withdrawal_turn(self, row, package, command, turn, rng):
-        """Apply the verified turn and capture its events for the original receipt."""
+        """Apply the verified turn and return its events and shared-clock boundaries."""
         if turn is None:
-            return None, []
+            return None, [], ()
         turn_input, turn_result, turn_changes, next_actor = turn
         self.rules._apply_dnd_changes(
             row,
             turn_changes,
             command_id=command.command_id,
             snapshot=turn_input,
-            turn_starts=(next_actor,),
+            turn_starts=tuple(
+                event.actor_id
+                for event in turn_result.proposed_events
+                if event.type == "turn_started"
+            ),
         )
         self.runtime.advance_rule_rng(command.session_id, turn_result.rng_transition, rng)
-        return next_actor, [
+        events = [
             self.capture._capture_event(
                 command.session_id,
                 package,
@@ -304,6 +308,7 @@ class RuleExecution:
             for event in turn_result.proposed_events
             if event.type != "intent_submitted"
         ]
+        return next_actor, events, closed_rounds(turn_result)
 
     async def _submit_distance_withdrawal(self, command, package, context, fingerprint):
         """Commit a no-move exit, with an ordinary RE handoff only when combat continues."""
@@ -379,10 +384,10 @@ class RuleExecution:
             elif status == "committed":
                 try:
                     with self.store.savepoint():
-                        next_actor, turn_events = self._adopt_withdrawal_turn(
+                        next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
                             row, package, command, turn, rng
                         )
-                        events = commit_withdrawal(
+                        events, terminal_round = commit_withdrawal(
                             self.world,
                             self.rules.records,
                             row,
@@ -397,14 +402,19 @@ class RuleExecution:
                             self.runtime.finish_time_wait_reply(row, package, command, events)
                         )
                         events = self.effects._expand_events(
-                            row, package, events, command.command_id
+                            row,
+                            package,
+                            events,
+                            command.command_id,
+                            pass_audit_count=len(turn_events),
                         )
                         events.extend(
                             self.runtime.coordinate_combat_time(
                                 row,
                                 package,
                                 command.command_id,
-                                snapshot.combat_state.round_number,
+                                snapshot.combat_state,
+                                (*round_ends, *terminal_round),
                                 len(events),
                             )
                         )
@@ -1881,11 +1891,7 @@ class RuleExecution:
                             raise StateMachineError(
                                 "version_conflict", "Object check dependencies changed"
                             )
-                    previous_round = (
-                        snapshot.combat_state.round_number
-                        if hasattr(snapshot, "combat_state")
-                        else None
-                    )
+                    round_ends = closed_rounds(result)
                     time_events = []
                     if rest:
                         expiries = prepare_rest_time_expiries(self.world, request, rest_plan)
@@ -2052,11 +2058,9 @@ class RuleExecution:
                             else None
                         ),
                         turn_starts=tuple(
-                            request.state_snapshot.combat_state.initiative_ids[
-                                operation.value.current_turn_index
-                            ]
-                            for operation in result.state_delta.operations
-                            if type(operation) is TurnUpdate
+                            event.actor_id
+                            for event in result.proposed_events
+                            if event.type == "turn_started"
                         ),
                     )
                     if spent_spell_grants:
@@ -2217,6 +2221,12 @@ class RuleExecution:
                         for event in result.proposed_events
                         if not isinstance(event, ObjectIdentified)
                     ]
+                    pass_audit_count = (
+                        len(events)
+                        if request.operation_kind == "combat.intent"
+                        and request.payload.intent_type == "pass"
+                        else 0
+                    )
                     if long_rest:
                         events[0:0] = [
                             self.capture._capture_event(
@@ -2245,23 +2255,24 @@ class RuleExecution:
                                 "combat.withdrawal_handoff_facts",
                                 "Movement changed the fixed withdrawal turn facts",
                             )
-                        next_actor, turn_events = self._adopt_withdrawal_turn(
+                        next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
                             row, package, command, withdrawal_turn, rng
                         )
-                        events.extend(
-                            commit_withdrawal(
-                                self.world,
-                                self.rules.records,
-                                row,
-                                package,
-                                snapshot,
-                                command.actor_id,
-                                SpatialPosition(position.scene_id, position.value),
-                                next_actor,
-                                landing=passage.landing if passage is not None else None,
-                            )
+                        withdrawal_events, terminal_round = commit_withdrawal(
+                            self.world,
+                            self.rules.records,
+                            row,
+                            package,
+                            snapshot,
+                            command.actor_id,
+                            SpatialPosition(position.scene_id, position.value),
+                            next_actor,
+                            landing=passage.landing if passage is not None else None,
                         )
+                        events.extend(withdrawal_events)
                         events.extend(turn_events)
+                        pass_audit_count += len(turn_events)
+                        round_ends = (*round_ends, *terminal_round)
                     events.extend(spell_end_events)
                     events.extend(
                         effect_time.spell_end_event(row["session_id"], package, ending)
@@ -2334,16 +2345,30 @@ class RuleExecution:
                         finally:
                             mechanisms._source_command.reset(source_token)
                             mechanisms._prepared_saves.reset(token)
+                    elif pass_audit_count:
+                        events = self.effects._expand_events(
+                            outcome_row,
+                            package,
+                            events,
+                            command.command_id,
+                            pass_audit_count=pass_audit_count,
+                        )
                     else:
                         events = self.effects._expand_events(
                             outcome_row, package, events, command.command_id
                         )
                     events = time_events + events
-                    events.extend(
-                        self.runtime.coordinate_combat_time(
-                            row, package, command.command_id, previous_round, len(events)
+                    if round_ends:
+                        events.extend(
+                            self.runtime.coordinate_combat_time(
+                                row,
+                                package,
+                                command.command_id,
+                                snapshot.combat_state,
+                                round_ends,
+                                len(events),
+                            )
                         )
-                    )
                     if shield_prompt is not None:
                         self.shield_windows.close(response)
                     version = self.runtime.stage_outcome(command, row, package, events)

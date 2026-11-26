@@ -428,6 +428,10 @@ class SessionTime:
                 raise StateMachineError(
                     "time_wait_unresolved", "Only the waiting domain may release its wait"
                 )
+            if saved["source"] == "combat":
+                raise StateMachineError(
+                    "time_advance_pending", "A closed Round's elapsed time must finish"
+                )
             if saved["source"] == "realtime" and saved["status"] == "pending":
                 raise StateMachineError(
                     "time_advance_pending", "Elapsed realtime must finish its bounded settlement"

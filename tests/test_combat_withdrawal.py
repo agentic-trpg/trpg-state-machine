@@ -212,6 +212,7 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
             assert sm.read_combat_snapshot(sid, package, context=context) == before
             assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,1"
             assert sync(timeline).state == "combat"
+            assert sync(timeline).committed_tick == 4
         finally:
             sm._conn.execute("DROP TRIGGER fail_withdrawal")
 
@@ -226,14 +227,21 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
         assert ended.character_states[0].hp_current == before_hp
         assert sm.read_rng_context(sid, package, context=context) == before_rng
         events = command_events(sm, sid, package, context, receipt)
-        assert [event.event_type for event in events] == ["combat.engine_event", "combat.withdrawn"]
+        assert [event.event_type for event in events] == [
+            "combat.engine_event",
+            "combat.engine_event",
+            "combat.withdrawn",
+            "game.time_advanced",
+        ]
         assert events[0].payload["engine_event"]["path"] == ["0,1", "0,2"]
-        assert events[1].payload["reason"] == "withdrawal"
+        assert events[1].payload["engine_event"] == {"type": "round_ended", "round_number": 1}
+        assert events[2].payload["reason"] == "withdrawal"
         assert sync(timeline).state == "running"
-        assert sync(timeline).committed_tick == sync(timeline).estimated_target_tick == 4
+        assert sync(timeline).committed_tick == sync(timeline).estimated_target_tick == 10
         clock.advance(2)
-        assert sync(timeline).estimated_target_tick == 6
+        assert sync(timeline).estimated_target_tick == 12
         assert sm.submit_command(exit_attempt, package, context=context) == receipt
+        assert sync(timeline).committed_tick == 10
 
     with StateMachine(path, dnd_loader=assets) as sm:
         assert sm.submit_command(exit_attempt, package, context=context) == receipt
@@ -301,11 +309,13 @@ def test_combat_passage_respects_world_door_and_commits_actual_landing(
         events = command_events(sm, sid, package, context, receipt)
         assert [event.event_type for event in events] == [
             "combat.engine_event",
+            "combat.engine_event",
             "scene.exited",
             "scene.entered",
             "combat.withdrawn",
+            "game.time_advanced",
         ]
-        assert events[-1].payload["scene_id"] == B
+        assert events[-2].payload["scene_id"] == B
 
 
 def test_npc_cannot_enter_outside_cell_as_active_combatant(tmp_path, package_data, context):
@@ -456,7 +466,7 @@ def test_npc_exit_hands_off_then_last_enemy_closes_without_rewards(tmp_path, pac
         assert last_receipt.status == "committed", last_receipt
         ended = sm.read_combat_snapshot(sid, package, context=context).combat_state
         assert ended.ended and ended.departed_actor_id == OTHER and not ended.dead_ids
-        assert sm.read_time_sync(sid, package, context=context).committed_tick == 6
+        assert sm.read_time_sync(sid, package, context=context).committed_tick == 12
         assert sm.read_actor_position(sid, OTHER, package, context=context).cell == "4,3"
         assert not any(
             e.payload.get("engine_event", {}).get("type") == "combat_ended"
@@ -603,8 +613,11 @@ def test_distance_withdrawal_requires_nearest_hostile_distance_and_spends_no_mov
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,4"
         assert [e.event_type for e in command_events(sm, sid, package, context, receipt)] == [
-            "combat.withdrawn"
+            "combat.engine_event",
+            "combat.withdrawn",
+            "game.time_advanced",
         ]
+        assert sm.read_time_sync(sid, package, context=context).committed_tick == 6
     with StateMachine(db, dnd_loader=assets) as sm:
         assert sm.submit_command(attempt, package, context=context) == receipt
         start_encounter(sm, sid, package, context, area=("0,4", "3,0"), key="fixed-now")

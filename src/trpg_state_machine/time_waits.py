@@ -210,7 +210,10 @@ class TimeWaits:
             (state.version, state.status, command.session_id, wait["wait_id"]),
         )
         progress = self.time.progress(command.session_id)
-        if result.outcome in ("continue", "waiting"):
+        closes_round = progress["source"] == "combat"
+        if result.outcome in ("continue", "waiting") or (
+            closes_round and result.outcome == "cancel"
+        ):
             # Only this accepted reply translates its origin admission. Any
             # unrelated intervening version still makes that admission stale.
             self.db.execute(
@@ -234,7 +237,7 @@ class TimeWaits:
                     "interrupted" if result.outcome == "interrupt" else "pending",
                     "wait_" + result.outcome,
                     wait["boundary_tick"]
-                    if result.outcome == "cancel"
+                    if result.outcome == "cancel" and not closes_round
                     else progress["target_tick"],
                     command.session_id,
                 ),

@@ -187,6 +187,46 @@ def resume(s, target=60, source="activity"):
     return submit(s, AdvanceSessionTime(target, source), "continue." + str(target))
 
 
+def test_cancelling_a_terminal_round_domain_wait_preserves_elapsed_time(
+    tmp_path, package_data, context
+):
+    from dnd_support import create, initialize
+    from modern_support import modern_data, modern_loader
+    from test_combat_closure import close_command, pc_attack
+
+    from trpg_state_machine.package import _validate
+
+    assets = modern_loader()
+    data = modern_data(package_data, assets, npc_hp=1)
+    data["time_binding"] = asdict(TimeBinding())
+    package = _validate(data)
+    with StateMachine(tmp_path / "terminal-round-wait.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, context)
+        clock = Clock()
+        session = sm, sid, package, context, clock, Scheduler(clock)
+        domain = ChoiceDomain(sm)
+        domain.put(sid, tick=3, outcome="cancel")
+        assert initialize(sm, sid, package, context).status == "committed"
+        assert (
+            sm.submit_command(pc_attack(sm, sid, package, context), package, context=context).status
+            == "committed"
+        )
+        close = close_command(sm, sid, package, context)
+        receipt = sm.submit_command(close, package, context=context)
+        assert receipt.status == "committed"
+        pending = sync(session)
+        assert pending.state == "suspended"
+        assert pending.committed_tick == 3 and pending.pending_target_tick == 6
+        assert pending.time_wait is not None
+        assert send(session, reply(session)).status == "committed"
+        assert domain.row(sid)["status"] == "cancelled"
+        assert sync(session).time_wait is None and sync(session).pending_target_tick == 6
+        assert sm.submit_command(close, package, context=context) == receipt
+        later = close_command(sm, sid, package, context, "close-again")
+        assert sm.submit_command(later, package, context=context).error_code == "combat_ended"
+        assert sync(session).committed_tick == 6 and sync(session).progress_status == "completed"
+
+
 def test_public_command_resolves_wait_then_continues_without_early_reward(session):
     domain, _ = setup_wait(session)
     session[4].advance(1000)

@@ -5,6 +5,7 @@ from collections import defaultdict
 from dnd5e_engine import evaluation_delta as delta
 from dnd5e_engine.activities.effects import applicable_condition_statuses
 from dnd5e_engine.effect_lifecycle import conditions_after_effect_application
+from dnd5e_engine.effect_lifecycle import effect_identity as effect_identity
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_haste import haste_speed
 from dnd5e_engine.evaluation_state import ConditionRecord
@@ -42,10 +43,10 @@ def _linked_removals(links, effects, selected):
     """Project the released provenance keys while retaining same-key providers."""
     released = defaultdict(set)
     for identity in selected:
-        target, effect_id, _ = identity
+        target, effect_id = identity[:2]
         released[target].update((effect_id, status) for status in links[identity].statuses)
     for link in links.values():
-        target, effect_id, _ = link.identity
+        target, effect_id = link.identity[:2]
         keys = released.get(target)
         if not keys or link.identity in selected:
             continue
@@ -55,11 +56,6 @@ def _linked_removals(links, effects, selected):
                 (effect_id, status) for status in effect.statuses.intersection(link.statuses)
             )
     return released
-
-
-def effect_identity(effect):
-    """Return the effect's full target, ID and origin key."""
-    return effect.target_id, effect.id, effect.origin
 
 
 def require_effect_applied(event, expected):

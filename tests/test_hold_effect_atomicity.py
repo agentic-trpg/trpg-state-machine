@@ -356,9 +356,9 @@ def test_hold_attack_knockout_ends_exact_group_atomically(
         handoff_receipt = sm.submit_command(handoff, package, context=context)
         assert handoff_receipt.status == "committed", handoff_receipt
         started = sm.read_combat_snapshot(sid, package, context=context)
-        assert started.combat_state.turn_serial == state.turn_serial + 1
+        assert started.combat_state.turn_serial == state.turn_serial + (1 if linked_target else 2)
         assert started.combat_state.initiative_ids[started.combat_state.current_turn_index] == (
-            linked_target or caster
+            linked_target or NPC
         )
         caster_after = next(a for a in started.character_states if a.entity_id == caster)
         assert caster_after.death_saves == (
@@ -381,9 +381,6 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
         after_attack = sm.read_combat_snapshot(sid, package, context=context)
         first_save = pass_command(sid, after_attack, "hold.nonterminal.first-save")
         assert sm.submit_command(first_save, package, context=context).status == "committed"
-        after_first = sm.read_combat_snapshot(sid, package, context=context)
-        ready = pass_command(sid, after_first, "hold.nonterminal.ready")
-        assert sm.submit_command(ready, package, context=context).status == "committed"
         before_save = sm.read_combat_snapshot(sid, package, context=context)
         before_rng = sm.read_rng_context(sid, package, context=context)
         save = pass_command(sid, before_save, "hold.nonterminal.save")
@@ -412,11 +409,12 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
             assert pc.conditions[0].source_entity_id == "implied:revive"
             assert pc.movement_remaining == 30
         assert not after.combat_state.deaths_recorded and not after.combat_state.dead_ids
-        assert (
-            after.combat_state.initiative_ids[after.combat_state.current_turn_index]
-            == cast.actor_id
+        assert after.combat_state.initiative_ids[after.combat_state.current_turn_index] == (
+            cast.actor_id if revived else NPC
         )
-        assert after.combat_state.turn_serial == before_save.combat_state.turn_serial + 1
+        assert after.combat_state.turn_serial == before_save.combat_state.turn_serial + (
+            1 if revived else 2
+        )
         if revived:
             continuation = pass_command(sid, after, "hold.revived.pass")
             assert continuation.actor_id == cast.actor_id
@@ -428,7 +426,7 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
 def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
     tmp_path, context, monkeypatch
 ):
-    """Pass away from dying, then adopt the next RE save and its unique death record."""
+    """A failed save auto-hands off and the next RE save adopts a unique death."""
     sm, sid, package, _, db = hold_world(tmp_path, context, seed=9, caster_hp=1)
     with sm:
         cast = hold_cast_command(sm, sid, package, context)
@@ -442,18 +440,11 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         assert sm.submit_command(first_save, package, context=context).status == "committed"
         dying = sm.read_combat_snapshot(sid, package, context=context)
         dying_rng = sm.read_rng_context(sid, package, context=context)
-        ready = pass_command(sid, dying, "hold.dying.pass")
-        assert ready.actor_id == caster
-        ready_receipt = sm.submit_command(ready, package, context=context)
-        assert ready_receipt.status == "committed"
-        after_ready = sm.read_combat_snapshot(sid, package, context=context)
-        assert after_ready.combat_state.turn_serial == dying.combat_state.turn_serial + 1
-        assert sm.read_rng_context(sid, package, context=context) == dying_rng
         assert next(
-            a for a in after_ready.character_states if a.entity_id == caster
+            a for a in dying.character_states if a.entity_id == caster
         ).death_saves == DeathSaveRecord(successes=0, failures=1, is_stable=False)
 
-        save = pass_command(sid, after_ready, "hold.terminal.pass")
+        save = pass_command(sid, dying, "hold.terminal.pass")
         assert save.actor_id == NPC
         before_events = sm.read_events(sid, package, context=context)
         persisted = stored_state(db)
@@ -479,7 +470,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         with pytest.raises(StateMachineError):
             sm.submit_command(save, package, context=context)
         assert len(proposals) == 1 and proposals[0].status == "accepted"
-        assert sm.read_combat_snapshot(sid, package, context=context) == after_ready
+        assert sm.read_combat_snapshot(sid, package, context=context) == dying
         assert sm.read_rng_context(sid, package, context=context) == dying_rng
         assert sm.read_events(sid, package, context=context) == before_events
         assert stored_state(db) == persisted
@@ -503,7 +494,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
             record.reason,
             record.killer_id,
         ) == (caster, "character", after.scene_state.scene_id, "death_saves", None)
-        assert state.turn_serial == after_ready.combat_state.turn_serial + 1
+        assert state.turn_serial == dying.combat_state.turn_serial + 1
         assert (
             state.processed_zero_hp_damage_instances
             == dying.combat_state.processed_zero_hp_damage_instances
@@ -525,7 +516,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         assert sm.read_combat_snapshot(sid, package, context=context).combat_state.ended
         final = sm.read_session(sid, package, context=context)
         assert (final.phase, final.character.xp) == ("exploration", xp)
-        assert sm.world_time.read(sid, package, context=context) == clock
+        assert sm.world_time.read(sid, package, context=context).game_tick == clock.game_tick + 6
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.submit_command(close, package, context=context) == closure_receipt
         assert len(proposals) == 3
@@ -593,6 +584,5 @@ def test_hold_command_rejects_out_of_scope_delta(tmp_path, context, monkeypatch,
 
         assert sm.submit_command(command, package, context=context).status == "committed"
         after = sm.read_combat_snapshot(sid, package, context=context)
-        assert after.combat_state.turn_serial == before.combat_state.turn_serial + int(
-            mutation != "cast_hp"
-        )
+        starts = {"cast_hp": 0, "plain_pass": 1, "pass_damage": 2, "pass_omits_turn": 2}
+        assert after.combat_state.turn_serial == before.combat_state.turn_serial + starts[mutation]

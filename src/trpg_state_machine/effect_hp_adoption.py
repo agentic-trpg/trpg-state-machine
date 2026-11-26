@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.evaluation_aid import (
     effective_hp_bonus,
     paired_hp_transition,
@@ -88,12 +89,14 @@ def apply_world_spell_end(world, sid, ending, *, package, command_id):
     return apply_world_spell_ends(world, sid, (ending,), package=package, command_id=command_id)
 
 
-def _hp_ending_bonuses(world, sid, target, effect_id, removed_origins):
+def _hp_ending_bonuses(world, sid, target, effect_id, removed_instances):
     """Read and rank one same-name group once for all removals in the operation."""
     before = _target_hp_effect(world, sid, target, effect_id)
     return (
         effective_hp_bonus(before),
-        effective_hp_bonus(effect for effect in before if effect.origin not in removed_origins),
+        effective_hp_bonus(
+            effect for effect in before if effect_identity(effect) not in removed_instances
+        ),
     )
 
 
@@ -104,10 +107,10 @@ def apply_world_spell_ends(world, sid, endings, *, package, command_id):
         for ending in endings:
             effect = ending.expected.effect
             if reviewed_hp_bonus(effect) is not None:
-                removed[effect.target_id, effect.id].add(effect.origin)
+                removed[effect.target_id, effect.id].add(effect_identity(effect))
         bonuses = {
-            target_effect: _hp_ending_bonuses(world, sid, *target_effect, origins)
-            for target_effect, origins in removed.items()
+            target_effect: _hp_ending_bonuses(world, sid, *target_effect, instances)
+            for target_effect, instances in removed.items()
         }
         for ending in endings:
             world.characters.effects.apply_spell_end(sid, ending)
@@ -130,7 +133,7 @@ def apply_hp_effect_expiry(world, sid, expired, remove, *, package, command_id):
         return []
     target = expired.target_id
     try:
-        old, new = _hp_ending_bonuses(world, sid, target, expired.id, {expired.origin})
+        old, new = _hp_ending_bonuses(world, sid, target, expired.id, {effect_identity(expired)})
         remove()
         return _adopt_hp_bonus_change(
             world, sid, target, old, new, package=package, command_id=command_id
