@@ -20,7 +20,16 @@ from trpg_state_machine.package import _validate, canonical_json
 SECOND_TARGET = "npc.attendant"
 
 
-def hold_world(tmp_path, context, *, seed=0, invalid_ac=False, caster_hp=30, two_targets=False):
+def hold_world(
+    tmp_path,
+    context,
+    *,
+    seed=0,
+    invalid_ac=False,
+    caster_hp=30,
+    two_targets=False,
+    poison_assets=False,
+):
     """Author a Wizard 5, one pouch and one or two living Humanoids in the encounter."""
     canonical = BundledAssetLoader()
     base = item_loader()
@@ -38,9 +47,11 @@ def hold_world(tmp_path, context, *, seed=0, invalid_ac=False, caster_hp=30, two
         monsters=list(base._monsters.values()),
         classes=[wizard],
         subclasses=[evoker],
-        features=[canonical.get_feature(name) for name in sorted(grants)],
+        features=[canonical.get_feature(name) for name in sorted(grants)]
+        + ([canonical.get_feature("cunning-strike")] if poison_assets else []),
         spells=[spell],
-        conditions=[canonical.get_condition("paralyzed")],
+        conditions=[canonical.get_condition("paralyzed")]
+        + ([canonical.get_condition("poisoned")] if poison_assets else []),
     )
     data = item_data()
     data["manifest"]["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")

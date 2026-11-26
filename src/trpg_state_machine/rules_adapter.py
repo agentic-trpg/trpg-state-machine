@@ -59,6 +59,7 @@ from dnd5e_engine.evaluation_environmental_spells import (
     prepare_environmental_spell,
 )
 from dnd5e_engine.evaluation_haste import has_haste_effects, haste_speed
+from dnd5e_engine.evaluation_hold_poison_turn import hold_poison_pair
 from dnd5e_engine.evaluation_movement import timed_walk_bonuses, walk_speed
 from dnd5e_engine.evaluation_preflight import template_support_failure
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
@@ -208,6 +209,15 @@ def _hold_source(snapshot):
     ):
         return source
     return None
+
+
+def _hold_poison_source(snapshot):
+    """Select the concentrating Hold source of an exact typed Hold/Poison pair."""
+    pair = hold_poison_pair(snapshot)
+    if pair is None:
+        return None
+    hold = next(effect for effect in snapshot.effect_states if effect_identity(effect) == pair[0])
+    return hold.lifecycle.source_id
 
 
 def _has_combat_effects(snapshot):
@@ -1068,6 +1078,74 @@ def _hold_pass_boundaries(request, result, source, lifecycles):
             _invalid("Hold Person member transition lacks its due TurnEnd save evidence")
 
 
+def _hold_poison_pass_boundaries(request, result, source, lifecycles, pair):
+    """Bind both ordered saves to their own clock, expiry and TurnEnd evidence."""
+    combat = request.state_snapshot.combat_state
+    actor_id = request.actor_id
+    expired = [event for event in result.proposed_events if event.type == "effect_expired"]
+    reasons = {(event.target_id, event.effect_id, event.origin): event.reason for event in expired}
+    if len(reasons) != len(expired) or reasons.keys() != {
+        op.identity for op in lifecycles if op.effect is None
+    }:
+        _invalid("Paired effect expiry evidence differs from removed identities")
+    events = result.proposed_events
+    saves = [(index, event) for index, event in enumerate(events) if event.type == "save_rolled"]
+    updates = {op.identity: op for op in lifecycles}
+    due = []
+    save_index = 0
+    for effect in request.state_snapshot.effect_states:
+        identity = effect_identity(effect)
+        clock = next(
+            record.state for record in combat.effect_lifecycles if record.identity == identity
+        )
+        reason = reasons.get(identity)
+        cap_due = clock.expires_at(actor_id, "end", combat.turn_serial, combat.round_number)
+        source_duration = (
+            identity == pair[0]
+            and actor_id == source
+            and combat.concentration_rounds_remaining[source] == 1
+        )
+        repeat = clock.repeats_at(actor_id, combat.turn_serial)
+        if repeat:
+            if save_index >= len(saves):
+                _invalid("Paired effect omitted its due repeat save")
+            at, save = saves[save_index]
+            save_index += 1
+            if (save.target_id, save.ability, save.dc) != (
+                actor_id,
+                clock.application.save_ability,
+                clock.application.save_dc,
+            ):
+                _invalid("Paired effect save differs from its fixed clock")
+            due.append(at)
+            expected_reason = (
+                "save_succeeded" if save.succeeded else "duration" if cap_due else None
+            )
+        else:
+            expected_reason = "duration" if cap_due or source_duration else None
+        if reason != expected_reason or (identity in updates) != (
+            repeat or expected_reason is not None
+        ):
+            _invalid("Paired effect transition differs from its due clock and result")
+        if identity in updates and (updates[identity].effect is None) != (
+            expected_reason is not None
+        ):
+            _invalid("Paired effect update does not match its expiry")
+        if expected_reason is not None:
+            expiry_at = next(
+                index
+                for index, event in enumerate(events)
+                if event.type == "effect_expired"
+                and (event.target_id, event.effect_id, event.origin) == identity
+            )
+            if repeat and expiry_at <= due[-1]:
+                _invalid("Paired expiry preceded its repeat save")
+            if save_index < len(saves) and expiry_at >= saves[save_index][0]:
+                _invalid("Paired expiry followed the next effect save")
+    if save_index != len(saves):
+        _invalid("Paired effect emitted an extra save")
+
+
 def _hold_knockout(request, result, caster, chain):
     """Bind initial PC dying and exact concentration removal before the next turn."""
     snapshot = request.state_snapshot
@@ -1153,8 +1231,8 @@ def _hold_knockout(request, result, caster, chain):
         _invalid("Knockout cannot change death saves outside the dying actor's TurnStart")
 
 
-def hold_effect_changes(request, result, source):
-    """Guard Hold Person lifecycle updates against the fixed encounter input."""
+def hold_effect_changes(request, result, source, pair=None):
+    """Guard Hold Person and its optional Poison peer against fixed encounter input."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     payload = request.payload
@@ -1166,6 +1244,15 @@ def hold_effect_changes(request, result, source):
     old_links = {e.identity: e for e in combat.conditions_by_effect}
     if len(old_effects) != len(snapshot.effect_states) or len(concentrations) > 1:
         _invalid("Duplicate effect or concentration transition")
+    if pair is not None and (
+        set(old_effects) != set(pair)
+        or set(old_clocks) != set(pair)
+        or set(old_links) != set(pair)
+        or len(old_clocks) != 2
+        or len(old_links) != 2
+        or combat.concentration_chain != {source: [pair[0]]}
+    ):
+        _invalid("Paired effect graph differs from its complete fixed identities")
     actors = {a.entity_id: a for a in snapshot.character_states}
     caster = actors[source]
     damage = sum(
@@ -1243,7 +1330,7 @@ def hold_effect_changes(request, result, source):
                 or not any(
                     event.type == "save_rolled"
                     and event.target_id == op.identity[0]
-                    and event.ability == "wis"
+                    and event.ability == op.lifecycle.state.application.save_ability
                     and not event.succeeded
                     for event in result.proposed_events
                 )
@@ -1279,18 +1366,24 @@ def hold_effect_changes(request, result, source):
         chain = op.chain
     else:
         chain = tuple(combat.concentration_chain[source])
-    if set(chain) != set(final_effects) or len(chain) != len(final_effects):
+    expected_chain = (
+        set(final_effects) if pair is None else set(final_effects).intersection({pair[0]})
+    )
+    if set(chain) != expected_chain or len(chain) != len(expected_chain):
         _invalid("Hold Person graph transition is incomplete")
     if payload.intent_type == "pass" or zero_hp:
         expected_conditions = {}
+        removed_effect_ids = {}
         for op in lifecycles:
             if op.effect is None and op.expected_lineage.statuses:
                 target, effect_id, _ = op.identity
-                expected_conditions[target] = tuple(
-                    condition
-                    for condition in actors[target].conditions
-                    if condition.source_effect_id != effect_id
-                )
+                removed_effect_ids.setdefault(target, set()).add(effect_id)
+        for target, effect_ids in removed_effect_ids.items():
+            expected_conditions[target] = tuple(
+                condition
+                for condition in actors[target].conditions
+                if condition.source_effect_id not in effect_ids
+            )
         if unconscious is not None:
             if chain:
                 _invalid("Initial dying must remove the full concentrating group")
@@ -1312,7 +1405,10 @@ def hold_effect_changes(request, result, source):
             ),
             condition_changes=expected_conditions,
         )
-        _hold_pass_boundaries(request, result, source, lifecycles)
+        if pair is None:
+            _hold_pass_boundaries(request, result, source, lifecycles)
+        else:
+            _hold_poison_pass_boundaries(request, result, source, lifecycles, pair)
     base = delta_changes(
         request,
         result,
@@ -2052,10 +2148,20 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
     if (
         request.operation_kind == "combat.intent"
         and request.payload.intent_type in {"pass", "attack"}
-        and (source := _hold_source(request.state_snapshot)) is not None
+        and (
+            source := _hold_source(request.state_snapshot)
+            or (
+                _hold_poison_source(request.state_snapshot)
+                if request.payload.intent_type == "pass"
+                else None
+            )
+        )
+        is not None
         and (request.payload.intent_type == "pass" or request.payload.target_id == source)
     ):
-        return result, hold_effect_changes(request, result, source)
+        return result, hold_effect_changes(
+            request, result, source, hold_poison_pair(request.state_snapshot)
+        )
     if request.operation_kind == "combat.intent" and request.payload.intent_type == "move":
         if request.state_snapshot.combat_state.pending_reactions:
             return result, reactive_walk_changes(request, result, loader)
@@ -2765,6 +2871,7 @@ class RulesAdapter:
                     and (
                         not _has_combat_effects(snapshot)
                         or _hold_source(snapshot) is not None
+                        or _hold_poison_source(snapshot) is not None
                         or has_haste_effects(snapshot)
                         or has_speed_effects(snapshot)
                         or supports_fixed_combat_regions(snapshot, self.loader)
