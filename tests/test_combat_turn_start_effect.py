@@ -15,7 +15,7 @@ from test_dnd_ledger_scope import stored_state
 from test_dnd_npc_availability import npc_command
 from test_hold_effect_candidate import pass_command
 
-from trpg_state_machine import StateMachine, StateMachineError
+from trpg_state_machine import StateMachine, StateMachineError, TrustedContext
 from trpg_state_machine.package import _validate
 
 ALCHEMISTS_FIRE = "alchemists-fire"
@@ -282,6 +282,13 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
         assert sm.submit_command(command, package, context=host) == receipt
         assert sm.get_command_rolls(sid, command.command_id, package, context=host) == projected
         assert sm.read_rng_context(sid, package, context=host) == rng
+        with pytest.raises(StateMachineError, match="Context does not control"):
+            sm.get_command_rolls(
+                sid,
+                command.command_id,
+                package,
+                context=TrustedContext("authenticated:bob", "player.bob", ()),
+            )
     with StateMachine(path, dnd_loader=assets) as reopened:
         assert (
             reopened.get_command_rolls(sid, command.command_id, package, context=host) == projected
@@ -291,8 +298,10 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
     with sqlite3.connect(path) as conn:
         conn.execute(
             "UPDATE events SET payload_json=json_remove(payload_json, "
-            "'$.engine_event.natural', '$.engine_event.modifier', "
-            "'$.engine_event.dice_expression', '$.engine_event.roll_detail') "
+            "'$.engine_event.advantage', '$.engine_event.natural', "
+            "'$.engine_event.modifier', '$.engine_event.dice_expression', "
+            "'$.engine_event.sources', '$.engine_event.advantage_sources', "
+            "'$.engine_event.disadvantage_sources', '$.engine_event.roll_detail') "
             "WHERE session_id=? AND event_seq=?",
             (sid, public_roll["event_seq"]),
         )
@@ -300,6 +309,18 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
         historic = reopened.get_command_rolls(sid, command.command_id, package, context=host)
         (historic_roll,) = historic["rolls"]
         assert historic_roll["roll_detail"] is None
-        assert "natural" not in historic_roll
-        assert "dice_expression" not in historic_roll
+        for field in (
+            "advantage",
+            "natural",
+            "modifier",
+            "dice_expression",
+            "sources",
+            "advantage_sources",
+            "disadvantage_sources",
+        ):
+            assert field not in historic_roll
         assert (historic_roll["roll_total"], historic_roll["outcome"]) == (face, roll["outcome"])
+        assert (historic_roll["running_successes"], historic_roll["running_failures"]) == (
+            roll["running_successes"],
+            roll["running_failures"],
+        )
