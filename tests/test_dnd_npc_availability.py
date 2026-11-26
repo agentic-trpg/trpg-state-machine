@@ -391,6 +391,15 @@ def test_public_frightened_attack_uses_exact_source_sight(
             assert roll["advantage"] == "disadvantage"
             assert "attacker:Frightened" in roll["disadvantage_sources"]
             assert sm.submit_command(command, package, context=context) == receipt
+            pass_turn(sm, sid, package, context, command_id="fear.pass")
+            counter = npc_command(sm, sid, package, context, action="scimitar", key="fear.counter")
+            assert sm.submit_command(counter, package, context=context).status == "committed"
+            after_handoff = sm.read_combat_snapshot(sid, package, context=context)
+            original = next(a for a in after_handoff.character_states if a.entity_id == actor)
+            assert any(
+                condition.condition == "frightened" and condition.source_entity_id == source
+                for condition in original.conditions
+            )
 
 
 @pytest.mark.parametrize("action", [None, "scimitar", "light-crossbow"])
