@@ -407,7 +407,15 @@ def test_public_frightened_attack_uses_exact_source_sight(
 
 @pytest.mark.parametrize("action", [None, "scimitar", "light-crossbow"])
 def test_pc_and_npc_share_real_attack_commit_and_replay(tmp_path, package_data, context, action):
+    if action == "light-crossbow":
+        # The adjacent PC needs an actual World position for the Bandit's sight fact.
+        package_data = spatial_data(package_data)
+        package_data["pc_templates"][0]["initial_cell"] = "0,0"
+        package_data["actors"][0]["initial_cell"] = "1,0"
+
     def equip_weapon(foundation):
+        if action == "light-crossbow":
+            foundation["snapshot"]["scene_state"]["grid"] = package_data["scenes"][0]["grid"]
         if action is None:
             npc = foundation["snapshot"]["character_states"][1]
             npc.update(
@@ -447,7 +455,7 @@ def test_pc_and_npc_share_real_attack_commit_and_replay(tmp_path, package_data, 
         assert query.status == "available"
         rng = sm.read_rng_context(sid, package, context=context)
         receipt = sm.submit_command(command, package, context=context)
-        assert receipt.status == "committed"
+        assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert after.character_states[0].hp_current <= before.character_states[0].hp_current
         assert sm.read_rng_context(sid, package, context=context).version == rng.version + 1
