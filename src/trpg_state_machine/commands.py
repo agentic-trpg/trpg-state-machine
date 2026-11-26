@@ -1110,7 +1110,7 @@ class CommandRuntime:
         """Project committed dice or authorized live action-choice dice evidence.
 
         Return None for an unknown command, otherwise a JSON-ready mapping with
-        receipt status and rolls, including attacks, in committed event order.
+        receipt status and rolls, including attacks and death saves, in committed event order.
         A roll_detail of None
         means that the stored event lacks detailed dice evidence, whether from an
         older event or a path without that evidence. Rest hit-die values are
@@ -1201,6 +1201,7 @@ class CommandRuntime:
                     "check_rolled",
                     "save_rolled",
                     "attack_rolled",
+                    "death_save_rolled",
                     "rest_resolved",
                     "healing_applied",
                 ):
@@ -1246,6 +1247,10 @@ class CommandRuntime:
                                 "natural",
                                 "modifier",
                                 "roll_total",
+                                "dice_expression",
+                                "outcome",
+                                "running_successes",
+                                "running_failures",
                                 "succeeded",
                                 "sources",
                                 "advantage_sources",

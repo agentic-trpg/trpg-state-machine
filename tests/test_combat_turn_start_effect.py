@@ -1,5 +1,6 @@
 """Exercise start damage, automatic handoff and receipts through public combat commands."""
 
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -229,7 +230,8 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
     assets = turn_assets()
     package = turn_package(package_data, assets)
     host = replace(context, can_start_combat=True)
-    with StateMachine(tmp_path / "entry-zero.db", dnd_loader=assets) as sm:
+    path = tmp_path / "entry-zero.db"
+    with StateMachine(path, dnd_loader=assets) as sm:
         sid = create(sm, package, host)
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         opening = start_command(sm, sid, package, host)
@@ -255,8 +257,49 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
         )
         assert _phase(events, "turn_start", pc) < roll_at
         expected_rng = rng_before.state.restore()
-        assert roll["roll_total"] == expected_rng.randint(1, 20)
+        face = expected_rng.randint(1, 20)
+        assert roll["roll_total"] == face
+        projected = sm.get_command_rolls(sid, command.command_id, package, context=host)
+        (public_roll,) = projected["rolls"]
+        assert public_roll["type"] == "death_save_rolled"
+        assert public_roll["event_seq"] in receipt.event_seqs
+        assert sm._read_event(sid, public_roll["event_seq"]).payload["engine_event"] == roll
+        assert (public_roll["natural"], public_roll["roll_total"]) == (face, face)
+        assert public_roll["dice_expression"] == "1d20"
+        assert public_roll["roll_detail"]["d20"] == {
+            "faces": [face],
+            "kept_index": 0,
+            "origin": "rng",
+        }
+        assert public_roll["outcome"] == roll["outcome"]
+        assert (public_roll["running_successes"], public_roll["running_failures"]) == (
+            roll["running_successes"],
+            roll["running_failures"],
+        )
         rng = sm.read_rng_context(sid, package, context=host)
         assert rng.version == rng_before.version + 1
         assert rng.state == RNGState.capture(expected_rng)
         assert sm.submit_command(command, package, context=host) == receipt
+        assert sm.get_command_rolls(sid, command.command_id, package, context=host) == projected
+        assert sm.read_rng_context(sid, package, context=host) == rng
+    with StateMachine(path, dnd_loader=assets) as reopened:
+        assert (
+            reopened.get_command_rolls(sid, command.command_id, package, context=host) == projected
+        )
+        assert reopened.submit_command(command, package, context=host) == receipt
+        assert reopened.read_rng_context(sid, package, context=host) == rng
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE events SET payload_json=json_remove(payload_json, "
+            "'$.engine_event.natural', '$.engine_event.modifier', "
+            "'$.engine_event.dice_expression', '$.engine_event.roll_detail') "
+            "WHERE session_id=? AND event_seq=?",
+            (sid, public_roll["event_seq"]),
+        )
+    with StateMachine(path, dnd_loader=assets) as reopened:
+        historic = reopened.get_command_rolls(sid, command.command_id, package, context=host)
+        (historic_roll,) = historic["rolls"]
+        assert historic_roll["roll_detail"] is None
+        assert "natural" not in historic_roll
+        assert "dice_expression" not in historic_roll
+        assert (historic_roll["roll_total"], historic_roll["outcome"]) == (face, roll["outcome"])
