@@ -532,8 +532,9 @@ def test_public_timed_spell_modifies_only_perception_until_expiry(timed_spell_wo
         assert cast.status == "committed", cast
         assert first_level_balance(sm, command) == 3
         (effect,) = sm.read_noncombat_snapshot(sid, package, context=context).effect_states
-        identity = (effect.target_id, effect.id, effect.origin)
-        assert identity == (
+        assert effect.effect_instance_id
+        identity = (effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
+        assert identity[:3] == (
             NPC,
             "effect:fixture_keen_perception",
             f"cast:fixture_keen_perception:{command.actor_id}",
@@ -797,6 +798,7 @@ def test_public_ordinary_attack_with_active_timed_spell(
                     effect.target_id,
                     effect.id,
                     effect.origin,
+                    effect.effect_instance_id,
                 )
 
             return (rng.version, rng.state), (after_rng.version, after_rng.state), budgets
@@ -850,7 +852,12 @@ def test_public_longstrider_expires_on_combat_round_boundary(timed_spell_world):
         assert expired.event_seq in second_receipt.event_seqs
         assert expired.source_command_id == second.command_id
         assert expired.payload["boundary_tick"] == 3600
-        assert tuple(expired.payload["identity"]) == (effect.target_id, effect.id, effect.origin)
+        assert tuple(expired.payload["identity"]) == (
+            effect.target_id,
+            effect.id,
+            effect.origin,
+            effect.effect_instance_id,
+        )
 
 
 @pytest.mark.parametrize(
