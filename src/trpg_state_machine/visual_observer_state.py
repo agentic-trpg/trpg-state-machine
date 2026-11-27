@@ -2,7 +2,7 @@
 
 from dnd5e_engine.visual_sight import SEE_INVISIBLE_KEY
 
-CHECK_NEUTRAL_CONDITIONS = frozenset({"frightened", "poisoned"})
+CHECK_NEUTRAL_CONDITIONS = frozenset({"frightened", "poisoned", "prone"})
 """Conditions reviewed for manual-check readiness and directed sight."""
 
 

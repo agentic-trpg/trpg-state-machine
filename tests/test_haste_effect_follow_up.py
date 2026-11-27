@@ -5,7 +5,9 @@ from random import Random
 
 import pytest
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_pre_attack import sanctuary_application
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.events import ConditionApplied
@@ -17,6 +19,7 @@ from test_hold_effect_atomicity import _effect_counts
 from test_hold_effect_candidate import hold_attack_command, pass_command
 
 from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
+from trpg_state_machine.choice_models import ChoiceRespondOperationPayload
 from trpg_state_machine.package import _validate
 from trpg_state_machine.perception import GameViewContext
 
@@ -47,7 +50,11 @@ def haste_combat(tmp_path, context, request):
         classes=[wizard],
         subclasses=[evoker],
         features=[canonical.get_feature(slug) for slug in features],
-        spells=[canonical.get_spell("haste"), canonical.get_spell("fire-bolt")],
+        spells=[
+            canonical.get_spell("haste"),
+            canonical.get_spell("fire-bolt"),
+            canonical.get_spell("sanctuary"),
+        ],
         conditions=[canonical.get_condition("incapacitated")],
     )
     data = item_data()
@@ -412,6 +419,67 @@ def test_haste_grant_funds_exactly_one_attack_after_the_ordinary_attack(haste_co
     next_caster = _pass(sm, sid, package, context, spent, "haste.grant.end", NPC)
     next_npc = _pass(sm, sid, package, context, next_caster, "haste.grant.reset", caster)
     assert not _actor(next_npc, NPC).action_grants_spent
+
+
+@pytest.mark.parametrize(
+    ("haste_combat", "expected_gate"),
+    [((1, True), "committed"), ((4, True), "pending_choice")],
+    indirect=["haste_combat"],
+)
+def test_haste_extra_attack_with_bound_ward_preserves_grant(haste_combat, expected_gate, context):
+    """The public extra attack can pay its Haste grant through a prehit Ward."""
+    sm, sid, package, _, _ = haste_combat
+    cast, opening = _cast(sm, sid, package, context, target_id=NPC)
+    caster = cast.actor_id
+    if _active_actor(opening) == caster:
+        opening = _pass(sm, sid, package, context, opening, "haste.ward.opening", caster)
+    (hasted,) = opening.effect_states
+    grant = (hasted.id, hasted.origin)
+    attack = replace(
+        cast,
+        command_id="haste.ward.ordinary",
+        actor_id=NPC,
+        payload=CombatIntentPayload(
+            intent_type="attack", target_id=caster, weapon_instance_id=HASTE_WEAPON
+        ),
+        expected_world_version=opening.world_version,
+    )
+    ordinary = sm.submit_command(attack, package, context=context)
+    assert ordinary.status == "committed", ordinary
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    ward = sanctuary_application(combatant(_actor(before, caster)), caster, "int", sm._rules.loader)
+    with sm._transaction(write=True):
+        sm._characters.effects.add_effect(sid, ward.model_dump(mode="json"))
+    fixed = sm.read_combat_snapshot(sid, package, context=context)
+    granted = replace(
+        attack,
+        command_id="haste.ward.granted",
+        payload=attack.payload.model_copy(update={"action_grant": grant}),
+        expected_world_version=fixed.world_version,
+    )
+    rng_before = sm.read_rng_context(sid, package, context=context)
+    result = sm.submit_command(granted, package, context=context)
+    assert result.status == expected_gate, result
+    if result.status == "pending_choice":
+        assert sm.read_combat_snapshot(sid, package, context=context) == fixed
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
+        reply = TypedCommand(
+            sid,
+            "haste.ward.forgo",
+            NPC,
+            "choice.respond",
+            ChoiceRespondOperationPayload(granted.command_id, "forgo"),
+            fixed.world_version,
+        )
+        result = sm.submit_command(reply, package, context=context)
+    assert result.status == "committed", result
+    assert sm.read_rng_context(sid, package, context=context) != rng_before
+    rolls = sm.get_command_rolls(sid, granted.command_id, package, context=context)["rolls"]
+    assert [roll["type"] for roll in rolls] == (
+        ["save_rolled", "attack_rolled"] if expected_gate == "committed" else ["save_rolled"]
+    )
+    after = sm.read_combat_snapshot(sid, package, context=context)
+    assert grant in _actor(after, NPC).action_grants_spent
 
 
 def test_haste_grant_cannot_fund_magic(haste_combat, context):

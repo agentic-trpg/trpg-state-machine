@@ -28,7 +28,7 @@ def read_creature_sight(world, sid, observer_id, source_ids, package):
     definition = world.facts.instances.actor(sid, observer_id)
     if (
         definition and (definition.senses is None or not dict(definition.senses)["visual"])
-    ) or _unknown_conditions(world, sid, observer_id):
+    ) or _unknown_conditions(world, sid, observer_id, observer=True):
         return {}
     targets = {}
     for identity in source_ids:
@@ -37,7 +37,7 @@ def read_creature_sight(world, sid, observer_id, source_ids, package):
             target is not None
             and target[0] == scene_id
             and target[1] is not None
-            and not _unknown_conditions(world, sid, identity)
+            and not _unknown_conditions(world, sid, identity, observer=False)
         ):
             targets[identity] = target[1]
     if not targets:
@@ -62,8 +62,14 @@ def read_creature_sight(world, sid, observer_id, source_ids, package):
     return known
 
 
-def _unknown_conditions(world, sid, actor_id):
-    """Allow reviewed Frightened and Poisoned without treating either as sight modifiers."""
-    return sight_conditions_unknown(
-        world.characters, sid, actor_id, neutral_conditions=CHECK_NEUTRAL_CONDITIONS
-    )
+def _unknown_conditions(world, sid, actor_id, *, observer):
+    """Keep observer awareness distinct from a target's visibility.
+
+    Prone does not change sight in either role. An Unconscious creature can be
+    seen, while its own awareness is not treated as a known directed sight fact.
+    Other unreviewed condition combinations remain unresolved.
+    """
+    neutral = CHECK_NEUTRAL_CONDITIONS
+    if not observer:
+        neutral = neutral | {"unconscious"}
+    return sight_conditions_unknown(world.characters, sid, actor_id, neutral_conditions=neutral)

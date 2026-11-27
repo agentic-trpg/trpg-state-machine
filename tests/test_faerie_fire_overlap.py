@@ -46,7 +46,13 @@ def test_distinct_caster_invisibility_faerie_overlap(timed_spell_world):
         assert effect.flags == {"concentration": True}
         # Fixture seeding uses the existing verified Effects owner so the
         # later Faerie caster can have an independent concentration source.
-        later = effect.model_copy(update={"target_id": NPC, "origin": f"cast:invisibility:{NPC}"})
+        later = effect.model_copy(
+            update={
+                "target_id": NPC,
+                "origin": f"cast:invisibility:{NPC}",
+                "effect_instance_id": "npc-invisible",
+            }
+        )
         with sm._store.transaction(write=True):
             row = sm._world.sessions._session(sid, package, context)
             sm._session_runtime.time.consumers["effects"].apply_verified(

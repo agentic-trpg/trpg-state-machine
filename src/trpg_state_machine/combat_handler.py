@@ -613,19 +613,21 @@ class CombatHandler:
             row = self.sessions._session(session_id, package, context)
             self.sessions._authorize_command(row, actor_id, payload, context)
             attack_actors = (
-                (actor_id, payload.target_id) if payload.intent_type == "attack" else None
+                (actor_id, payload.target_id, getattr(payload, "target_cell", None))
+                if payload.intent_type == "attack"
+                else None
             )
             snapshot = self.rules._combat_snapshot(row, attack_actors=attack_actors)
             owner = self._conn.execute(
                 "SELECT process_id FROM combats WHERE session_id=?", (session_id,)
             ).fetchone()[0]
-        return self.rules.query_availability(
-            session_id,
-            actor_id,
-            payload,
-            package,
-            snapshot,
-            owner,
-            row=row,
-            can_preview_attack_mechanics=context.can_preview_attack_mechanics,
-        )
+            return self.rules.query_availability(
+                session_id,
+                actor_id,
+                payload,
+                package,
+                snapshot,
+                owner,
+                row=row,
+                can_preview_attack_mechanics=context.can_preview_attack_mechanics,
+            )

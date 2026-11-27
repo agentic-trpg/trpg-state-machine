@@ -361,7 +361,16 @@ def validate_command(command: TypedCommand) -> None:
             or not payload.pending_operation_id.strip()
             or len(payload.pending_operation_id) > 256
             or type(payload.selected_option_id) is not str
-            or payload.selected_option_id not in ("accept", "decline")
+            or payload.selected_option_id not in ("accept", "decline", "choose_target", "forgo")
+            or (
+                payload.selected_option_id == "choose_target"
+                and (
+                    type(payload.target_id) is not str
+                    or not payload.target_id.strip()
+                    or len(payload.target_id) > 256
+                )
+            )
+            or (payload.selected_option_id != "choose_target" and payload.target_id is not None)
         ):
             raise StateMachineError("invalid_operation", "Expected a bounded choice ID and option")
         return
@@ -804,6 +813,11 @@ class CommandRuntime:
                             return replay
                     return pending.receipt
                 if type(command.payload) is ChoiceRespondOperationPayload:
+                    if (
+                        command.payload.selected_option_id
+                        not in pending.receipt.pending_choice.allowed_options
+                    ):
+                        raise StateMachineError("invalid_operation", "Choice option is not offered")
                     if type(pending.command.payload) in (
                         StepActor,
                         SetLightEnabled,
@@ -816,9 +830,16 @@ class CommandRuntime:
                         raise StateMachineError(
                             "action_choice_pending", "Resolve the current action"
                         )
-                    from .action_pending import PendingPickSaveChoice, PendingSpellSaveChoice
+                    from .action_pending import (
+                        PendingAttackChoice,
+                        PendingPickSaveChoice,
+                        PendingSpellSaveChoice,
+                    )
 
-                    if isinstance(pending, (PendingPickSaveChoice, PendingSpellSaveChoice)):
+                    if isinstance(
+                        pending,
+                        (PendingAttackChoice, PendingPickSaveChoice, PendingSpellSaveChoice),
+                    ):
                         import asyncio
 
                         try:
@@ -1114,11 +1135,13 @@ class CommandRuntime:
             row = self._session(session_id, package, context)
             pending = self._pending_action_choices.get(session_id)
             if pending is not None:
+                from .action_pending import PendingAttackChoice
+
                 receipt = pending.receipt if pending.command.command_id == command_id else None
                 if (
                     type(pending.command.payload) in (StepActor, SetLightEnabled, SetObjectState)
-                    and receipt is None
-                ):
+                    or isinstance(pending, PendingAttackChoice)
+                ) and receipt is None:
                     receipt = next(
                         (
                             reply.receipt
@@ -1128,7 +1151,11 @@ class CommandRuntime:
                         None,
                     )
                 if receipt is not None:
-                    if receipt.pending_choice.authorized_responder != row["pc_actor_id"]:
+                    if receipt.pending_choice.authorized_responder != row["pc_actor_id"] and (
+                        not isinstance(pending, PendingAttackChoice)
+                        or receipt.pending_choice.authorized_responder
+                        not in context.controlled_npc_ids
+                    ):
                         raise StateMachineError("unauthorized", "Action choice holder changed")
                     return receipt
             receipt = self._session_runtime.receipt(session_id, command_id)
@@ -1166,13 +1193,23 @@ class CommandRuntime:
             if pending is not None and pending.command.command_id != command_id:
                 pending = None
             if pending is not None:
-                from .action_pending import PendingPickSaveChoice, PendingSpellSaveChoice
+                from .action_pending import (
+                    PendingAttackChoice,
+                    PendingPickSaveChoice,
+                    PendingSpellSaveChoice,
+                )
 
-                if pending.receipt.pending_choice.authorized_responder != row["pc_actor_id"]:
+                if pending.receipt.pending_choice.authorized_responder != row["pc_actor_id"] and (
+                    not isinstance(pending, PendingAttackChoice)
+                    or pending.receipt.pending_choice.authorized_responder
+                    not in context.controlled_npc_ids
+                ):
                     raise StateMachineError("unauthorized", "Action choice holder changed")
                 rolls = []
                 events = (
-                    tuple(step.original for step in pending.progress.steps)
+                    tuple(step.save for step in pending.progress.saves)
+                    if isinstance(pending, PendingAttackChoice)
+                    else tuple(step.original for step in pending.progress.steps)
                     if isinstance(pending, PendingSpellSaveChoice)
                     else tuple(
                         event
@@ -1240,6 +1277,7 @@ class CommandRuntime:
                     "check_rolled",
                     "save_rolled",
                     "attack_rolled",
+                    "attack_missed_position",
                     "death_save_rolled",
                     "rest_resolved",
                     "healing_applied",
@@ -1280,6 +1318,7 @@ class CommandRuntime:
                                 "actor_id",
                                 "attacker_id",
                                 "target_id",
+                                "target_cell",
                                 "ability",
                                 "dc",
                                 "advantage",

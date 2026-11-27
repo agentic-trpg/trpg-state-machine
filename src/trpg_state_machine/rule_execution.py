@@ -3,6 +3,11 @@
 import copy
 from dataclasses import asdict, replace
 
+from dnd5e_engine.evaluation import (
+    PendingPreAttackChoice,
+    evaluate_attack_with_gate,
+    resume_attack_after_gate,
+)
 from dnd5e_engine.evaluation_bardic_grant import (
     BardicGrantRequest,
     ExplorationFeaturePayload,
@@ -30,6 +35,7 @@ from dnd5e_engine.evaluation_contracts import (
     IndependentConditionSelection,
     ItemUsePayload,
     RestPayload,
+    RuleEvaluationRequest,
     SavePayload,
 )
 from dnd5e_engine.evaluation_delta import ConditionsUpdate, TurnUpdate, WorldRestEffectEnd
@@ -49,7 +55,11 @@ from dnd5e_engine.evaluation_identify import IDENTIFY_SPELL_ID
 from dnd5e_engine.evaluation_openable import OpenableCheckRequest, evaluate_openable
 from dnd5e_engine.evaluation_resources import HitDieSpend
 from dnd5e_engine.evaluation_ruleset import EVALUATOR_VERSION, RulesetBindingError
-from dnd5e_engine.evaluation_shield_window import answer_shield, evaluate_for_shield
+from dnd5e_engine.evaluation_shield_window import (
+    answer_shield,
+    evaluate_for_shield,
+    shield_response_request,
+)
 from dnd5e_engine.evaluation_speed_effects import spell_attack_has_speed_effect
 from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd
 from dnd5e_engine.evaluation_ward_spells import (
@@ -62,7 +72,12 @@ from dnd5e_engine.spellcasting import spell_range_ft
 from pydantic import ValidationError
 
 from ._execution import _WorldEffectKind, _WorldEffectOrigin
-from .action_pending import PendingPickSaveChoice, resolve_action_save_choice
+from .action_pending import (
+    ActionChoiceReply,
+    PendingAttackChoice,
+    PendingPickSaveChoice,
+    resolve_action_save_choice,
+)
 from .choice_models import (
     ChoiceFinalizeSpellOperationPayload,
     ChoiceRespondOperationPayload,
@@ -667,6 +682,94 @@ class RuleExecution:
                 draft.command, package, context, fingerprint, pick_failure=(draft.check, prepared)
             )
 
+    def _open_attack_choice(
+        self,
+        command,
+        fingerprint,
+        request,
+        progress,
+        package,
+        context,
+        *,
+        previous=None,
+        reply=None,
+    ):
+        """Fence one uncommitted pre-attack save and offer its attacker a target choice."""
+        if self.action_choices is None or progress.original_request != request:
+            raise StateMachineError("invalid_rule_result", "Attack choice differs from input")
+        prompt = PendingChoice(
+            command.command_id,
+            command.actor_id,
+            "combat.sanctuary_target",
+            ("choose_target", "forgo"),
+            None,
+        )
+        receipt = CommandReceipt(
+            command.session_id,
+            command.command_id,
+            command.actor_id,
+            "pending_choice",
+            command.expected_world_version,
+            (),
+            pending_choice=prompt,
+        )
+        replies = () if previous is None else previous.step_replies
+        if previous is not None:
+            response, response_fingerprint = reply
+            replies += (
+                ActionChoiceReply(
+                    response,
+                    response_fingerprint,
+                    replace(receipt, command_id=response.command_id),
+                ),
+            )
+        pending = PendingAttackChoice(command, fingerprint, request, progress, receipt, replies)
+        return self.action_choices._register_pending_action_choice(
+            pending, package, context, request.rng_context, previous=previous
+        )
+
+    async def _reply_attack_choice(self, pending, reply, package, context, fingerprint):
+        """Authorize a live target response before resuming its saved attack prefix."""
+        command = pending.command
+        sid = command.session_id
+        with self.store.transaction():
+            row = self.sessions._session(sid, package, context)
+            self.sessions._authorize_command(row, reply.actor_id, reply.payload, context)
+            if reply.actor_id != command.actor_id:
+                raise StateMachineError("unauthorized", "Attack choice belongs to its attacker")
+            if reply.command_id == command.command_id:
+                raise StateMachineError("idempotency_conflict", "Reply key must differ from attack")
+            if reply.payload.pending_operation_id != command.command_id:
+                raise StateMachineError("choice_stale", "Attack prompt changed")
+            for previous in pending.step_replies:
+                if previous.command.command_id == reply.command_id:
+                    if previous.fingerprint != fingerprint:
+                        raise StateMachineError(
+                            "idempotency_conflict", "Reply key has different content"
+                        )
+                    return previous.receipt
+            if replay := self.runtime._command_replay(reply, fingerprint):
+                self.action_choices._discard_pending_action_choice(sid, expected=pending)
+                return replay
+            if self.runtime._command_replay(command, pending.fingerprint):
+                self.action_choices._discard_pending_action_choice(sid, expected=pending)
+                raise StateMachineError("choice_closed", "Original attack already completed")
+            self.action_choices._guard_pending_action_owner(sid, expected=pending)
+            if (
+                reply.expected_world_version != command.expected_world_version
+                or self.runtime.version_conflict(row, command)
+                or self.rules._rng_context(row) != pending.request.rng_context
+            ):
+                self.action_choices._discard_pending_action_choice(sid, expected=pending)
+                raise StateMachineError("version_conflict", "Attack choice input changed")
+        return await self._submit(
+            command,
+            package,
+            context,
+            pending.fingerprint,
+            _attack_resume=(pending, reply, fingerprint),
+        )
+
     def _open_pick_save_choice(self, draft, fingerprint, prepared, waiting, package, context):
         """Register the detached check and failed save for the selected PC."""
         command = draft.command
@@ -743,6 +846,7 @@ class RuleExecution:
         fingerprint,
         *,
         _spell_save_resume=None,
+        _attack_resume=None,
         pick_failure=None,
         pick_reply=None,
     ):
@@ -770,6 +874,20 @@ class RuleExecution:
             from .action_pending import PendingSpellSaveChoice
 
             pending = self.action_choices._pending_action_choices.get(command.session_id)
+            if (
+                pending is not None
+                and command.payload.pending_operation_id == pending.command.command_id
+                and command.payload.selected_option_id
+                not in pending.receipt.pending_choice.allowed_options
+            ):
+                raise StateMachineError("invalid_operation", "Choice option is not offered")
+            if (
+                isinstance(pending, PendingAttackChoice)
+                and command.payload.pending_operation_id == pending.command.command_id
+            ):
+                return await self._reply_attack_choice(
+                    pending, command, package, context, fingerprint
+                )
             if (
                 isinstance(pending, PendingPickSaveChoice)
                 and command.payload.pending_operation_id == pending.command.command_id
@@ -1062,7 +1180,11 @@ class RuleExecution:
             )
             attack = shield_original or rule_command
             attack_actors = (
-                (attack.actor_id, attack.payload.target_id)
+                (
+                    attack.actor_id,
+                    attack.payload.target_id,
+                    getattr(attack.payload, "target_cell", None),
+                )
                 if getattr(attack.payload, "intent_type", None) == "attack"
                 else None
             )
@@ -1366,6 +1488,69 @@ class RuleExecution:
                 and row["world_version"] == command.expected_world_version
             ):
                 request = self.rules.with_attack_sight(request, package)
+                if payload.stat_block_action_id is not None and any(
+                    effect.id == "effect:warded"
+                    and effect.target_id == payload.target_id
+                    and not effect.disabled
+                    for effect in snapshot.effect_states
+                ):
+                    without_ward = snapshot.model_copy(
+                        update={
+                            "effect_states": tuple(
+                                effect
+                                for effect in snapshot.effect_states
+                                if not (
+                                    effect.id == "effect:warded"
+                                    and effect.target_id == payload.target_id
+                                    and not effect.disabled
+                                )
+                            )
+                        }
+                    )
+                    if (
+                        shield_response_request(
+                            request.model_copy(update={"state_snapshot": without_ward}),
+                            self.rules.loader,
+                        )
+                        is not None
+                    ):
+                        # RUO-105: preserve Shield while Ward/Shield composition awaits its batch.
+                        capability = "combat.ward_shield_unsupported"
+            attack_resume_input = None
+            if _attack_resume is not None:
+                pending, reply, _ = _attack_resume
+                if request != pending.request or capability is not None:
+                    self.action_choices._discard_pending_action_choice(
+                        command.session_id, expected=pending
+                    )
+                    raise StateMachineError("choice_stale", "Attack facts changed while waiting")
+                if reply.payload.selected_option_id == "choose_target":
+                    target_id = reply.payload.target_id
+                    target_snapshot = self.rules._combat_snapshot(
+                        row, attack_actors=(command.actor_id, target_id, None)
+                    )
+                    target_payload = request.payload.model_copy(
+                        update={"target_id": target_id, "target_cell": None}
+                    )
+                    target_request = RuleEvaluationRequest.model_validate(
+                        request.model_copy(
+                            update={
+                                "payload": target_payload,
+                                "state_snapshot": target_snapshot,
+                                "creature_sight_facts": (),
+                                "faerie_fire_visual_facts": None,
+                            }
+                        )
+                    )
+                    target_request = self.rules.with_attack_sight(target_request, package)
+                    self.sessions._npc_combat_target_guard(
+                        replace(command, payload=target_payload), package, target_snapshot
+                    )
+                    attack_resume_input = (
+                        target_snapshot,
+                        target_request.creature_sight_facts,
+                        target_request.faerie_fire_visual_facts,
+                    )
         spec = (
             OpenableCheckRequest(
                 schema_version="engine-openable/1",
@@ -1496,6 +1681,12 @@ class RuleExecution:
                         getattr(command.payload, "intent_type", None) == "attack"
                         and command.payload.stat_block_action_id is not None
                         and command.time_wait is None
+                        and not any(
+                            effect.id == "effect:warded"
+                            and effect.target_id == command.payload.target_id
+                            and not effect.disabled
+                            for effect in request.state_snapshot.effect_states
+                        )
                     ):
                         result = await evaluate_for_shield(
                             copy.deepcopy(request),
@@ -1504,6 +1695,48 @@ class RuleExecution:
                         )
                         if isinstance(result, str):
                             shield_token, result = result, None
+                    elif (
+                        request.schema_version == "engine-evaluation/49"
+                        and getattr(command.payload, "intent_type", None) == "attack"
+                    ):
+                        if _attack_resume is None:
+                            evaluated = await evaluate_attack_with_gate(
+                                copy.deepcopy(request), loader=self.rules.loader
+                            )
+                        else:
+                            pending, reply, reply_fingerprint = _attack_resume
+                            target_id = (
+                                reply.payload.target_id
+                                if reply.payload.selected_option_id == "choose_target"
+                                else None
+                            )
+                            target_snapshot, target_facts, target_visual = attack_resume_input or (
+                                None,
+                                (),
+                                None,
+                            )
+                            evaluated = await resume_attack_after_gate(
+                                pending.progress,
+                                target_id,
+                                loader=self.rules.loader,
+                                state_snapshot=target_snapshot,
+                                creature_sight_facts=target_facts,
+                                faerie_fire_visual_facts=target_visual,
+                            )
+                        if isinstance(evaluated, PendingPreAttackChoice):
+                            return self._open_attack_choice(
+                                command,
+                                fingerprint,
+                                request,
+                                evaluated,
+                                package,
+                                context,
+                                previous=pending if _attack_resume is not None else None,
+                                reply=(reply, reply_fingerprint)
+                                if _attack_resume is not None
+                                else None,
+                            )
+                        request, result = evaluated
                     else:
                         result = await self.rules._evaluate_dnd(copy.deepcopy(request))
                         if (
@@ -1610,6 +1843,21 @@ class RuleExecution:
         )
         with self.store.transaction(write=True):
             row = self.sessions._session(command.session_id, package, context)
+            if _attack_resume is not None:
+                attack_pending, attack_reply, attack_reply_fingerprint = _attack_resume
+                self.sessions._authorize_command(
+                    row, attack_reply.actor_id, attack_reply.payload, context
+                )
+                if replay := self.runtime._command_replay(attack_reply, attack_reply_fingerprint):
+                    self.action_choices._discard_pending_action_choice(
+                        command.session_id, expected=attack_pending
+                    )
+                    return replay
+                if self.runtime._command_replay(command, fingerprint):
+                    self.action_choices._discard_pending_action_choice(
+                        command.session_id, expected=attack_pending
+                    )
+                    raise StateMachineError("choice_closed", "Original attack already completed")
             if pick_reply is not None:
                 pending, reply, reply_fingerprint = pick_reply
                 self.sessions._authorize_command(row, reply.actor_id, reply.payload, context)
@@ -1644,7 +1892,13 @@ class RuleExecution:
                     )
                     raise StateMachineError("choice_stale", "Spell save grant changed or expired")
             if self.action_choices is not None:
-                resume = pick_reply if pick_reply is not None else _spell_save_resume
+                resume = (
+                    _attack_resume
+                    if _attack_resume is not None
+                    else pick_reply
+                    if pick_reply is not None
+                    else _spell_save_resume
+                )
                 self.action_choices._guard_pending_action_owner(
                     command.session_id, expected=resume[0] if resume is not None else None
                 )
@@ -1775,6 +2029,19 @@ class RuleExecution:
                 )
                 or (snapshot is not None and build_snapshot(row) != snapshot)
                 or (
+                    _attack_resume is not None
+                    and attack_resume_input is not None
+                    and self.rules._combat_snapshot(
+                        row,
+                        attack_actors=(
+                            command.actor_id,
+                            _attack_resume[1].payload.target_id,
+                            None,
+                        ),
+                    )
+                    != attack_resume_input[0]
+                )
+                or (
                     check_sight_needs
                     and self.rules.check_sight_facts(
                         command.session_id, command.actor_id, check_sight_needs, package
@@ -1834,7 +2101,13 @@ class RuleExecution:
                     raise StateMachineError("version_conflict", "Encounter condition changed")
                 if not (exploration_spell or rest):
                     self.sessions._npc_combat_target_guard(
-                        shield_original or command, package, build_snapshot(row)
+                        replace(command, payload=request.payload)
+                        if _attack_resume is not None
+                        else shield_original or command,
+                        package,
+                        attack_resume_input[0]
+                        if _attack_resume is not None and attack_resume_input is not None
+                        else build_snapshot(row),
                     )
                 # These casts already verified their ordered saves before
                 # writes. The live read fence and facts above guard adoption.
@@ -2449,6 +2722,21 @@ class RuleExecution:
                 pending_choice=pending_choice,
                 pending_choices=pending_choices,
             )
+            if _attack_resume is not None:
+                pending, reply, reply_fingerprint = _attack_resume
+                for earlier in pending.step_replies:
+                    self.runtime.finish(
+                        earlier.command,
+                        context,
+                        earlier.fingerprint,
+                        row,
+                        status,
+                        version,
+                        error,
+                    )
+                receipt = self.runtime.finish(
+                    reply, context, reply_fingerprint, row, status, version, error
+                )
             if spell_save_reply is not None:
                 self.sessions._authorize_command(
                     row, spell_save_reply.actor_id, spell_save_reply.payload, context
@@ -2470,6 +2758,10 @@ class RuleExecution:
             # Both receipts are durable once the write scope has closed.
             self.action_choices._discard_pending_action_choice(
                 command.session_id, expected=pick_reply[0]
+            )
+        if _attack_resume is not None:
+            self.action_choices._discard_pending_action_choice(
+                command.session_id, expected=_attack_resume[0]
             )
         self.runtime.refresh_time_drivers()
         if spell_save_reply is not None:

@@ -9,7 +9,8 @@ class ChoiceRespondOperationPayload:
     """Select an option for a pending operation as the actor in the command envelope."""
 
     pending_operation_id: str
-    selected_option_id: Literal["accept", "decline"]
+    selected_option_id: Literal["accept", "decline", "choose_target", "forgo"]
+    target_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,7 @@ class PendingChoice:
         "spell.target_willingness",
         "spell.targets_willingness",
         "combat.shield_reaction",
+        "combat.sanctuary_target",
         "rules.bardic_inspiration",
     ]
     allowed_options: tuple[str, ...]

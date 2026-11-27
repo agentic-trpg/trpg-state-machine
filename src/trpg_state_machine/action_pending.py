@@ -51,6 +51,18 @@ class PendingSpellSaveChoice:
     receipt: CommandReceipt
 
 
+@dataclass(slots=True)
+class PendingAttackChoice:
+    """Hold an uncommitted Sanctuary save and attack candidate in this process."""
+
+    command: TypedCommand
+    fingerprint: str
+    request: RuleEvaluationRequest
+    progress: object
+    receipt: CommandReceipt
+    step_replies: tuple[ActionChoiceReply, ...] = ()
+
+
 @dataclass(slots=True, kw_only=True)
 class PendingPickSaveChoice(PendingActionChoice):
     """Keep the original admitted lock check alongside its triggered save."""

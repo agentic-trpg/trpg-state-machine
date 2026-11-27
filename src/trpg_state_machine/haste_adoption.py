@@ -7,6 +7,7 @@ from dnd5e_engine.action_policy import available_grant, grant_payment_for_effect
 from dnd5e_engine.damage_rules import concentration_dc
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_haste import haste_speed
+from dnd5e_engine.evaluation_haste_delta import HASTE_EFFECT_ID, LETHARGY_EFFECT_ID
 from dnd5e_engine.events import (
     ConcentrationDropped,
     ConditionRemoved,
@@ -77,7 +78,7 @@ def _attack_release(request, result, actors, caster, events, *, ends):
     """Adopt exactly the active Haste graph's captured Lethargy on a failed save."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
-    (effect,) = snapshot.effect_states
+    effect = _attack_haste_effect(snapshot)
     identity = effect_identity(effect)
     operations = result.state_delta.operations
     removals = _indexed_operations(operations, delta.EffectLifecycleUpdate, lambda op: op.identity)
@@ -183,6 +184,18 @@ def _strike_payment(payload, actor, effect):
     )
 
 
+def _attack_haste_effect(snapshot):
+    """Select the Haste graph while retaining other fixed effects in the request."""
+    effects = tuple(
+        effect
+        for effect in snapshot.effect_states
+        if effect.id in {HASTE_EFFECT_ID, LETHARGY_EFFECT_ID}
+    )
+    if len(effects) != 1:
+        _invalid("Haste attack requires one identifiable Haste graph")
+    return effects[0]
+
+
 def haste_attack_admission(request, result):
     """Bind a single positive-HP strike, its payment and any Haste release before adoption."""
     snapshot = request.state_snapshot
@@ -191,6 +204,7 @@ def haste_attack_admission(request, result):
     payload = request.payload
     actor_state = actors.get(request.actor_id)
     target = actors.get(payload.target_id)
+    effect = _attack_haste_effect(snapshot)
     if (
         actor_state is None
         or target is None
@@ -198,7 +212,6 @@ def haste_attack_admission(request, result):
         or target.hp_current <= 0
         or combat.initiative_ids[combat.current_turn_index] != request.actor_id
         or (request.actor_id in combat.party_ids) == (target.entity_id in combat.party_ids)
-        or len(snapshot.effect_states) != 1
         or (
             payload.stat_block_action_id is None
             and (
@@ -207,12 +220,42 @@ def haste_attack_admission(request, result):
             )
         )
     ):
-        _invalid("Haste attack requires a fixed target and the admitted single effect graph")
+        _invalid("Haste attack requires a fixed target and the admitted Haste graph")
     actor = combatant(actor_state)
-    (effect,) = snapshot.effect_states
     events = result.proposed_events
+    save_prefix = 0
+    while save_prefix < len(events) and events[save_prefix].type == "save_rolled":
+        save_prefix += 1
+    events = events[save_prefix:]
     rolls = [event for event in events if event.type == "attack_rolled"]
     packets = [event for event in events if event.type == "damage_applied"]
+    if save_prefix and not rolls:
+        if (
+            request.schema_version != "engine-evaluation/49"
+            or events
+            != (
+                IntentSubmitted(
+                    actor_id=actor.entity_id,
+                    intent_type="attack",
+                    target_id=target.entity_id,
+                ),
+            )
+            or any(type(op) is not delta.ActionBudgetUpdate for op in result.state_delta.operations)
+        ):
+            _invalid("Forgone Haste attack differs from its saved prehit choice")
+        paid = _strike_payment(payload, actor, effect)
+        fields = delta.AttackBudgetState.model_fields
+        before = {field: getattr(actor, field) for field in fields}
+        after = {field: getattr(paid, field) for field in fields}
+        updates = _indexed_operations(
+            result.state_delta.operations, delta.ActionBudgetUpdate, lambda op: op.actor_id
+        )
+        if {
+            owner: (op.expected.model_dump(), op.value.model_dump())
+            for owner, op in updates.items()
+        } != {actor.entity_id: (before, after)}:
+            _invalid("Forgone Haste attack changed a different payment ledger")
+        return (), effect.target_id
     permitted = {
         delta.HPDelta,
         delta.TempHPSet,

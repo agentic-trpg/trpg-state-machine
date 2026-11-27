@@ -367,3 +367,35 @@ def test_policy_version_rechecked_at_command_submission(tmp_path, context):
             sm.submit_command(command, package, context=context)
         assert error.value.code == "policy_changed"
         assert sm.get_command_receipt(sid, key, package, context=context) is None
+
+
+def test_policy_position_attack_requires_perception_entitlement(tmp_path, context):
+    """A policy key cannot substitute an unreviewed position for its visible target."""
+    sm, sid, package = _ready_enemy(tmp_path, context, "engage")
+    with sm:
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        npc = NPCContext("agent:caretaker", sid, NPC)
+        version = sm.get_npc_view(sid, NPC, package, context=npc).npc_state_version
+        state = before.combat_state
+        key = (
+            f"npc-policy:{state.combat_id}:{state.turn_serial}:"
+            f"{version}:engage:{sha256(b'scimitar').hexdigest()[:16]}:attack"
+        )
+        target_cell = state.actor_zone[next(iter(state.party_ids))]
+        command = TypedCommand(
+            sid,
+            key,
+            NPC,
+            "combat.intent",
+            CombatIntentPayload(
+                intent_type="attack",
+                source_id=NPC,
+                target_cell=target_cell,
+                stat_block_action_id="scimitar",
+            ),
+            before.world_version,
+        )
+        with pytest.raises(StateMachineError) as error:
+            sm.submit_command(command, package, context=context)
+        assert error.value.code == "unauthorized_target"
+        assert sm.get_command_receipt(sid, key, package, context=context) is None

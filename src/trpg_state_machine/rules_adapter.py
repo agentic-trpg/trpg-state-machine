@@ -11,12 +11,13 @@ from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.effect_lifecycle import concentration_rounds_after_turn_end
 from dnd5e_engine.evaluation import evaluate
 from dnd5e_engine.evaluation_actor import combatant
-from dnd5e_engine.evaluation_attack import attack_fact_needs
+from dnd5e_engine.evaluation_attack import attack_fact_needs, attack_visual_fact_target
 from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     ActionAvailabilityResult,
     AttackHitPreview,
     availability_attack_fact_needs,
+    availability_attack_visual_fact_target,
     query_action_availability,
 )
 from dnd5e_engine.evaluation_burning import (
@@ -24,9 +25,10 @@ from dnd5e_engine.evaluation_burning import (
     BURNING_EFFECT_ID,
     burning_turn_input,
 )
-from dnd5e_engine.evaluation_check_facts import CreatureSightFact
+from dnd5e_engine.evaluation_check_facts import AttackVisualEffectFact, CreatureSightFact
 from dnd5e_engine.evaluation_checks import check_fact_needs
 from dnd5e_engine.evaluation_contracts import (
+    ATTACK_RESOLUTION_SCHEMA_VERSION,
     CAST_ACTIVITY_SCHEMA_VERSION,
     CHARGED_ITEM_SCHEMA_VERSION,
     CONDITION_CHOICE_SCHEMA_VERSION,
@@ -2447,17 +2449,44 @@ class RulesAdapter:
         return self.attack_sight_facts(sid, needs, package)
 
     def with_attack_sight(self, request, package):
-        """Attach exact RE-declared directional sight for one admitted attack."""
-        try:
-            needs = attack_fact_needs(request, self.loader)
-        except RulesetBindingError as exc:
-            raise StateMachineError(
-                "ruleset_binding_mismatch", "Evaluator data/configuration differ"
-            ) from exc
-        facts = self.attack_sight_facts(request.session_id, needs, package)
-        if facts:
-            request = request.model_copy(update={"creature_sight_facts": facts})
+        """Fill staged sight and target visual facts on one fixed request.
+
+        A stage may discover more needs after earlier facts arrive. Unresolved
+        pairs stay absent so RE can reject before drawing attack dice.
+        """
+        request = self._with_attack_sight_needs(request, package, attack_fact_needs)
+        target = attack_visual_fact_target(request, self.loader)
+        if target is not None:
+            request = request.model_copy(
+                update={
+                    "faerie_fire_visual_facts": self.attack_visual_facts(request.session_id, target)
+                }
+            )
         return request
+
+    def _with_attack_sight_needs(self, request, package, fact_needs):
+        """Iterate RE fact checks without rereading an unresolved sight pair."""
+        attempted = set()
+        while True:
+            try:
+                needs = tuple(
+                    dict.fromkeys(
+                        need for need in fact_needs(request, self.loader) if need not in attempted
+                    )
+                )
+            except RulesetBindingError as exc:
+                raise StateMachineError(
+                    "ruleset_binding_mismatch", "Evaluator data/configuration differ"
+                ) from exc
+            if not needs:
+                return request
+            attempted.update(needs)
+            facts = self.attack_sight_facts(request.session_id, needs, package)
+            if not facts:
+                return request
+            request = request.model_copy(
+                update={"creature_sight_facts": (*request.creature_sight_facts, *facts)}
+            )
 
     def attack_sight_facts(self, sid, needs, package):
         """Read declared observer groups and omit unresolved pairs without coercion."""
@@ -2475,6 +2504,32 @@ class RulesAdapter:
             CreatureSightFact(need=need, visible=visible[(need.observer_id, need.source_id)])
             for need in needs
             if (need.observer_id, need.source_id) in visible
+        )
+
+    def attack_visual_facts(self, sid, target_id):
+        """Fix exact Faerie Fire target rows and expiry at the current World tick."""
+        tick = self.world.facts.time_state(sid)[1]
+        rows = self._conn.execute(
+            "SELECT t.source_id,t.effect_id,s.spell_id,t.target_id,s.expires_tick,"
+            "t.visible_attack_advantage,t.suppresses_invisible "
+            "FROM target_visual_effects t JOIN visual_effect_sources s "
+            "ON s.session_id=t.session_id AND s.source_id=t.source_id "
+            "WHERE t.session_id=? AND t.target_kind='creature' AND t.target_id=? "
+            "AND t.effect_id='outlined' AND s.spell_id='faerie-fire' "
+            "ORDER BY t.source_id,t.effect_id",
+            (sid, target_id),
+        ).fetchall()
+        return tuple(
+            AttackVisualEffectFact(
+                source_id=row["source_id"],
+                effect_id=row["effect_id"],
+                spell_id=row["spell_id"],
+                target_id=row["target_id"],
+                active=row["expires_tick"] > tick,
+                visible_attack_advantage=bool(row["visible_attack_advantage"]),
+                suppresses_invisible=bool(row["suppresses_invisible"]),
+            )
+            for row in rows
         )
 
     def _pinned_row(self, session_id, package):
@@ -2626,12 +2681,18 @@ class RulesAdapter:
             if dynamic and not for_pass:
                 ray = None
                 if attack_actors is not None:
-                    start, end = (state["actor_zone"].get(actor) for actor in attack_actors)
-                    ray = (
-                        (start, *cover_ray_cells(start, end))
-                        if start is not None and end is not None
-                        else ()
-                    )
+                    attacker_id, target_id, target_cell = attack_actors
+                    start = state["actor_zone"].get(attacker_id)
+                    end = target_cell or state["actor_zone"].get(target_id)
+                    try:
+                        ray = (
+                            (start, *cover_ray_cells(start, end))
+                            if start is not None and end is not None
+                            else ()
+                        )
+                    except ValueError:
+                        # Let RE reject a malformed aim; it needs no passage ray.
+                        ray = ()
                 closed = self.world.closed_combat_passage_cells(sid, combat["scene_id"], cells=ray)
                 if closed:
                     grid = scene["grid"]
@@ -3341,6 +3402,15 @@ class RulesAdapter:
                 or (
                     command.payload.intent_type in {"pass", "drop_concentration", "attack"}
                     and has_haste_effects(snapshot)
+                    and not (
+                        command.payload.intent_type == "attack"
+                        and any(
+                            effect.id == "effect:warded"
+                            and effect.target_id == command.payload.target_id
+                            and not effect.disabled
+                            for effect in snapshot.effect_states
+                        )
+                    )
                 )
                 or (
                     command.payload.intent_type == "cast_spell"
@@ -3352,6 +3422,10 @@ class RulesAdapter:
                     and (has_speed_effects(snapshot) or snapshot.duration_clocks)
                 )
             )
+            else ATTACK_RESOLUTION_SCHEMA_VERSION
+            if command.command_type == "combat.intent"
+            and snapshot.snapshot_schema_version == "engine-snapshot/20"
+            and command.payload.intent_type == "attack"
             else WARD_SPELL_SCHEMA_VERSION
             if type(command.payload) is ExplorationSpellCastPayload
             and command.payload.target_ids is not None
@@ -3499,7 +3573,7 @@ class RulesAdapter:
         try:
             request = ActionAvailabilityRequest(
                 schema_version=(
-                    "engine-availability/17"
+                    "engine-availability/18"
                     if snapshot.snapshot_schema_version == "engine-snapshot/20"
                     else "engine-availability/15"
                     if snapshot.snapshot_schema_version == "engine-snapshot/19"
@@ -3535,10 +3609,18 @@ class RulesAdapter:
                 )
             else:
                 if can_preview_attack_mechanics:
-                    needs = availability_attack_fact_needs(request, self.loader)
-                    facts = self.attack_sight_facts(session_id, needs, package)
-                    if facts:
-                        request = request.model_copy(update={"creature_sight_facts": facts})
+                    request = self._with_attack_sight_needs(
+                        request, package, availability_attack_fact_needs
+                    )
+                    target = availability_attack_visual_fact_target(request, self.loader)
+                    if target is not None:
+                        request = request.model_copy(
+                            update={
+                                "faerie_fire_visual_facts": self.attack_visual_facts(
+                                    session_id, target
+                                )
+                            }
+                        )
                 result = query_action_availability(request, loader=self.loader)
         except RulesetBindingError as exc:
             raise StateMachineError(

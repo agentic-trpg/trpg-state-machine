@@ -373,6 +373,14 @@ class SessionAccess:
             ).fetchone()
         ):
             return
+        if (
+            type(command.payload) is CombatIntentPayload
+            and getattr(command.payload, "target_cell", None) is not None
+        ):
+            # RUO101-SM-TEMP-01: policy/handoff has no trusted cell entitlement yet.
+            raise StateMachineError(
+                "unauthorized_target", "NPC position attacks need a reviewed perception scope"
+            )
         if type(command.payload) is CombatIntentPayload and command.payload.target_id is not None:
             locations = dict(
                 self._conn.execute(
