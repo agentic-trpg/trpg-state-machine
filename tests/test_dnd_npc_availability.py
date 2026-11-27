@@ -136,6 +136,15 @@ def test_npc_crossbow_two_band_preview_submit_and_replay(
         monsters=[bundled.get_monster("bandit")],
     )
     monkeypatch.setattr(test_dnd_runtime, "loader", lambda: assets)
+    package_data = spatial_data(package_data)
+    package_data["scenes"][0]["objects"] = [
+        obj
+        for obj in package_data["scenes"][0]["objects"]
+        if obj["object_id"] not in {"object.crate", "object.stool"}
+    ]
+    package_data["scenes"][0]["grid"]["width"] = 70
+    package_data["actors"][0]["initial_cell"] = "0,0"
+    package_data["pc_templates"][0]["initial_cell"] = f"{distance_ft // 5},0"
 
     def place_target(foundation):
         snapshot = foundation["snapshot"]
@@ -144,7 +153,7 @@ def test_npc_crossbow_two_band_preview_submit_and_replay(
             actor.pop("spells_known", None)
             if actor["entity_id"] == "pc_template.observer":
                 actor["held_weapon_instance_id"] = "inventory.lantern_blade"
-        snapshot["scene_state"]["grid"]["width"] = 70
+        snapshot["scene_state"]["grid"] = deepcopy(package_data["scenes"][0]["grid"])
         snapshot["combat_state"]["actor_zone"].update(
             {NPC: "0,0", "pc_template.observer": f"{distance_ft // 5},0"}
         )

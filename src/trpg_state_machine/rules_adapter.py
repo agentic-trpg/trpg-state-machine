@@ -3561,15 +3561,22 @@ class RulesAdapter:
         actor_id,
         payload,
         package,
-        snapshot,
-        owner,
         *,
         row=None,
         can_preview_attack_mechanics=False,
     ):
-        """Query the pinned attack-only availability and validate its input association."""
+        """Build the snapshot after verifying the pinned binding, then query availability."""
         row = row if row is not None else self._pinned_row(session_id, package)
         self._verify_dnd_binding(package, row)
+        attack_actors = (
+            (actor_id, payload.target_id, getattr(payload, "target_cell", None))
+            if payload.intent_type == "attack"
+            else None
+        )
+        snapshot = self._combat_snapshot(row, attack_actors=attack_actors)
+        owner = self._conn.execute(
+            "SELECT process_id FROM combats WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
         try:
             request = ActionAvailabilityRequest(
                 schema_version=(
