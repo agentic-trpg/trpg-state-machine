@@ -129,7 +129,7 @@ def validate_start_combat(payload: StartCombat) -> None:
 
 
 def validate_foundation(value):
-    """Validate all required Engine fields, including explicit empty components."""
+    """Validate authored encounter fields and retain valid static cover in current schemas."""
     if type(value) is not dict or set(value) != {"snapshot", "rng_state"}:
         raise StateMachineError("invalid_combat_foundation", "Expected snapshot and rng_state")
     try:
@@ -142,13 +142,17 @@ def validate_foundation(value):
     if snapshot.combat_state.ended:
         raise StateMachineError("invalid_combat_foundation", "An initial encounter must be active")
     if snapshot.snapshot_schema_version in ("engine-snapshot/19", "engine-snapshot/20"):
-        # This RE admission includes the plain guards and checks complete
-        # authored class/equipment dependencies for current snapshots.
+        # The initialization path preserves static cover for later attack geometry.
+        # Other terrain and class/equipment guards still apply here.
         from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
         from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 
         reason = operation_dependencies(
-            snapshot, get_default_ruleset(), equipped=True, reviewed_class_lifecycle=True
+            snapshot,
+            get_default_ruleset(),
+            equipped=True,
+            reviewed_class_lifecycle=True,
+            allow_authored_cover=True,
         )
     else:
         reason = snapshot_support_failure(snapshot)
