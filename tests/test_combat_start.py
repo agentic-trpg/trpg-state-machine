@@ -317,7 +317,7 @@ def test_closed_passage_projection_is_local_to_combat_attack_ray(
             assert attack.status == "rejected" and attack.error_code == "total_cover"
         else:
             assert attack.status == "committed", attack
-    expected = ("object.platform_gate",) if attack_status == "unknown" else ()
+    expected = ("object.platform_gate",) if attack_status == "unavailable" else ()
     assert reads_by_size == [(expected, expected), (expected, expected)]
     print("attack door reads (query/submit), with zero and 12 off-ray doors:", reads_by_size)
 
