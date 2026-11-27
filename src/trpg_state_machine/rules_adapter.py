@@ -11,13 +11,12 @@ from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.effect_lifecycle import concentration_rounds_after_turn_end
 from dnd5e_engine.evaluation import evaluate
 from dnd5e_engine.evaluation_actor import combatant
-from dnd5e_engine.evaluation_attack import attack_fact_needs, attack_visual_fact_target
+from dnd5e_engine.evaluation_attack import attack_request_fact_needs
 from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     ActionAvailabilityResult,
     AttackHitPreview,
-    availability_attack_fact_needs,
-    availability_attack_visual_fact_target,
+    availability_attack_request_fact_needs,
     query_action_availability,
 )
 from dnd5e_engine.evaluation_burning import (
@@ -2449,44 +2448,38 @@ class RulesAdapter:
         return self.attack_sight_facts(sid, needs, package)
 
     def with_attack_sight(self, request, package):
-        """Fill staged sight and target visual facts on one fixed request.
+        """Fill formal attack facts from each staged check on one fixed request."""
+        return self._with_attack_stage_facts(request, package, attack_request_fact_needs)
 
-        A stage may discover more needs after earlier facts arrive. Unresolved
-        pairs stay absent so RE can reject before drawing attack dice.
+    def _with_attack_stage_facts(self, request, package, fact_needs):
+        """Fetch each declared direction and visual target once per fixed request.
+
+        A later check can discover more needs after earlier facts arrive.
+        Unresolved directions remain absent for RE to adjudicate.
         """
-        request = self._with_attack_sight_needs(request, package, attack_fact_needs)
-        target = attack_visual_fact_target(request, self.loader)
-        if target is not None:
-            request = request.model_copy(
-                update={
-                    "faerie_fire_visual_facts": self.attack_visual_facts(request.session_id, target)
-                }
-            )
-        return request
-
-    def _with_attack_sight_needs(self, request, package, fact_needs):
-        """Iterate RE fact checks without rereading an unresolved sight pair."""
         attempted = set()
         while True:
             try:
-                needs = tuple(
-                    dict.fromkeys(
-                        need for need in fact_needs(request, self.loader) if need not in attempted
-                    )
-                )
+                stage = fact_needs(request, self.loader)
+                sight = tuple(dict.fromkeys(need for need in stage.sight if need not in attempted))
             except RulesetBindingError as exc:
                 raise StateMachineError(
                     "ruleset_binding_mismatch", "Evaluator data/configuration differ"
                 ) from exc
-            if not needs:
+            if not sight and stage.visual_target_id is None:
                 return request
-            attempted.update(needs)
-            facts = self.attack_sight_facts(request.session_id, needs, package)
-            if not facts:
+            attempted.update(sight)
+            facts = self.attack_sight_facts(request.session_id, sight, package) if sight else ()
+            updates = {}
+            if facts:
+                updates["creature_sight_facts"] = (*request.creature_sight_facts, *facts)
+            if stage.visual_target_id is not None:
+                updates["faerie_fire_visual_facts"] = self.attack_visual_facts(
+                    request.session_id, stage.visual_target_id
+                )
+            if not updates:
                 return request
-            request = request.model_copy(
-                update={"creature_sight_facts": (*request.creature_sight_facts, *facts)}
-            )
+            request = request.model_copy(update=updates)
 
     def attack_sight_facts(self, sid, needs, package):
         """Read declared observer groups and omit unresolved pairs without coercion."""
@@ -3616,18 +3609,9 @@ class RulesAdapter:
                 )
             else:
                 if can_preview_attack_mechanics:
-                    request = self._with_attack_sight_needs(
-                        request, package, availability_attack_fact_needs
+                    request = self._with_attack_stage_facts(
+                        request, package, availability_attack_request_fact_needs
                     )
-                    target = availability_attack_visual_fact_target(request, self.loader)
-                    if target is not None:
-                        request = request.model_copy(
-                            update={
-                                "faerie_fire_visual_facts": self.attack_visual_facts(
-                                    session_id, target
-                                )
-                            }
-                        )
                 result = query_action_availability(request, loader=self.loader)
         except RulesetBindingError as exc:
             raise StateMachineError(
