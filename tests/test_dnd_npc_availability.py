@@ -209,6 +209,105 @@ def test_npc_crossbow_two_band_preview_submit_and_replay(
         assert reopened.submit_command(command, package, context=context) == receipt
 
 
+def test_controlled_npc_can_attack_empty_position_without_disclosing_target(
+    tmp_path, package_data, context, monkeypatch
+):
+    """A normally controlled NPC pays for a legal guessed cell through public submit."""
+    import test_dnd_runtime
+    from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
+    from dnd_support import loader as base_loader
+
+    bundled = BundledAssetLoader()
+    base = base_loader()
+    assets = MemoryAssetLoader(
+        items=[base.get_weapon(WEAPON), bundled.get_weapon("light-crossbow")],
+        monsters=[bundled.get_monster("bandit")],
+    )
+    monkeypatch.setattr(test_dnd_runtime, "loader", lambda: assets)
+    package_data = spatial_data(package_data)
+    package_data["scenes"][0]["objects"] = [
+        obj
+        for obj in package_data["scenes"][0]["objects"]
+        if obj["object_id"] not in {"object.crate", "object.stool"}
+    ]
+    package_data["actors"][0]["initial_cell"] = "0,0"
+    package_data["pc_templates"][0]["initial_cell"] = "4,0"
+
+    def npc_turn(foundation):
+        snapshot = foundation["snapshot"]
+        snapshot["snapshot_schema_version"] = "engine-snapshot/20"
+        for actor in snapshot["character_states"]:
+            actor.pop("spells_known", None)
+            if actor["entity_id"] == "pc_template.observer":
+                actor["held_weapon_instance_id"] = "inventory.lantern_blade"
+        snapshot["scene_state"]["grid"] = deepcopy(package_data["scenes"][0]["grid"])
+        snapshot["combat_state"]["actor_zone"].update({NPC: "0,0", "pc_template.observer": "4,0"})
+        snapshot["combat_state"].update(
+            current_turn_index=1, turn_serial=2, monster_turn_start_done=[2, NPC]
+        )
+
+    sm, sid, package, _ = setup(tmp_path, package_data, context, npc_turn)
+    with sm:
+        base_command = npc_command(sm, sid, package, context, action="light-crossbow")
+        empty = replace(
+            base_command,
+            command_id="npc.guessed.empty",
+            payload=base_command.payload.model_copy(
+                update={"target_id": None, "target_cell": "1,0"}
+            ),
+        )
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        rng_before = sm.read_rng_context(sid, package, context=context)
+        invalid = replace(
+            empty,
+            command_id="npc.guessed.invalid",
+            payload=empty.payload.model_copy(update={"target_cell": "9,0"}),
+        )
+        denied = sm.submit_command(invalid, package, context=context)
+        assert denied.status == "rejected", denied
+        assert denied.error_code == "target_cell_invalid"
+        assert (
+            sm.get_command_rolls(sid, invalid.command_id, package, context=context)["rolls"] == []
+        )
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
+        revoked = replace(context, controlled_npc_ids=())
+        with pytest.raises(StateMachineError):
+            sm.submit_command(empty, package, context=revoked)
+        with pytest.raises(StateMachineError):
+            sm.query_action_availability(sid, NPC, empty.payload, package, context=revoked)
+        assert sm.get_command_receipt(sid, empty.command_id, package, context=context) is None
+        preview = sm.query_action_availability(sid, NPC, empty.payload, package, context=context)
+        assert preview.status == "available", preview
+        assert preview.hit_preview.status == "unknown"
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
+        receipt = sm.submit_command(empty, package, context=context)
+        assert receipt.status == "committed", receipt
+        (roll,) = sm.get_command_rolls(sid, empty.command_id, package, context=context)["rolls"]
+        assert roll["type"] == "attack_missed_position"
+        assert roll["target_cell"] == "1,0"
+        assert "target_id" not in roll
+        events = [
+            event.payload["engine_event"]
+            for event in sm.read_events(sid, package, context=context)
+            if event.source_command_id == empty.command_id and "engine_event" in event.payload
+        ]
+        assert any(event["type"] == "attack_missed_position" for event in events)
+        assert not any(event["type"] == "damage_applied" for event in events)
+        after = sm.read_combat_snapshot(sid, package, context=context)
+        npc_before = next(actor for actor in before.character_states if actor.entity_id == NPC)
+        npc_after = next(actor for actor in after.character_states if actor.entity_id == NPC)
+        assert npc_before.action_available and not npc_after.action_available
+        assert npc_after.attack_rolls_made_this_turn == npc_before.attack_rolls_made_this_turn + 1
+        assert next(
+            actor.hp_current for actor in after.character_states if actor.entity_id != NPC
+        ) == next(actor.hp_current for actor in before.character_states if actor.entity_id != NPC)
+        assert sm.submit_command(empty, package, context=context) == receipt
+        assert sm.read_rng_context(sid, package, context=context) != rng_before
+    with StateMachine(tmp_path / "dnd.db", dnd_loader=assets) as reopened:
+        assert reopened.submit_command(empty, package, context=context) == receipt
+
+
 @pytest.mark.parametrize(
     "weapon_slug,distance_ft,expected_status,expected_mode",
     [
