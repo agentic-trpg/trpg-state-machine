@@ -262,7 +262,9 @@ def closed_door_opening_data(package_data, assets, npc_cell, door_count):
     return data
 
 
-@pytest.mark.parametrize(("npc_cell", "attack_status"), [("1,0", "available"), ("0,2", "unknown")])
+@pytest.mark.parametrize(
+    ("npc_cell", "attack_status"), [("1,0", "available"), ("0,2", "unavailable")]
+)
 def test_closed_passage_projection_is_local_to_combat_attack_ray(
     tmp_path, package_data, context, monkeypatch, npc_cell, attack_status
 ):
@@ -310,9 +312,9 @@ def test_closed_passage_projection_is_local_to_combat_attack_ray(
                 attack = sm.submit_command(intent, package, context=host)
                 commit_reads = tuple(door_reads)
             reads_by_size.append((query_reads, commit_reads))
-        if attack_status == "unknown":
-            assert result.reason.code == "snapshot.capability"
-            assert attack.status == "rejected" and attack.error_code == "snapshot.capability"
+        if attack_status == "unavailable":
+            assert result.reason.code == "total_cover"
+            assert attack.status == "rejected" and attack.error_code == "total_cover"
         else:
             assert attack.status == "committed", attack
     expected = ("object.platform_gate",) if attack_status == "unknown" else ()
