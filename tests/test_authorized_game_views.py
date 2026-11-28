@@ -111,7 +111,9 @@ def test_fine_scene_views_filter_current_members_and_reuse_observer_disclosure(
         assert denied.value.code == "unauthorized" and len(prepared) == 3
 
 
-def test_fine_scene_view_hides_invisible_target_without_hiding_its_own_view(tmp_path, context):
+def test_fine_scene_view_hides_invisible_target_without_hiding_its_own_view(
+    tmp_path, context, monkeypatch
+):
     data = lighting_data()
     data["actors"][0]["initial_cell"] = "2,0"
     sm, sid, package, _ = setup(tmp_path, context, data)
@@ -123,6 +125,15 @@ def test_fine_scene_view_hides_invisible_target_without_hiding_its_own_view(tmp_
         assert receipt.status == "committed", receipt
         before = sm.get_scene_view(sid, package, context=player)
         assert before.status == "resolved" and NPC in before.visible_actor_ids
+        from trpg_state_machine import rule_sight
+
+        def unexpected_directed_read(*_args):
+            raise AssertionError("A valid complete observer View must cover this direction")
+
+        monkeypatch.setattr(rule_sight, "compute_creature_sight", unexpected_directed_read)
+        assert sm._directed_creature_visibility(
+            sid, before.own_character.actor_id, (NPC,), package
+        ) == {NPC: True}
 
         with sm._transaction(write=True):
             sm._characters.add_condition(
@@ -136,6 +147,9 @@ def test_fine_scene_view_hides_invisible_target_without_hiding_its_own_view(tmp_
             )
         view = sm.get_scene_view(sid, package, context=player)
         assert view.status == "resolved" and NPC not in view.visible_actor_ids
+        assert sm._directed_creature_visibility(
+            sid, view.own_character.actor_id, (NPC,), package
+        ) == {NPC: False}
         assert view.visible_objects == before.visible_objects
         observer = sm.get_scene_view(sid, package, context=npc)
         assert observer.status == "resolved" and NPC in observer.visible_actor_ids

@@ -484,17 +484,20 @@ def test_haste_grant_position_attack_uses_its_funding(haste_combat, context, aim
     assert actor_after.action_available == actor_before.action_available
     assert actor_after.attacks_remaining == actor_before.attacks_remaining
     assert actor_after.attack_action_attacks_made == actor_before.attack_action_attacks_made
-    assert actor_after.attack_rolls_made_this_turn == actor_before.attack_rolls_made_this_turn + 1
-    assert sm.read_rng_context(sid, package, context=context) != rng_before
+    assert actor_after.attack_rolls_made_this_turn == actor_before.attack_rolls_made_this_turn + (
+        aim == "occupied"
+    )
+    assert (sm.read_rng_context(sid, package, context=context) != rng_before) == (aim == "occupied")
     rolls = sm.get_command_rolls(sid, command.command_id, package, context=context)["rolls"]
     assert [roll["type"] for roll in rolls] == (
         ["save_rolled", "attack_rolled"]
         if ward == "target"
-        else ["attack_rolled" if aim == "occupied" else "attack_missed_position"]
+        else ["attack_rolled"]
+        if aim == "occupied"
+        else []
     )
     if aim == "empty":
-        assert rolls[-1]["target_cell"] == target_cell
-        assert rolls[-1].get("target_id") is None
+        assert not rolls
     assert sm.submit_command(command, package, context=context) == receipt
     assert sm.read_combat_snapshot(sid, package, context=context) == after
 
@@ -584,8 +587,8 @@ def test_haste_empty_position_rejects_extra_adoption_delta(haste_combat, context
     )
     evaluate = rule_execution.evaluate_attack_with_gate
 
-    async def forge(request, *, loader):
-        evaluated = await evaluate(request, loader=loader)
+    async def forge(request, *, loader, after_gate):
+        evaluated = await evaluate(request, loader=loader, after_gate=after_gate)
         admitted, result = evaluated
         assert result.status == "accepted"
         (payment,) = result.state_delta.operations

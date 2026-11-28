@@ -1283,6 +1283,10 @@ class CommandRuntime:
                     "healing_applied",
                 ):
                     continue
+                if engine["type"] == "attack_missed_position" and engine.get("roll_detail") is None:
+                    # Current empty-cell attacks complete without a die. Older
+                    # rolled events retain their original query representation.
+                    continue
                 if engine["type"] == "rest_resolved":
                     if engine.get("hit_dice"):
                         rolls.append(

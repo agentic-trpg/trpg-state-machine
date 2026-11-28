@@ -520,6 +520,31 @@ def resolve_field(
     return deepcopy(value)
 
 
+def cached_field_if_valid(store, kind, sid, identity, component, name, parameter):
+    """Read an already built owner field without broadening the requested scope.
+
+    Return ``None`` on a miss or invalid dependency. Callers must distinguish an
+    absent field from a cached value if ``None`` is a valid field value.
+    """
+    if store._scope is None:
+        with store.transaction():
+            return cached_field_if_valid(store, kind, sid, identity, component, name, parameter)
+    memory = store.memory
+    memory.guard(sid)
+    store._scope.memory_sessions.add(sid)
+    owner = _field_owner(memory, ("instance", sid, kind, identity))
+    group = getattr(owner, component) if component else owner
+    for entry in getattr(group, name):
+        if entry.parameter == parameter and entry.stamps == tuple(
+            memory.version(dependency) for dependency in entry.dependencies
+        ):
+            for dependency in entry.dependencies:
+                memory.dependency(*dependency)
+            memory.stats["instance_hits"] += 1
+            return deepcopy(entry.value)
+    return None
+
+
 def resolve_field_batch(
     store,
     kind,

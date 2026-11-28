@@ -20,7 +20,7 @@ from .perception_conditions import (
     judge_signal,
     signal_environment,
 )
-from .runtime_instances import resolve_field
+from .runtime_instances import cached_field_if_valid, resolve_field
 from .visual_observer_state import sight_conditions_unknown
 from .visual_target_state import target_is_invisible
 from .world_lights import _corridor_cells
@@ -795,6 +795,7 @@ class PerceptionRuntime:
                 "scene_visibility",
                 (position, package.package_digest),
                 lambda: self._fine_scene_disclosure(sid, position, actor, package),
+                capacity=32,
             )
         if not self._scene_perception_clear(sid, scene):
             return _SceneDisclosure("unresolved")
@@ -805,6 +806,59 @@ class PerceptionRuntime:
             if not dict(definition.senses)["visual"]:
                 return _SceneDisclosure("resolved")
         return self._unfiltered_scene_members(sid, scene)
+
+    def _directed_creature_visibility(self, sid, observer_id, source_ids, package):
+        """Resolve rule sight through the observer's current shared View field.
+
+        A resolved full scene View covers every creature in that scene. Otherwise
+        compute only requested directions, retaining each result on the same
+        observer owner with normal instance dependency invalidation.
+        """
+        from .rule_sight import compute_creature_sight
+        from .spatial import SpatialPosition
+
+        placement = self._world_facts.carrier_position(sid, observer_id)
+        if placement is None:
+            return {}
+        position = SpatialPosition(*placement)
+        if position.cell is None:
+            return {}
+        full = cached_field_if_valid(
+            self._store,
+            "actor",
+            sid,
+            observer_id,
+            None,
+            "scene_visibility",
+            (position, package.package_digest),
+        )
+        results = {}
+        missing = []
+        for source_id in dict.fromkeys(source_ids):
+            target = self._world_facts.carrier_position(sid, source_id)
+            if target is None or target[0] != position.scene_id or target[1] is None:
+                missing.append(source_id)
+                continue
+            if full is not None and full.status == "resolved":
+                results[source_id] = source_id in full.actors
+            else:
+                missing.append(source_id)
+        for source_id in missing:
+            known = resolve_field(
+                self._store,
+                "actor",
+                sid,
+                observer_id,
+                None,
+                "scene_visibility",
+                ("directed", position, package.package_digest, source_id),
+                lambda source_id=source_id: compute_creature_sight(
+                    self._world, sid, observer_id, (source_id,), package
+                ),
+                capacity=32,
+            )
+            results.update(known)
+        return results
 
     def _unfiltered_scene_members(self, sid, scene):
         """Read the scene membership used by the GM and clear legacy views."""

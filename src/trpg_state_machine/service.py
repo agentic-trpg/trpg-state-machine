@@ -128,6 +128,7 @@ class StateMachine(
             loader=loader,
             runtime=self._session_runtime,
         )
+        self._world.directed_creature_visibility = self._directed_creature_visibility
         self._durability = ObjectDurabilityService(self._world)
         self._objects = self._world.objects
         self.world_time = self._world.time

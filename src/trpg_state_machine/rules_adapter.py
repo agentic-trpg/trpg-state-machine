@@ -9,9 +9,13 @@ from dnd5e_engine.damage_rules import damage_balances, with_event_condition
 from dnd5e_engine.death_saves import DeathSaveState
 from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.effect_lifecycle import concentration_rounds_after_turn_end
-from dnd5e_engine.evaluation import evaluate
+from dnd5e_engine.evaluation import AttackStageFactError, evaluate
 from dnd5e_engine.evaluation_actor import combatant
-from dnd5e_engine.evaluation_attack import attack_request_fact_needs
+from dnd5e_engine.evaluation_attack import (
+    attack_request_fact_needs,
+    attack_resolution_fact_needs,
+    prepare_attack_dice_stage,
+)
 from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     ActionAvailabilityResult,
@@ -65,7 +69,11 @@ from dnd5e_engine.evaluation_environmental_spells import (
 from dnd5e_engine.evaluation_haste import has_haste_effects, haste_speed
 from dnd5e_engine.evaluation_hold_poison_turn import hold_poison_source
 from dnd5e_engine.evaluation_movement import timed_walk_bonuses, walk_speed
-from dnd5e_engine.evaluation_preflight import attack_position_occupants, template_support_failure
+from dnd5e_engine.evaluation_preflight import (
+    AttackAdmission,
+    attack_position_occupants,
+    template_support_failure,
+)
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
 from dnd5e_engine.evaluation_region_effect import supports_fixed_combat_regions
 from dnd5e_engine.evaluation_rng import RNGState
@@ -2469,6 +2477,49 @@ class RulesAdapter:
     def with_attack_sight(self, request, package):
         """Fill formal attack facts from each staged check on one fixed request."""
         return self._with_attack_stage_facts(request, package, attack_request_fact_needs)
+
+    def with_attack_resolution_facts(self, request, plan, package, coverage_snapshot):
+        """Recheck reached 104 inputs against the fixed combat owner scope.
+
+        ``_combat_snapshot`` covers every initiative owner and its effects in
+        the same read version. A newly declared sight need can be filled from
+        that version; an unresolved need stops before attack RNG is drawn.
+        """
+        if request.state_snapshot != coverage_snapshot or {
+            actor.entity_id for actor in coverage_snapshot.character_states
+        } != set(coverage_snapshot.combat_state.initiative_ids):
+            raise AttackStageFactError("104", "fixed combat owner coverage changed")
+        for _ in range(2):
+            snapshot = request.state_snapshot
+            dice = prepare_attack_dice_stage(
+                snapshot,
+                request.payload,
+                AttackAdmission(status="accepted", plan=plan),
+                request.creature_sight_facts,
+                directional=request.schema_version == "engine-evaluation/49",
+                loader=self.loader,
+                visual_facts=request.faerie_fire_visual_facts,
+            )
+            needs = attack_resolution_fact_needs(
+                snapshot,
+                plan,
+                dice,
+                covered_effect_owner_ids=frozenset(snapshot.combat_state.initiative_ids),
+                gate_can_continue=True,
+            )
+            if (
+                needs.dice_mode_target_id is None
+                and not needs.dice_effect_owner_ids
+                and not needs.hit_effect_owner_ids
+            ):
+                return request
+            if needs.dice_mode_target_id is not None:
+                filled = self.with_attack_sight(request, package)
+                if filled != request:
+                    request = filled
+                    continue
+            break
+        raise AttackStageFactError("104", "required attack roll facts remain unavailable")
 
     def _with_attack_stage_facts(self, request, package, fact_needs):
         """Fetch each declared direction and visual target once per fixed request.

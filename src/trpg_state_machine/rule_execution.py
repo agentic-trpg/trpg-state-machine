@@ -1682,17 +1682,17 @@ class RuleExecution:
                         getattr(command.payload, "intent_type", None) == "attack"
                         and command.payload.stat_block_action_id is not None
                         and command.time_wait is None
-                        and not any(
-                            effect.id == "effect:warded"
-                            and effect.target_id == command.payload.target_id
-                            and not effect.disabled
-                            for effect in request.state_snapshot.effect_states
-                        )
+                        and shield_response_request(request, self.rules.loader) is not None
                     ):
                         result = await evaluate_for_shield(
                             copy.deepcopy(request),
                             loader=self.rules.loader,
                             ordinary_evaluator=self.rules._evaluate_dnd,
+                            after_gate=lambda current, plan: (
+                                self.rules.with_attack_resolution_facts(
+                                    current, plan, package, snapshot
+                                )
+                            ),
                         )
                         if isinstance(result, str):
                             shield_token, result = result, None
@@ -1702,7 +1702,13 @@ class RuleExecution:
                     ):
                         if _attack_resume is None:
                             evaluated = await evaluate_attack_with_gate(
-                                copy.deepcopy(request), loader=self.rules.loader
+                                copy.deepcopy(request),
+                                loader=self.rules.loader,
+                                after_gate=lambda current, plan: (
+                                    self.rules.with_attack_resolution_facts(
+                                        current, plan, package, snapshot
+                                    )
+                                ),
                             )
                         else:
                             pending, reply, reply_fingerprint = _attack_resume
@@ -1723,6 +1729,11 @@ class RuleExecution:
                                 state_snapshot=target_snapshot,
                                 creature_sight_facts=target_facts,
                                 faerie_fire_visual_facts=target_visual,
+                                after_gate=lambda current, plan: (
+                                    self.rules.with_attack_resolution_facts(
+                                        current, plan, package, target_snapshot or snapshot
+                                    )
+                                ),
                             )
                         if isinstance(evaluated, PendingPreAttackChoice):
                             return self._open_attack_choice(

@@ -242,7 +242,8 @@ def haste_attack_admission(request, result, target_id):
         fields = delta.AttackBudgetState.model_fields
         before = {field: getattr(actor, field) for field in fields}
         after = {field: getattr(paid, field) for field in fields}
-        after["attack_rolls_made_this_turn"] += 1
+        if events[1].roll_detail is not None:
+            after["attack_rolls_made_this_turn"] += 1
         updates = _indexed_operations(
             result.state_delta.operations, delta.ActionBudgetUpdate, lambda op: op.actor_id
         )
