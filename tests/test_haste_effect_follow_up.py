@@ -422,6 +422,188 @@ def test_haste_grant_funds_exactly_one_attack_after_the_ordinary_attack(haste_co
 
 
 @pytest.mark.parametrize(
+    ("haste_combat", "aim", "ward"),
+    [
+        ((4, True), "occupied", None),
+        ((4, True), "empty", None),
+        ((1, True), "occupied", "target"),
+        ((4, True), "empty", "unrelated"),
+    ],
+    indirect=["haste_combat"],
+)
+def test_haste_grant_position_attack_uses_its_funding(haste_combat, context, aim, ward):
+    """A live Haste grant funds either position aim without spending another action."""
+    sm, sid, package, _, _ = haste_combat
+    cast, opening = _cast(sm, sid, package, context, target_id=NPC)
+    caster = cast.actor_id
+    if _active_actor(opening) == caster:
+        opening = _pass(sm, sid, package, context, opening, "haste.cell.opening", caster)
+    (hasted,) = opening.effect_states
+    grant = (hasted.id, hasted.origin)
+    ordinary = replace(
+        cast,
+        command_id="haste.cell.ordinary",
+        actor_id=NPC,
+        payload=CombatIntentPayload(
+            intent_type="attack", target_id=caster, weapon_instance_id=HASTE_WEAPON
+        ),
+        expected_world_version=opening.world_version,
+    )
+    assert sm.submit_command(ordinary, package, context=context).status == "committed"
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    if ward is not None:
+        ward_target = caster if ward == "target" else NPC
+        applied = sanctuary_application(
+            combatant(_actor(before, ward_target)), ward_target, "int", sm._rules.loader
+        )
+        with sm._transaction(write=True):
+            sm._characters.effects.add_effect(sid, applied.model_dump(mode="json"))
+        before = sm.read_combat_snapshot(sid, package, context=context)
+    target_cell = before.combat_state.actor_zone[caster] if aim == "occupied" else "1,1"
+    if aim == "empty":
+        assert target_cell not in before.combat_state.actor_zone.values()
+    actor_before = _actor(before, NPC)
+    rng_before = sm.read_rng_context(sid, package, context=context)
+    command = replace(
+        ordinary,
+        command_id=f"haste.cell.{aim}",
+        payload=ordinary.payload.model_copy(
+            update={"target_id": None, "target_cell": target_cell, "action_grant": grant}
+        ),
+        expected_world_version=before.world_version,
+    )
+    preview = sm.query_action_availability(sid, NPC, command.payload, package, context=context)
+    assert preview.status == "available", preview
+    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    assert sm.read_rng_context(sid, package, context=context) == rng_before
+    receipt = sm.submit_command(command, package, context=context)
+    assert receipt.status == "committed", receipt
+    after = sm.read_combat_snapshot(sid, package, context=context)
+    actor_after = _actor(after, NPC)
+    assert actor_after.action_grants_spent == (grant,)
+    assert actor_after.action_available == actor_before.action_available
+    assert actor_after.attacks_remaining == actor_before.attacks_remaining
+    assert actor_after.attack_action_attacks_made == actor_before.attack_action_attacks_made
+    assert actor_after.attack_rolls_made_this_turn == actor_before.attack_rolls_made_this_turn + 1
+    assert sm.read_rng_context(sid, package, context=context) != rng_before
+    rolls = sm.get_command_rolls(sid, command.command_id, package, context=context)["rolls"]
+    assert [roll["type"] for roll in rolls] == (
+        ["save_rolled", "attack_rolled"]
+        if ward == "target"
+        else ["attack_rolled" if aim == "occupied" else "attack_missed_position"]
+    )
+    if aim == "empty":
+        assert rolls[-1]["target_cell"] == target_cell
+        assert rolls[-1].get("target_id") is None
+    assert sm.submit_command(command, package, context=context) == receipt
+    assert sm.read_combat_snapshot(sid, package, context=context) == after
+
+
+@pytest.mark.parametrize("haste_combat", [(4, True)], indirect=True)
+def test_haste_grant_position_rejects_invalid_aim_and_grant_without_drawing(haste_combat, context):
+    """Reject invalid positions and unowned funding before RNG or a state write."""
+    sm, sid, package, _, _ = haste_combat
+    cast, opening = _cast(sm, sid, package, context, target_id=NPC)
+    caster = cast.actor_id
+    if _active_actor(opening) == caster:
+        opening = _pass(sm, sid, package, context, opening, "haste.cell.bad.opening", caster)
+    (hasted,) = opening.effect_states
+    grant = (hasted.id, hasted.origin)
+    ordinary = replace(
+        cast,
+        command_id="haste.cell.bad.ordinary",
+        actor_id=NPC,
+        payload=CombatIntentPayload(
+            intent_type="attack", target_id=caster, weapon_instance_id=HASTE_WEAPON
+        ),
+        expected_world_version=opening.world_version,
+    )
+    assert sm.submit_command(ordinary, package, context=context).status == "committed"
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    rng_before = sm.read_rng_context(sid, package, context=context)
+    for name, cell, selected_grant in (
+        ("outside", "100,100", grant),
+        ("forged", "1,1", (hasted.id, "forged-origin")),
+        ("missing", "1,1", None),
+    ):
+        command = replace(
+            ordinary,
+            command_id=f"haste.cell.bad.{name}",
+            payload=ordinary.payload.model_copy(
+                update={
+                    "target_id": None,
+                    "target_cell": cell,
+                    "action_grant": selected_grant,
+                }
+            ),
+            expected_world_version=before.world_version,
+        )
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "rejected", (name, receipt)
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
+        assert (
+            sm.get_command_rolls(sid, command.command_id, package, context=context)["rolls"] == []
+        )
+
+
+@pytest.mark.parametrize("haste_combat", [(4, True)], indirect=True)
+def test_haste_empty_position_rejects_extra_adoption_delta(haste_combat, context, monkeypatch):
+    """A forged empty miss cannot add another state change to its Haste payment."""
+    from trpg_state_machine import rule_execution
+
+    sm, sid, package, _, _ = haste_combat
+    cast, opening = _cast(sm, sid, package, context, target_id=NPC)
+    caster = cast.actor_id
+    if _active_actor(opening) == caster:
+        opening = _pass(sm, sid, package, context, opening, "haste.cell.forge.opening", caster)
+    (hasted,) = opening.effect_states
+    ordinary = replace(
+        cast,
+        command_id="haste.cell.forge.ordinary",
+        actor_id=NPC,
+        payload=CombatIntentPayload(
+            intent_type="attack", target_id=caster, weapon_instance_id=HASTE_WEAPON
+        ),
+        expected_world_version=opening.world_version,
+    )
+    assert sm.submit_command(ordinary, package, context=context).status == "committed"
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    rng_before = sm.read_rng_context(sid, package, context=context)
+    command = replace(
+        ordinary,
+        command_id="haste.cell.forge.extra",
+        payload=ordinary.payload.model_copy(
+            update={
+                "target_id": None,
+                "target_cell": "1,1",
+                "action_grant": (hasted.id, hasted.origin),
+            }
+        ),
+        expected_world_version=before.world_version,
+    )
+    evaluate = rule_execution.evaluate_attack_with_gate
+
+    async def forge(request, *, loader):
+        evaluated = await evaluate(request, loader=loader)
+        admitted, result = evaluated
+        assert result.status == "accepted"
+        (payment,) = result.state_delta.operations
+        assert type(payment) is delta.ActionBudgetUpdate
+        extra = result.state_delta.model_copy(update={"operations": (payment, payment)})
+        return admitted, result.model_copy(update={"state_delta": extra})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rule_execution, "evaluate_attack_with_gate", forge)
+        with pytest.raises(StateMachineError, match="Empty Haste aim differs") as failure:
+            sm.submit_command(command, package, context=context)
+    assert failure.value.code == "invalid_rule_result"
+    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    assert sm.read_rng_context(sid, package, context=context) == rng_before
+    assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+
+
+@pytest.mark.parametrize(
     ("haste_combat", "expected_gate"),
     [((1, True), "committed"), ((4, True), "pending_choice")],
     indirect=["haste_combat"],

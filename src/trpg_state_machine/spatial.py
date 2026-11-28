@@ -1019,7 +1019,7 @@ class WorldHandler:
         return positions
 
     def _spatial_combat_guard(self, sid, scene_id, package, *, project_passage_doors=False):
-        """Guard unsupported geometry, with live shared-door projection for dynamic combat."""
+        """Admit cover projected on attack rays; guard unsupported dynamic geometry."""
         if self.magic.has_exploration_concentration(sid):
             raise StateMachineError(
                 "unsupported_combat_dynamic_lighting",
@@ -1047,8 +1047,10 @@ class WorldHandler:
                 "unsupported_combat_dynamic_obstacles",
                 "Dynamic object geometry needs RE integration",
             )
+        # Combat attack snapshots project current object cover for the selected
+        # ray. Movement costs and visual occlusion still have no RE projection.
         if any(
-            p.difficult_terrain_cells or p.vision_occlusion_cells or p.cover_cells
+            p.difficult_terrain_cells or p.vision_occlusion_cells
             for p in self.objects.spatial.scene_contributions(sid, scene_id, package).values()
         ):
             raise StateMachineError(

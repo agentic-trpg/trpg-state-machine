@@ -65,7 +65,7 @@ from dnd5e_engine.evaluation_environmental_spells import (
 from dnd5e_engine.evaluation_haste import has_haste_effects, haste_speed
 from dnd5e_engine.evaluation_hold_poison_turn import hold_poison_source
 from dnd5e_engine.evaluation_movement import timed_walk_bonuses, walk_speed
-from dnd5e_engine.evaluation_preflight import template_support_failure
+from dnd5e_engine.evaluation_preflight import attack_position_occupants, template_support_failure
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
 from dnd5e_engine.evaluation_region_effect import supports_fixed_combat_regions
 from dnd5e_engine.evaluation_rng import RNGState
@@ -244,6 +244,19 @@ def _has_combat_effects(snapshot):
     )
 
 
+def _declared_attack_target(request):
+    """Resolve an aim's unique occupant from the fixed input, never the result events."""
+    payload = request.payload
+    if getattr(payload, "intent_type", None) != "attack" or payload.target_cell is None:
+        return getattr(payload, "target_id", None)
+    occupants = attack_position_occupants(
+        request.state_snapshot.combat_state, request.actor_id, payload.target_cell
+    )
+    if payload.target_id is not None or len(occupants) > 1:
+        _invalid("Position attack has an ambiguous or conflicting declared target")
+    return occupants[0] if occupants else None
+
+
 def delta_changes(
     request,
     result,
@@ -294,7 +307,7 @@ def delta_changes(
     if reaction_owner is not None:
         budget_owners.add(reaction_owner)
     damage_source, damage_target = turn_damage or (reaction_owner, reaction_target)
-    declared_target = damage_target or getattr(request.payload, "target_id", None)
+    declared_target = damage_target or _declared_attack_target(request)
     affected_actors = budget_owners | {declared_target}
     if effect_operations:
         affected_actors.update(effect.target_id for effect in snapshot.effect_states)
@@ -308,11 +321,7 @@ def delta_changes(
         and (not _has_combat_effects(snapshot) or reviewed_region_damage)
     ):
         target = next(
-            (
-                actor
-                for actor in snapshot.character_states
-                if actor.entity_id == request.payload.target_id
-            ),
+            (actor for actor in snapshot.character_states if actor.entity_id == declared_target),
             None,
         )
         if target is not None and ordinary_damage_target(snapshot.combat_state, target):
@@ -443,7 +452,12 @@ def delta_changes(
         elif type(op) in DAMAGE_OPERATIONS:
             target_kind = actors.get(declared_target, {}).get("entity_type", "").lower()
             adopt_damage_operation(
-                request, target_kind, op, edit, target_id=damage_target, source_id=damage_source
+                request,
+                target_kind,
+                op,
+                edit,
+                target_id=declared_target,
+                source_id=damage_source,
             )
         elif type(op) in (delta.ActionBudgetUpdate, delta.TurnUpdate):
             if item_use and type(op) is delta.ActionBudgetUpdate:
@@ -2130,6 +2144,11 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
                 _invalid("Proposed mechanical event refers to an actor outside the snapshot")
     if result.status != "accepted":
         return result, ()
+    attack_target = (
+        _declared_attack_target(request)
+        if request.operation_kind == "combat.intent" and request.payload.intent_type == "attack"
+        else None
+    )
     if closed_rounds(result) and not (
         request.operation_kind == "combat.close"
         or (request.operation_kind == "combat.intent" and request.payload.intent_type == "pass")
@@ -2274,7 +2293,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         if (
             request.payload.intent_type == "attack"
             and retained_owner is not None
-            and request.payload.target_id == retained_owner
+            and attack_target == retained_owner
             and any(
                 type(op) is delta.HPDelta
                 and op.target_id == retained_owner
@@ -2323,7 +2342,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
             )
         )
         is not None
-        and (request.payload.intent_type == "pass" or request.payload.target_id == source)
+        and (request.payload.intent_type == "pass" or attack_target == source)
     ):
         return result, hold_effect_changes(request, result, source)
     if (
@@ -2341,7 +2360,7 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
         and request.payload.intent_type == "attack"
         and has_haste_effects(request.state_snapshot)
     ):
-        adopted, target = haste_attack_admission(request, result)
+        adopted, target = haste_attack_admission(request, result, attack_target)
         return result, (
             *delta_changes(
                 request,
@@ -2644,8 +2663,16 @@ class RulesAdapter:
         self.characters.rule_components(row["session_id"], set(actors), full_audit=True)
 
     @scoped_read
-    def _combat_snapshot(self, row, *, for_pass=False, for_walk=False, attack_actors=None):
-        """Build fixed combat facts for the operation's relevant dependencies."""
+    def _combat_snapshot(
+        self, row, *, for_pass=False, for_walk=False, attack_actors=None, package=None
+    ):
+        """Build fixed combat facts, projecting live cover on an attack's exact ray.
+
+        An attack caller supplies its pinned Package so World can resolve only
+        objects on that ray in the same scoped read as the combat Snapshot.
+        """
+        from .grid import cell_in_bounds
+
         sid = row["session_id"]
         if row["mechanical_schema_version"] not in (
             "engine-snapshot/17",
@@ -2665,27 +2692,46 @@ class RulesAdapter:
         state.update(self.characters.effects.combat_fields(sid, roster))
         scene = self.facts.mechanical_scene(sid, combat["scene_id"])
         if not state["ended"]:
+            prepared_grid = self.facts.maps.scene(sid, combat["scene_id"]).grid
             state["actor_zone"] = self._current_cells(
                 sid,
                 combat["scene_id"],
                 state["initiative_ids"],
-                self.facts.maps.scene(sid, combat["scene_id"]).grid,
+                prepared_grid,
             )
-            if dynamic and not for_pass:
-                ray = None
-                if attack_actors is not None:
-                    attacker_id, target_id, target_cell = attack_actors
-                    start = state["actor_zone"].get(attacker_id)
-                    end = target_cell or state["actor_zone"].get(target_id)
-                    try:
-                        ray = (
-                            (start, *cover_ray_cells(start, end))
-                            if start is not None and end is not None
-                            else ()
-                        )
-                    except ValueError:
-                        # Let RE reject a malformed aim; it needs no passage ray.
-                        ray = ()
+            ray = None
+            if attack_actors is not None and not for_pass:
+                attacker_id, target_id, target_cell = attack_actors
+                start = state["actor_zone"].get(attacker_id)
+                end = target_cell or state["actor_zone"].get(target_id)
+                if target_cell is not None and not cell_in_bounds(
+                    prepared_grid.topology, target_cell
+                ):
+                    # RE reports the invalid aim; no World ray fact applies to it.
+                    end = None
+                try:
+                    ray = (
+                        (start, *cover_ray_cells(start, end))
+                        if start is not None and end is not None
+                        else ()
+                    )
+                except ValueError:
+                    # Let RE reject a malformed aim; it needs no passage or cover ray.
+                    ray = ()
+                if ray:
+                    assert package is not None
+                    contributions = self.world.objects.spatial.local_cover_contributions(
+                        sid, combat["scene_id"], ray[1:], package
+                    )
+                    if contributions:
+                        grid = scene["grid"]
+                        cover = dict(grid["cover_cells"])
+                        rank = {"half": 1, "three_quarters": 2, "total": 3}
+                        for _, cell, degree in contributions:
+                            if rank[degree] > rank.get(cover.get(cell), 0):
+                                cover[cell] = degree
+                        scene = {**scene, "grid": {**grid, "cover_cells": cover}}
+            if dynamic and not for_pass and (attack_actors is None or ray):
                 closed = self.world.closed_combat_passage_cells(sid, combat["scene_id"], cells=ray)
                 if closed:
                     grid = scene["grid"]
@@ -3390,6 +3436,9 @@ class RulesAdapter:
             else "engine-evaluation/30"
             if command.command_type == "combat.intent"
             and snapshot.snapshot_schema_version == "engine-snapshot/20"
+            and not (
+                command.payload.intent_type == "attack" and command.payload.target_cell is not None
+            )
             and (
                 command.payload.spell_id == "haste"
                 or (
@@ -3566,7 +3615,7 @@ class RulesAdapter:
             if payload.intent_type == "attack"
             else None
         )
-        snapshot = self._combat_snapshot(row, attack_actors=attack_actors)
+        snapshot = self._combat_snapshot(row, attack_actors=attack_actors, package=package)
         owner = self._conn.execute(
             "SELECT process_id FROM combats WHERE session_id=?", (session_id,)
         ).fetchone()[0]

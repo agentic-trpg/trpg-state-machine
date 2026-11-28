@@ -1193,6 +1193,7 @@ class RuleExecution:
                 for_pass=intent_type == "pass",
                 for_walk=projects_walk,
                 attack_actors=attack_actors,
+                package=package,
             )
             return confine_walk(snapshot, blockers)
 
@@ -1527,7 +1528,7 @@ class RuleExecution:
                 if reply.payload.selected_option_id == "choose_target":
                     target_id = reply.payload.target_id
                     target_snapshot = self.rules._combat_snapshot(
-                        row, attack_actors=(command.actor_id, target_id, None)
+                        row, attack_actors=(command.actor_id, target_id, None), package=package
                     )
                     target_payload = request.payload.model_copy(
                         update={"target_id": target_id, "target_cell": None}
@@ -2038,6 +2039,7 @@ class RuleExecution:
                             _attack_resume[1].payload.target_id,
                             None,
                         ),
+                        package=package,
                     )
                     != attack_resume_input[0]
                 )

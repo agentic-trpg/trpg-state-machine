@@ -196,22 +196,24 @@ def _attack_haste_effect(snapshot):
     return effects[0]
 
 
-def haste_attack_admission(request, result):
-    """Bind a single positive-HP strike, its payment and any Haste release before adoption."""
+def haste_attack_admission(request, result, target_id):
+    """Bind a strike or empty aim to its fixed target, payment and Haste graph."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     actors = {a.entity_id: a for a in snapshot.character_states}
     payload = request.payload
     actor_state = actors.get(request.actor_id)
-    target = actors.get(payload.target_id)
+    target = actors.get(target_id)
     effect = _attack_haste_effect(snapshot)
     if (
         actor_state is None
-        or target is None
-        or not target.is_alive
-        or target.hp_current <= 0
+        or (target is None and (payload.target_cell is None or payload.target_id is not None))
+        or (target is not None and (not target.is_alive or target.hp_current <= 0))
         or combat.initiative_ids[combat.current_turn_index] != request.actor_id
-        or (request.actor_id in combat.party_ids) == (target.entity_id in combat.party_ids)
+        or (
+            target is not None
+            and (request.actor_id in combat.party_ids) == (target.entity_id in combat.party_ids)
+        )
         or (
             payload.stat_block_action_id is None
             and (
@@ -227,6 +229,33 @@ def haste_attack_admission(request, result):
     while save_prefix < len(events) and events[save_prefix].type == "save_rolled":
         save_prefix += 1
     events = events[save_prefix:]
+    if target is None:
+        if (
+            save_prefix
+            or len(events) != 2
+            or events[0]
+            != IntentSubmitted(actor_id=actor.entity_id, intent_type="attack", target_id=None)
+            or events[1].type != "attack_missed_position"
+            or events[1].attacker_id != actor.entity_id
+            or events[1].target_cell != payload.target_cell
+            or len(result.state_delta.operations) != 1
+            or type(result.state_delta.operations[0]) is not delta.ActionBudgetUpdate
+        ):
+            _invalid("Empty Haste aim differs from its fixed position and payment")
+        paid = _strike_payment(payload, actor, effect)
+        fields = delta.AttackBudgetState.model_fields
+        before = {field: getattr(actor, field) for field in fields}
+        after = {field: getattr(paid, field) for field in fields}
+        after["attack_rolls_made_this_turn"] += 1
+        updates = _indexed_operations(
+            result.state_delta.operations, delta.ActionBudgetUpdate, lambda op: op.actor_id
+        )
+        if {
+            owner: (op.expected.model_dump(), op.value.model_dump())
+            for owner, op in updates.items()
+        } != {actor.entity_id: (before, after)}:
+            _invalid("Empty Haste aim changed an unrelated action budget")
+        return (), effect.target_id
     rolls = [event for event in events if event.type == "attack_rolled"]
     packets = [event for event in events if event.type == "damage_applied"]
     if save_prefix and not rolls:

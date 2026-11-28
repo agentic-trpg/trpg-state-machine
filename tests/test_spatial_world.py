@@ -376,6 +376,62 @@ def test_real_re_dynamic_obstacle_guard_does_not_disable_generic_checks(
         assert_ok(sm.submit_command(check_command(sm, sid, p, context), p, context=context))
 
 
+@pytest.mark.parametrize("other_property", [None, "movement", "difficult", "vision"])
+def test_public_combat_entry_admits_only_projected_object_cover(
+    tmp_path, package_data, context, other_property
+):
+    """Combat admits object cover while retaining unrelated geometry guards."""
+    from dnd_support import initialize
+    from modern_support import modern_loader
+    from world_support import world_data
+
+    assets = modern_loader()
+    data = combat_data(package_data, assets)
+    data["manifest"]["schema_version"] = "state-machine-foundation/8"
+    world = world_data()
+    data["item_transfers"] = []
+    data["lockable_doors"] = []
+    data["navigation"] = {"regions": [], "actor_grants": [], "pc_template_grants": []}
+    objects = {obj["object_id"] for scene in data["scenes"] for obj in scene["objects"]}
+    data["world_objects"] = [obj for obj in world["world_objects"] if obj["object_id"] in objects]
+    gate = next(obj for obj in data["world_objects"] if obj["object_id"] == "object.platform_gate")
+    gate["capabilities"].append(
+        {
+            "kind": "spatial",
+            "footprint": [[0, 0]],
+            "mobility_policy": "fixed",
+            "open_blocks_movement": False,
+            "closed_blocks_movement": False,
+            "destroyed_blocks_movement": False,
+            "open_properties": {"cover": "half"},
+            "closed_properties": {"cover": "half"},
+        }
+    )
+    spatial = gate["capabilities"][-1]
+    if other_property == "movement":
+        spatial["open_blocks_movement"] = True
+    elif other_property == "difficult":
+        spatial["open_properties"]["difficult_terrain"] = True
+    elif other_property == "vision":
+        spatial["open_properties"]["vision_occlusion"] = True
+    package = _validate(data)
+    with StateMachine(tmp_path / f"object-cover-{other_property}.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, context)
+        contribution = sm._objects.spatial.scene_contributions(sid, A, package)[
+            "object.platform_gate"
+        ]
+        assert bool(contribution.movement_blocking_cells) == (other_property == "movement")
+        assert contribution.cover_cells == (("3,1", "half"),)
+        before = sm.read_session(sid, package, context=context)
+        if other_property is None:
+            assert initialize(sm, sid, package, context).status == "committed"
+        else:
+            with pytest.raises(StateMachineError) as error:
+                initialize(sm, sid, package, context)
+            assert error.value.code == "unsupported_combat_dynamic_obstacles"
+            assert sm.read_session(sid, package, context=context) == before
+
+
 def test_combat_preparation_occ_uses_new_position(tmp_path, package_data, context, monkeypatch):
     from dnd_support import initialize
     from modern_support import modern_loader
