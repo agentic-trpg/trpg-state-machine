@@ -208,12 +208,8 @@ def haste_attack_admission(request, result, target_id):
     if (
         actor_state is None
         or (target is None and (payload.target_cell is None or payload.target_id is not None))
-        or (target is not None and (not target.is_alive or target.hp_current <= 0))
+        or (target is not None and (not target.is_alive or target.entity_id in combat.dead_ids))
         or combat.initiative_ids[combat.current_turn_index] != request.actor_id
-        or (
-            target is not None
-            and (request.actor_id in combat.party_ids) == (target.entity_id in combat.party_ids)
-        )
         or (
             payload.stat_block_action_id is None
             and (
