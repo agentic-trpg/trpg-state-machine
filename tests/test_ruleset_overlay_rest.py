@@ -418,4 +418,9 @@ def test_fixed_speed_exception_ends_at_tenth_completed_combat_round(timed_spell_
         ]
         assert expiry.event_seq in receipt.event_seqs
         assert expiry.payload["boundary_tick"] == 60
-        assert tuple(expiry.payload["identity"]) == (speed.target_id, speed.id, speed.origin)
+        assert tuple(expiry.payload["identity"]) == (
+            speed.target_id,
+            speed.id,
+            speed.origin,
+            speed.effect_instance_id,
+        )
