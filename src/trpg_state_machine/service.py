@@ -736,14 +736,16 @@ class StateMachine(
         minimums. Unsupported formulas fail this narrow read alone.
         """
         from dnd5e_engine.evaluation_effects import EffectState
+        from dnd5e_engine.evaluation_field_ac import current_armor_class
         from dnd5e_engine.evaluation_wearables import protective_cloak_ac_bonus
-        from dnd5e_engine.reaction_effect_rules import effective_armor_class
+        from dnd5e_srd_data.schema.item import Armor
 
         with self._transaction():
             self._world._spatial_reader(session_id, actor_id, package, context)
-            base = self._characters.attributes(session_id, actor_id, include_proficiencies=False)[
-                "ac"
-            ]
+            attributes = self._characters.attributes(
+                session_id, actor_id, include_proficiencies=False
+            )
+            base = attributes["ac"]
             effects = [
                 EffectState.model_validate_json(canonical_json(value))
                 for value in self._characters.effects.visible_for_target(session_id, actor_id)
@@ -760,11 +762,44 @@ class StateMachine(
                     raise StateMachineError(
                         "unsupported_armor_class", "Worn item AC rule is unreviewed"
                     ) from exc
+            equipment = self._characters.equipment(session_id, actor_id)
+            actor_row = self._conn.execute(
+                "SELECT state_json FROM mechanical_actors WHERE session_id=? AND actor_id=?",
+                (session_id, actor_id),
+            ).fetchone()
+            if actor_row is None:
+                raise StateMachineError("invalid_mechanical_state", "Actor mechanics are missing")
+            styles = self._store.memory.json(actor_row["state_json"]).get("fighting_styles") or ()
+
+            def bound_armor(item):
+                """Resolve a validated current or fixed equipment identity to its rule asset."""
+                if item is None:
+                    return None
+                slug = getattr(item, "item_slug", None)
+                if slug is None:
+                    row = self._world_facts.object(session_id, item.object_id)
+                    entry = self._world_facts.item_entry(row) if row is not None else None
+                    slug = entry["item_slug"] if entry is not None else None
+                asset = self._world.loader.get_item(slug) if slug is not None else None
+                if not isinstance(asset, Armor):
+                    raise StateMachineError(
+                        "invalid_mechanical_state", "Bound armor definition is missing"
+                    )
+                return asset
+
             try:
-                effective = effective_armor_class(base + worn_bonus, effects)
+                effective = current_armor_class(
+                    attributes,
+                    effects,
+                    actor_id,
+                    body_armor=bound_armor(equipment.armor) if equipment else None,
+                    shield=bound_armor(equipment.shield) if equipment else None,
+                    fighting_styles=styles,
+                    worn_bonus=worn_bonus,
+                )
             except (TypeError, ValueError) as exc:
                 raise StateMachineError(
-                    "unsupported_armor_class", "Active AC effect has no scalar value"
+                    "unsupported_armor_class", "Active AC effect or basis is unreviewed"
                 ) from exc
             return CharacterAC(base, effective - base, effective)
 

@@ -327,6 +327,39 @@ def test_character_ac_reads_active_effect_once_without_persisting_it(tmp_path, c
         )
 
 
+@pytest.mark.parametrize(
+    ("spare_armor", "expected_base", "expected_current"),
+    [("chain-shirt", 18, 18), ("ring-mail", 17, 17)],
+)
+def test_dexterity_effect_respects_bound_armor_and_defense_style(
+    tmp_path, context, spare_armor, expected_base, expected_current
+):
+    """The public AC view uses each worn armor formula and the bound Defense style."""
+    package = armor_package(spare_armor=spare_armor)
+    with StateMachine(tmp_path / "dex-armor.db") as sm:
+        sid = create(sm, package, context)
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        effect = _effect(actor_id, "dex-armor", status="")
+        effect["statuses"] = []
+        effect["changes"] = [
+            {"key": "system.abilities.dex.value", "mode": "add", "value": "2", "priority": 0}
+        ]
+        with sm._store.transaction(write=True):
+            sm._characters.effects.add_effect(sid, effect, ordinal=0)
+        assert sm.read_character_ac(sid, actor_id, package, context=context) == CharacterAC(
+            16, 1, 17
+        )
+        assert (
+            submit(
+                sm, sid, package, context, EquipArmor("object.armor_spare"), "equip-dex-armor"
+            ).status
+            == "committed"
+        )
+        assert sm.read_character_ac(sid, actor_id, package, context=context) == CharacterAC(
+            expected_base, expected_current - expected_base, expected_current
+        )
+
+
 def test_equipment_rejects_a_different_frozen_rules_loader(tmp_path, context):
     """An opened Session cannot reprice armor using unrelated local asset data."""
     package = armor_package()

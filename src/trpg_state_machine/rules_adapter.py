@@ -2654,10 +2654,8 @@ class RulesAdapter:
                 )
             )
         owners = set(actor_ids)
-        components, typed_effects = self.characters.rule_components(
-            sid, owners, with_typed_effects=True
-        )
-        actors = self.characters.rule_actors(sid, owners, effect_states=typed_effects)
+        components = self.characters.rule_components(sid, owners)
+        actors = self.characters.rule_actors(sid, owners)
         scene_data = self.facts.mechanical_scene(sid, row["current_scene_id"])
         if scene_data is not None and package is not None:
             projected, unknown, _ = self.world.objects.lights.current_project(
@@ -2797,9 +2795,7 @@ class RulesAdapter:
                         },
                     }
         try:
-            components, typed_effects = self.characters.rule_components(
-                sid, roster, with_typed_effects=True
-            )
+            components = self.characters.rule_components(sid, roster)
             if self.loader.spell_turn_clock_ids:
                 exact_effects = {
                     effect_reference(
@@ -2823,7 +2819,6 @@ class RulesAdapter:
                 sid,
                 roster,
                 components["inventory_state"]["entries"],
-                effect_states=typed_effects,
             )
             if dynamic and not state["ended"]:
                 # Active rules can only resolve participant references. The owning

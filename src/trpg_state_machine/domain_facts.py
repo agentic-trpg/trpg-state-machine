@@ -10,7 +10,6 @@ from collections import defaultdict, deque
 from uuid import uuid4
 
 from dnd5e_engine.activities.passive_stats import CombatantSenses, interpret_passive_stats
-from dnd5e_engine.evaluation_ability_effects import project_ability_scores
 from dnd5e_engine.evaluation_casting import CastingState
 from dnd5e_engine.evaluation_charged_item import (
     exploration_charged_cast_profile,
@@ -1954,7 +1953,6 @@ class CharacterFacts:
         carried_slugs=None,
         include_resources=True,
         include_proficiencies=True,
-        effect_states=None,
     ):
         """Combine core facts with detached current or fixed equipment values.
 
@@ -1979,25 +1977,6 @@ class CharacterFacts:
         life = self.life(sid, actor_id)
         data = parse(actor["state_json"])
         data.update(self.attributes(sid, actor_id, include_proficiencies=include_proficiencies))
-        effects = (
-            self.store.memory.model_json(
-                _EFFECTS, canonical_json(self.effects.for_targets(sid, (actor_id,)))
-            )
-            if effect_states is None
-            else (effect for effect in effect_states if effect.target_id == actor_id)
-        )
-        effects = tuple(effects)
-        if any(
-            change.key.startswith("system.abilities.")
-            for effect in effects
-            for change in effect.changes
-        ):
-            try:
-                data.update(project_ability_scores(data, effects, actor_id))
-            except ValueError as exc:
-                raise StateMachineError(
-                    "invalid_mechanical_state", "Actor ability effect is invalid"
-                ) from exc
         data.update(
             temp_hp=life["temp_hp"],
             is_alive=bool(life["is_alive"]),
@@ -2188,8 +2167,8 @@ class CharacterFacts:
         )
 
     @scoped_read
-    def rule_actors(self, sid, owner_ids=None, *, effect_states=None):
-        """Return requested actors, reusing the caller's fixed effect inputs when supplied."""
+    def rule_actors(self, sid, owner_ids=None):
+        """Return requested actors with raw authoritative attributes."""
         if owner_ids is None:
             owner_ids = tuple(
                 row[0]
@@ -2200,10 +2179,10 @@ class CharacterFacts:
         return {
             owner: data
             for owner in sorted(owner_ids)
-            if (data := self._rule_actor(sid, owner, effect_states=effect_states)) is not None
+            if (data := self._rule_actor(sid, owner)) is not None
         }
 
-    def combat_rule_actors(self, sid, owner_ids, inventory_entries, *, effect_states=None):
+    def combat_rule_actors(self, sid, owner_ids, inventory_entries):
         """Build combat actors from the validated component inventory.
 
         The bundle belongs to the caller's fixed read scope. Equipment fields carry
@@ -2216,12 +2195,7 @@ class CharacterFacts:
         actors = {
             owner: data
             for owner in sorted(owner_ids)
-            if (
-                data := self._rule_actor(
-                    sid, owner, carried_slugs=tuple(slugs[owner]), effect_states=effect_states
-                )
-            )
-            is not None
+            if (data := self._rule_actor(sid, owner, carried_slugs=tuple(slugs[owner]))) is not None
         }
         return actors
 

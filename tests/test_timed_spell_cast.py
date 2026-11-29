@@ -531,7 +531,7 @@ def test_public_timed_ability_effect_reaches_snapshot_and_check(timed_spell_worl
         assert cast.status == "committed", cast
         active = sm.read_noncombat_snapshot(sid, package, context=context)
         target = next(actor for actor in active.character_states if actor.entity_id == NPC)
-        assert target.intelligence == target_before.intelligence + 2
+        assert target.intelligence == target_before.intelligence
         assert target.wisdom == target_before.wisdom
         assert len(active.effect_states) == 1
         assert sm._session_runtime.time.consumers["effects"].next_boundary(sid, package) == 60
@@ -559,7 +559,7 @@ def test_public_timed_ability_effect_reaches_snapshot_and_check(timed_spell_worl
     ],
 )
 def test_each_bound_ability_effect_reaches_public_snapshot(timed_spell_world, code, field):
-    """The same authorized timed path projects each independently named ability."""
+    """Raw fixed scores remain stable while a real check uses each effective score."""
 
     def select_ability(spell):
         """Bind one typed field variant before freezing the fixture ruleset."""
@@ -572,9 +572,34 @@ def test_each_bound_ability_effect_reaches_public_snapshot(timed_spell_world, co
 
     session = timed_spell_world(spell_id=ABILITY_SPELL, configure_spell=select_ability)
     sm, sid, package, context = session
+    check_context = replace(context, can_adjudicate_checks=True)
     with sm:
+
+        def modifier(phase):
+            """Read the committed public check's rule-selected ability modifier."""
+            check = check_command(
+                sm,
+                sid,
+                package,
+                check_context,
+                f"check.{code}.{phase}",
+                actor_id=NPC,
+                skill=None,
+                ability=code,
+            )
+            receipt = sm.submit_command(check, package, context=check_context)
+            assert receipt.status == "committed", receipt
+            (event,) = (
+                event
+                for event in sm.read_events(sid, package, context=check_context)
+                if event.event_seq in receipt.event_seqs
+                and event.event_type == "rules.check_rolled"
+            )
+            return event.payload["engine_event"]["modifier"]
+
         before = sm.read_noncombat_snapshot(sid, package, context=context)
         baseline = next(actor for actor in before.character_states if actor.entity_id == NPC)
+        baseline_modifier = modifier("before")
         cast = sm.submit_command(
             cast_command(session, target_id=NPC, spell_id=ABILITY_SPELL),
             package,
@@ -583,7 +608,7 @@ def test_each_bound_ability_effect_reaches_public_snapshot(timed_spell_world, co
         assert cast.status == "committed", cast
         active = sm.read_noncombat_snapshot(sid, package, context=context)
         target = next(actor for actor in active.character_states if actor.entity_id == NPC)
-        assert getattr(target, field) == getattr(baseline, field) + 2
+        assert getattr(target, field) == getattr(baseline, field)
         assert all(
             getattr(target, other) == getattr(baseline, other)
             for other in (
@@ -596,6 +621,47 @@ def test_each_bound_ability_effect_reaches_public_snapshot(timed_spell_world, co
             )
             if other != field
         )
+        assert modifier("active") == baseline_modifier + 1
+
+
+@pytest.mark.parametrize("sense", ("darkvision", "blindsight", "tremorsense", "truesight"))
+def test_each_timed_sense_reaches_actor_owned_field(timed_spell_world, sense):
+    """Each supported sense uses the same target-local, deadline-aware owner field."""
+
+    def selected_sense(spell):
+        """Bind one sense key on the fixture's real timed passive."""
+        (passive,) = spell.passive_effects
+        (change,) = passive.changes
+        selected = change.model_copy(update={"key": f"system.attributes.senses.{sense}"})
+        return spell.model_copy(
+            update={"passive_effects": [passive.model_copy(update={"changes": [selected]})]}
+        )
+
+    session = timed_spell_world(spell_id=SENSE_SPELL, configure_spell=selected_sense)
+    sm, sid, package, context = session
+    with sm:
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        target_id = NPC
+        before = sm._characters.effective_senses(sid, target_id)
+        own_before = sm._characters.effective_senses(sid, actor_id)
+        receipt = sm.submit_command(
+            cast_command(session, target_id=target_id, spell_id=SENSE_SPELL),
+            package,
+            context=context,
+        )
+        assert receipt.status == "committed", receipt
+        active = sm._characters.effective_senses(sid, target_id)
+        assert getattr(active, sense) == (getattr(before, sense) or 0) + 10
+        assert sm._characters.effective_senses(sid, actor_id) == own_before
+        assert all(
+            getattr(active, other) == getattr(before, other)
+            for other in ("darkvision", "blindsight", "tremorsense", "truesight")
+            if other != sense
+        )
+        assert (
+            submit(session, AdvanceSessionTime(60), f"sense.{sense}.expire").status == "committed"
+        )
+        assert sm._characters.effective_senses(sid, target_id) == before
 
 
 def test_one_public_effect_applies_ability_and_ac_in_one_deadline(timed_spell_world):
@@ -637,7 +703,7 @@ def test_one_public_effect_applies_ability_and_ac_in_one_deadline(timed_spell_wo
         assert len(active.effect_states) == 1
         assert len(active.effect_states[0].changes) == 2
         actor = next(actor for actor in active.character_states if actor.entity_id == actor_id)
-        assert actor.intelligence == actor_before.intelligence + 2
+        assert actor.intelligence == actor_before.intelligence
         assert sm.read_character_ac(sid, actor_id, package, context=context).effective == 18
         assert sm._session_runtime.time.consumers["effects"].next_boundary(sid, package) == 60
         assert submit(session, AdvanceSessionTime(60), "multi.expire").status == "committed"
@@ -647,6 +713,138 @@ def test_one_public_effect_applies_ability_and_ac_in_one_deadline(timed_spell_wo
         assert restored.wisdom == actor_before.wisdom
         assert sm.read_character_ac(sid, actor_id, package, context=context) == old_ac
         assert sm.submit_command(command, package, context=context) == receipt
+
+
+def test_public_dexterity_effect_changes_unarmored_ac_and_restores_on_expiry(timed_spell_world):
+    """A real timed Dexterity effect changes the public AC read, then expires."""
+
+    def dexterity_effect(spell):
+        """Bind the fixture's typed ability change to Dexterity."""
+        (passive,) = spell.passive_effects
+        (change,) = passive.changes
+        return spell.model_copy(
+            update={
+                "passive_effects": [
+                    passive.model_copy(
+                        update={
+                            "changes": [
+                                change.model_copy(update={"key": "system.abilities.dex.value"})
+                            ]
+                        }
+                    )
+                ]
+            }
+        )
+
+    session = timed_spell_world(spell_id=ABILITY_SPELL, configure_spell=dexterity_effect)
+    sm, sid, package, context = session
+    with sm:
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        original = next(
+            actor
+            for actor in sm.read_noncombat_snapshot(sid, package, context=context).character_states
+            if actor.entity_id == actor_id
+        )
+        before = sm.read_character_ac(sid, actor_id, package, context=context)
+        receipt = sm.submit_command(
+            cast_command(session, spell_id=ABILITY_SPELL), package, context=context
+        )
+        assert receipt.status == "committed", receipt
+        active = sm.read_noncombat_snapshot(sid, package, context=context)
+        actor = next(actor for actor in active.character_states if actor.entity_id == actor_id)
+        assert actor.dexterity == original.dexterity
+        current = sm.read_character_ac(sid, actor_id, package, context=context)
+        assert (current.base, current.effects, current.effective) == (
+            before.base,
+            before.effects + 1,
+            before.effective + 1,
+        )
+        assert submit(session, AdvanceSessionTime(60), "dex.expire").status == "committed"
+        assert sm.read_character_ac(sid, actor_id, package, context=context) == before
+
+
+@pytest.mark.parametrize(
+    ("effect_kind", "cover", "expected_ac", "expected_hit", "seed", "expected_roll"),
+    [
+        (None, False, 14, True, 3, 14),
+        ("dex", False, 15, False, 3, 14),
+        (None, True, 14, False, 3, 14),
+        ("ac_bonus", False, 16, True, 7, 17),
+    ],
+)
+def test_public_attack_uses_timed_dexterity_ac_after_raw_snapshot_validation(
+    timed_spell_world, effect_kind, cover, expected_ac, expected_hit, seed, expected_roll
+):
+    """The real attack consumes the same Dex-driven AC while base facts stay canonical."""
+
+    def dexterity_effect(spell):
+        """Bind a two-point Dexterity grant to the reviewed timed shape."""
+        (passive,) = spell.passive_effects
+        (change,) = passive.changes
+        selected = change.model_copy(
+            update={"key": "system.abilities.dex.value"}
+            if effect_kind != "ac_bonus"
+            else {"key": "system.attributes.ac.bonus"}
+        )
+        return spell.model_copy(
+            update={"passive_effects": [passive.model_copy(update={"changes": [selected]})]}
+        )
+
+    def adjacent_foe(data):
+        """Keep the fixture's bound Ogre but place it within Greatclub reach."""
+        data["actors"][0]["initial_cell"] = "1,0"
+        if cover:
+            data["scenes"][0]["grid"]["cover_cells"] = {"0,0": "half"}
+        for foundation in data["rule_bindings"].values():
+            if cover:
+                foundation["snapshot"]["scene_state"]["grid"]["cover_cells"] = {"0,0": "half"}
+            combat = foundation["snapshot"].get("combat_state")
+            if combat is not None:
+                combat["actor_zone"][NPC] = "1,0"
+
+    session = timed_spell_world(
+        spell_id=ABILITY_SPELL,
+        configure_spell=dexterity_effect,
+        attack_after_walk=True,
+        walking=True,
+        configure=adjacent_foe,
+        seed=seed,
+    )
+    sm, sid, package, context = session
+    with sm:
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        if effect_kind is not None:
+            cast = cast_command(session, spell_id=ABILITY_SPELL)
+            assert sm.submit_command(cast, package, context=context).status == "committed"
+        ac = sm.read_character_ac(sid, actor_id, package, context=context)
+        assert ac.effective == expected_ac
+        assert initialize(sm, sid, package, context).status == "committed"
+        fixed = sm.read_combat_snapshot(sid, package, context=context)
+        if fixed.combat_state.initiative_ids[fixed.combat_state.current_turn_index] != NPC:
+            assert (
+                sm.submit_command(
+                    pass_command(sid, fixed, "dex.pc.pass"), package, context=context
+                ).status
+                == "committed"
+            )
+            fixed = sm.read_combat_snapshot(sid, package, context=context)
+        intent = CombatIntentPayload(
+            intent_type="attack", target_id=actor_id, stat_block_action_id="greatclub"
+        )
+        command = TypedCommand(
+            sid, "dex.npc.attack", NPC, "combat.intent", intent, fixed.world_version
+        )
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
+        rolls = [
+            event.payload["engine_event"]
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs
+            and event.payload.get("engine_event", {}).get("type") == "attack_rolled"
+        ]
+        assert len(rolls) == 1
+        assert rolls[0]["roll_total"] == expected_roll, rolls[0]
+        assert rolls[0]["is_hit"] is expected_hit
 
 
 def test_public_timed_spell_modifies_only_perception_until_expiry(timed_spell_world):
