@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
 from dnd5e_engine.outcome import DeathRecord
 from test_combat_closure import close_command
 from test_cure_wounds import (
@@ -18,6 +19,7 @@ from test_cure_wounds import (
     pool,
 )
 from test_dnd_runtime import authority
+from test_ongoing_effect_storage import _effect
 
 from trpg_state_machine import StateMachine, StateMachineError
 
@@ -283,13 +285,11 @@ def test_last_enemy_spell_defeat_allows_close_without_pass(tmp_path, context):
 
 
 @pytest.mark.parametrize(
-    "seed,temp_hp,hp,fully_absorbed",
-    [(2, 20, 1, True), (4, 1, 40, False)],
-    ids=["absorbed", "split"],
+    "seed,temp_hp,hp,case",
+    [(2, 20, 1, "partial"), (2, 1, 40, "exact"), (4, 1, 40, "overrun"), (4, 0, 40, "zero")],
+    ids=["partial", "exact", "overrun", "zero"],
 )
-def test_save_damage_applies_temporary_hp(
-    tmp_path, context, monkeypatch, seed, temp_hp, hp, fully_absorbed
-):
+def test_save_damage_applies_temporary_hp(tmp_path, context, monkeypatch, seed, temp_hp, hp, case):
     """Adopt RE's temporary HP debit with or without an ordinary HP debit."""
     sm, sid, package, _, _ = cure_world(
         tmp_path,
@@ -297,35 +297,68 @@ def test_save_damage_applies_temporary_hp(
         extra_spells=("sacred-flame",),
         rng_seed=seed,
         target_hp=hp,
-        target_temp_hp=temp_hp,
+        target_temp_hp=0,
     )
     with sm:
+        source = None
+        if temp_hp:
+            with sm._store.transaction(write=True):
+                instance = sm._characters.effects.add_effect(
+                    sid, {**_effect(NPC, "owned-temp-hp"), "statuses": []}
+                )
+                source = instance[-1]
+                sm._characters.adopt_temp_hp_grant(
+                    sid,
+                    decide_temp_hp_grant(
+                        TempHPGrantRequest(
+                            target_id=NPC,
+                            effect_instance_id=source,
+                            amount=temp_hp,
+                            expected_balance=0,
+                            expected_source=None,
+                            choice=None,
+                        )
+                    ),
+                )
+                sm._characters.effects.remove_effect(sid, NPC, "owned-temp-hp", "test")
         command = damage_command(sm, sid, package, context, key="flame.temp")
         observed = observe_evaluation(sm, monkeypatch)
         before = sm.read_combat_snapshot(sid, package, context=context)
         receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt.error_code
         (result,) = observed
         (damage,) = [e for e in result.proposed_events if e.type == "damage_applied"]
-        (temp,) = [op for op in result.state_delta.operations if op.kind == "actor.temp_hp_set"]
+        temp_ops = [op for op in result.state_delta.operations if op.kind == "actor.temp_hp_set"]
         assert result.status == "accepted"
         assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
         target = actor(after, NPC)
-        assert temp.target_id == damage.target_id == NPC
+        assert damage.target_id == NPC
         assert damage.amount > 0
-        assert temp.expected_temp_hp == actor(before, NPC).temp_hp == temp_hp
+        assert actor(before, NPC).temp_hp == temp_hp
+        if temp_hp:
+            (temp,) = temp_ops
+            assert temp.target_id == NPC
+            assert temp.expected_temp_hp == temp_hp
+            assert temp.temp_hp == max(temp_hp - damage.amount, 0)
+        else:
+            assert not temp_ops
         assert actor(before, NPC).hp_current == hp
         hp_deltas = [op for op in result.state_delta.operations if op.kind == "actor.hp_delta"]
-        if fully_absorbed:
+        if case in ("partial", "exact"):
             assert not hp_deltas
-            assert target.temp_hp == temp.temp_hp == temp_hp - damage.amount > 0
+            assert target.temp_hp == temp_hp - damage.amount
             assert target.hp_current == hp
+            assert sm._characters.life(sid, NPC)["temp_hp_source"] == (
+                source if case == "partial" else None
+            )
         else:
             (hp_delta,) = hp_deltas
             assert hp_delta.target_id == NPC
-            assert target.temp_hp == temp.temp_hp == 0
+            assert target.temp_hp == 0
             assert target.hp_current == hp_delta.resulting_hp == hp - (damage.amount - temp_hp)
             assert target.hp_current < hp
+            assert sm._characters.life(sid, NPC)["temp_hp_source"] is None
         assert target.last_damaged_by == command.actor_id
         assert target.is_alive
         assert after.combat_state.dead_ids == before.combat_state.dead_ids

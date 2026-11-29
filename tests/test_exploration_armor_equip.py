@@ -360,6 +360,43 @@ def test_dexterity_effect_respects_bound_armor_and_defense_style(
         )
 
 
+@pytest.mark.parametrize("unrelated", [0, 64])
+def test_current_ac_reads_only_target_effect_rows(tmp_path, context, monkeypatch, unrelated):
+    """Unrelated effect growth does not increase target row projection or parsing."""
+    package = armor_package()
+    with StateMachine(tmp_path / "local-ac.db") as sm:
+        sid = create(sm, package, context)
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        other = next(
+            actor.entity_id
+            for actor in sm.read_noncombat_snapshot(sid, package, context=context).character_states
+            if actor.entity_id != actor_id
+        )
+        with sm._store.transaction(write=True):
+            own = _effect(actor_id, "local-ac", status="")
+            own.update(
+                statuses=[],
+                changes=[{"key": "ac.bonus", "mode": "add", "value": "2", "priority": 0}],
+            )
+            sm._characters.effects.add_effect(sid, own)
+            for ordinal in range(unrelated):
+                remote = _effect(other, f"remote-{ordinal}", status="")
+                remote["statuses"] = []
+                sm._characters.effects.add_effect(sid, remote)
+        rows = []
+        actual = sm._characters.effects._target_rows
+
+        def count_rows(session_id, target_id):
+            """Record fetched effect rows, including any accidental remote target read."""
+            fetched = actual(session_id, target_id)
+            rows.extend((target_id, row["effect_id"]) for row in fetched)
+            return fetched
+
+        monkeypatch.setattr(sm._characters.effects, "_target_rows", count_rows)
+        assert sm.read_character_ac(sid, actor_id, package, context=context).effective == 18
+        assert rows == [(actor_id, "local-ac")]
+
+
 def test_equipment_rejects_a_different_frozen_rules_loader(tmp_path, context):
     """An opened Session cannot reprice armor using unrelated local asset data."""
     package = armor_package()

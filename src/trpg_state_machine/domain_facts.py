@@ -17,10 +17,10 @@ from dnd5e_engine.evaluation_charged_item import (
     staff_attunement_ability,
 )
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.evaluation_resources import ResourceState
 from dnd5e_engine.evaluation_state import InventoryState, NonCombatSnapshot
 from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
-from dnd5e_engine.rules.effects import effective_effects
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 from pydantic import TypeAdapter
@@ -1069,7 +1069,7 @@ class CharacterFacts:
                 value=str(change.value),
                 priority=change.priority,
             )
-            for effect in effective_effects(effects)
+            for effect in selected_field_effects(effects)
             if not effect.disabled
             for change in effect.changes
             if change.key.startswith(_SENSE_KEY_PREFIX) and change.mode in _PASSIVE_SENSE_MODES
