@@ -43,6 +43,7 @@ from trpg_state_machine.perception import GameViewContext
 PERCEPTION_SPELL = "fixture-keen-perception"
 PERCEPTION_BONUS = "check.skill.perception.bonus"
 SENSE_SPELL = "fixture-extend-darkvision"
+ABILITY_SPELL = "fixture-quick-thinking"
 DARKVISION = "system.attributes.senses.darkvision"
 
 
@@ -82,16 +83,20 @@ def timed_spell_world(tmp_path, context):
         ability = spellcaster.spellcasting.ability
         ogre = canonical.get_monster("ogre") if attack_after_walk else None
         spell = canonical.get_spell("aid" if spell_id == "aid" else "longstrider")
-        if spell_id in (PERCEPTION_SPELL, SENSE_SPELL):
+        if spell_id in (PERCEPTION_SPELL, SENSE_SPELL, ABILITY_SPELL):
             # Reuse the supported activity shape under a distinct fixture-only rule identity.
             if spell_id == PERCEPTION_SPELL:
                 name = "Fixture Keen Perception"
                 description = "Grants +2 to Perception checks for one minute."
                 change = PassiveEffectChange(key=PERCEPTION_BONUS, mode=2, value="2")
-            else:
+            elif spell_id == SENSE_SPELL:
                 name = "Fixture Extend Darkvision"
                 description = "Adds 10 feet to Darkvision for one minute."
                 change = PassiveEffectChange(key=DARKVISION, mode=2, value="10")
+            else:
+                name = "Fixture Quick Thinking"
+                description = "Adds 2 Intelligence for one minute."
+                change = PassiveEffectChange(key="system.abilities.int.value", mode=2, value="2")
             passive = spell.passive_effects[0].model_copy(
                 update={
                     "name": name,
@@ -443,6 +448,7 @@ def test_public_longstrider_cast_and_expiry(timed_spell_world, target_id):
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
         assert first_level_balance(sm, command) == 3
+
         assert sm.read_rng_context(sid, package, context=context) == old_rng
         cast_events = tuple(
             event
@@ -486,6 +492,161 @@ def test_public_longstrider_cast_and_expiry(timed_spell_world, target_id):
         assert sm.submit_command(command, package, context=context) == receipt
         assert sm.read_noncombat_snapshot(sid, package, context=context).effect_states == ()
         assert first_level_balance(sm, command) == 3
+
+
+def test_public_timed_ability_effect_reaches_snapshot_and_check(timed_spell_world):
+    """One bound timed modifier changes an NPC's effective Intelligence only until expiry."""
+    session = timed_spell_world(spell_id=ABILITY_SPELL)
+    sm, sid, package, context = session
+    check_context = replace(context, can_adjudicate_checks=True)
+    with sm:
+        before = sm.read_noncombat_snapshot(sid, package, context=context)
+        target_before = next(actor for actor in before.character_states if actor.entity_id == NPC)
+
+        def check_modifier(key):
+            """Return the modifier consumed by one committed public Intelligence check."""
+            check = check_command(
+                sm,
+                sid,
+                package,
+                check_context,
+                key,
+                actor_id=NPC,
+                skill=None,
+                ability="int",
+            )
+            receipt = sm.submit_command(check, package, context=check_context)
+            assert receipt.status == "committed", receipt
+            (event,) = (
+                event
+                for event in sm.read_events(sid, package, context=check_context)
+                if event.event_seq in receipt.event_seqs
+                and event.event_type == "rules.check_rolled"
+            )
+            return event.payload["engine_event"]["modifier"]
+
+        baseline_modifier = check_modifier("check.int.before")
+        command = cast_command(session, target_id=NPC, spell_id=ABILITY_SPELL)
+        cast = sm.submit_command(command, package, context=context)
+        assert cast.status == "committed", cast
+        active = sm.read_noncombat_snapshot(sid, package, context=context)
+        target = next(actor for actor in active.character_states if actor.entity_id == NPC)
+        assert target.intelligence == target_before.intelligence + 2
+        assert target.wisdom == target_before.wisdom
+        assert len(active.effect_states) == 1
+        assert sm._session_runtime.time.consumers["effects"].next_boundary(sid, package) == 60
+        assert check_modifier("check.int.active") == baseline_modifier + 1
+        assert submit(session, AdvanceSessionTime(60), "ability.expire").status == "committed"
+        expired = sm.read_noncombat_snapshot(sid, package, context=context)
+        assert expired.effect_states == ()
+        assert (
+            next(actor for actor in expired.character_states if actor.entity_id == NPC)
+            == target_before
+        )
+        assert check_modifier("check.int.expired") == baseline_modifier
+        assert sm.submit_command(command, package, context=context) == cast
+
+
+@pytest.mark.parametrize(
+    ("code", "field"),
+    [
+        ("str", "strength"),
+        ("dex", "dexterity"),
+        ("con", "constitution"),
+        ("int", "intelligence"),
+        ("wis", "wisdom"),
+        ("cha", "charisma"),
+    ],
+)
+def test_each_bound_ability_effect_reaches_public_snapshot(timed_spell_world, code, field):
+    """The same authorized timed path projects each independently named ability."""
+
+    def select_ability(spell):
+        """Bind one typed field variant before freezing the fixture ruleset."""
+        (passive,) = spell.passive_effects
+        (change,) = passive.changes
+        selected = change.model_copy(update={"key": f"system.abilities.{code}.value"})
+        return spell.model_copy(
+            update={"passive_effects": [passive.model_copy(update={"changes": [selected]})]}
+        )
+
+    session = timed_spell_world(spell_id=ABILITY_SPELL, configure_spell=select_ability)
+    sm, sid, package, context = session
+    with sm:
+        before = sm.read_noncombat_snapshot(sid, package, context=context)
+        baseline = next(actor for actor in before.character_states if actor.entity_id == NPC)
+        cast = sm.submit_command(
+            cast_command(session, target_id=NPC, spell_id=ABILITY_SPELL),
+            package,
+            context=context,
+        )
+        assert cast.status == "committed", cast
+        active = sm.read_noncombat_snapshot(sid, package, context=context)
+        target = next(actor for actor in active.character_states if actor.entity_id == NPC)
+        assert getattr(target, field) == getattr(baseline, field) + 2
+        assert all(
+            getattr(target, other) == getattr(baseline, other)
+            for other in (
+                "strength",
+                "dexterity",
+                "constitution",
+                "intelligence",
+                "wisdom",
+                "charisma",
+            )
+            if other != field
+        )
+
+
+def test_one_public_effect_applies_ability_and_ac_in_one_deadline(timed_spell_world):
+    """A single bound spell instance reaches two consumers and one elapsed clock."""
+
+    def add_armor_floor(spell):
+        """Add a reviewed AC floor to the fixture's typed ability modifier."""
+        (passive,) = spell.passive_effects
+        return spell.model_copy(
+            update={
+                "passive_effects": [
+                    passive.model_copy(
+                        update={
+                            "changes": [
+                                *passive.changes,
+                                PassiveEffectChange(
+                                    key="system.attributes.ac.min", mode=4, value="18"
+                                ),
+                            ],
+                        }
+                    )
+                ]
+            }
+        )
+
+    session = timed_spell_world(spell_id=ABILITY_SPELL, configure_spell=add_armor_floor)
+    sm, sid, package, context = session
+    with sm:
+        before = sm.read_noncombat_snapshot(sid, package, context=context)
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        actor_before = next(
+            actor for actor in before.character_states if actor.entity_id == actor_id
+        )
+        old_ac = sm.read_character_ac(sid, actor_id, package, context=context)
+        command = cast_command(session, spell_id=ABILITY_SPELL)
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
+        active = sm.read_noncombat_snapshot(sid, package, context=context)
+        assert len(active.effect_states) == 1
+        assert len(active.effect_states[0].changes) == 2
+        actor = next(actor for actor in active.character_states if actor.entity_id == actor_id)
+        assert actor.intelligence == actor_before.intelligence + 2
+        assert sm.read_character_ac(sid, actor_id, package, context=context).effective == 18
+        assert sm._session_runtime.time.consumers["effects"].next_boundary(sid, package) == 60
+        assert submit(session, AdvanceSessionTime(60), "multi.expire").status == "committed"
+        expired = sm.read_noncombat_snapshot(sid, package, context=context)
+        restored = next(actor for actor in expired.character_states if actor.entity_id == actor_id)
+        assert restored.intelligence == actor_before.intelligence
+        assert restored.wisdom == actor_before.wisdom
+        assert sm.read_character_ac(sid, actor_id, package, context=context) == old_ac
+        assert sm.submit_command(command, package, context=context) == receipt
 
 
 def test_public_timed_spell_modifies_only_perception_until_expiry(timed_spell_world):

@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from uuid import uuid4
 
 from dnd5e_engine.activities.passive_stats import CombatantSenses, interpret_passive_stats
+from dnd5e_engine.evaluation_ability_effects import project_ability_scores
 from dnd5e_engine.evaluation_casting import CastingState
 from dnd5e_engine.evaluation_charged_item import (
     exploration_charged_cast_profile,
@@ -19,6 +20,7 @@ from dnd5e_engine.evaluation_charged_item import (
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_resources import ResourceState
 from dnd5e_engine.evaluation_state import InventoryState, NonCombatSnapshot
+from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
 from dnd5e_engine.rules.effects import effective_effects
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data.schema.common import PassiveEffectChange
@@ -498,7 +500,10 @@ class CharacterFacts:
         """Persist one approved life delta in the narrow owner row without rewriting rules JSON."""
         self.store.require_write()
         if field == "temp_hp" and type(value) is int and 0 <= value <= 2**63 - 1:
-            assignments, params = "temp_hp=?", (value,)
+            assignments, params = (
+                "temp_hp=?,temp_hp_source=CASE WHEN ?=0 THEN NULL ELSE temp_hp_source END",
+                (value, value),
+            )
         elif field == "is_alive" and type(value) is bool:
             assignments, params = "is_alive=?", (int(value),)
         elif field == "last_damaged_by" and (value is None or type(value) is str):
@@ -546,6 +551,60 @@ class CharacterFacts:
         ):
             raise StateMachineError("invalid_mechanical_state", "Actor life component is missing")
         return row
+
+    def adopt_temp_hp_grant(self, sid, decision):
+        """Persist one RE-decided balance and exact active effect source atomically.
+
+        The caller first persists the admitted effect in this write candidate.
+        A missing choice has no decision to adopt. The guarded row and effect
+        identity prevent a stale or unrelated grant from changing the balance.
+        """
+        self.store.require_write()
+        if decision.status != "accepted" or decision.balance is None:
+            raise StateMachineError("invalid_rule_result", "Temporary HP choice is pending")
+        try:
+            expected = decide_temp_hp_grant(
+                TempHPGrantRequest(
+                    target_id=decision.target_id,
+                    effect_instance_id=decision.effect_instance_id,
+                    amount=decision.amount,
+                    expected_balance=decision.expected_balance,
+                    expected_source=decision.expected_source,
+                    choice=decision.choice,
+                )
+            )
+        except ValueError as exc:
+            raise StateMachineError("invalid_rule_result", "Temporary HP grant is invalid") from exc
+        if decision != expected or decision.source not in (
+            None,
+            decision.expected_source,
+            decision.effect_instance_id,
+        ):
+            raise StateMachineError("invalid_rule_result", "Temporary HP grant differs")
+        if (
+            self._conn.execute(
+                "SELECT 1 FROM ongoing_effects WHERE session_id=? AND target_id=? "
+                "AND effect_instance_id=?",
+                (sid, decision.target_id, decision.effect_instance_id),
+            ).fetchone()
+            is None
+        ):
+            raise StateMachineError("invalid_rule_result", "Temporary HP source is absent")
+        changed = self._conn.execute(
+            "UPDATE mechanical_life SET temp_hp=?,temp_hp_source=? "
+            "WHERE session_id=? AND actor_id=? "
+            "AND temp_hp=? AND temp_hp_source IS ?",
+            (
+                decision.balance,
+                decision.source,
+                sid,
+                decision.target_id,
+                decision.expected_balance,
+                decision.expected_source,
+            ),
+        )
+        if changed.rowcount != 1:
+            raise StateMachineError("version_conflict", "Temporary HP balance or source changed")
 
     def conditions(self, sid, actor_id):
         """Read ordered independent conditions for one actor from keyed current facts."""
@@ -851,7 +910,9 @@ class CharacterFacts:
             )
         self._insert_attributes(sid, actor)
         self._conn.execute(
-            "INSERT INTO mechanical_life VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO mechanical_life(session_id,actor_id,temp_hp,is_alive,"
+            "death_save_successes,death_save_failures,death_save_stable,last_damaged_by) "
+            "VALUES (?,?,?,?,?,?,?,?)",
             (
                 sid,
                 actor.entity_id,
@@ -1639,10 +1700,13 @@ class CharacterFacts:
                 "invalid_mechanical_state", "Stored binding facts are incomplete"
             ) from exc
 
-    def rule_components(self, sid, owner_ids, *, full_audit=False):
-        """Validate and return rule components for the requested owners."""
-        inventory, values = self._validated_rule_components(sid, owner_ids, full_audit=full_audit)
-        return {"inventory_state": inventory.model_dump(mode="json"), **values}
+    def rule_components(self, sid, owner_ids, *, full_audit=False, with_typed_effects=False):
+        """Validate components and optionally reuse the same parsed effect objects."""
+        inventory, values, effects = self._validated_rule_components(
+            sid, owner_ids, full_audit=full_audit
+        )
+        components = {"inventory_state": inventory.model_dump(mode="json"), **values}
+        return (components, effects) if with_typed_effects else components
 
     @scoped_read
     def _validated_rule_components(self, sid, owner_ids, *, full_audit=False):
@@ -1740,8 +1804,8 @@ class CharacterFacts:
                 if casting is not None
                 else None
             )
-            effects = self.store.memory.model_json(_EFFECTS, canonical_json(effects))
-            effects = [v.model_dump(mode="json") for v in effects]
+            typed_effects = self.store.memory.model_json(_EFFECTS, canonical_json(effects))
+            effects = [v.model_dump(mode="json") for v in typed_effects]
             references = {v["owner_id"] for v in inventory["entries"]}
             references |= {v["target_id"] for v in effects}
             if resources is not None:
@@ -1773,11 +1837,15 @@ class CharacterFacts:
                     "entries": tuple(e for e in typed_inventory.entries if e.owner_id in owner_ids)
                 }
             )
-            return typed_inventory, {
-                "resource_state": resources,
-                "casting_state": casting,
-                "effect_states": [v for v in effects if v["target_id"] in owner_ids],
-            }
+            return (
+                typed_inventory,
+                {
+                    "resource_state": resources,
+                    "casting_state": casting,
+                    "effect_states": [v for v in effects if v["target_id"] in owner_ids],
+                },
+                tuple(effect for effect in typed_effects if effect.target_id in owner_ids),
+            )
         except (ValueError, KeyError, TypeError) as exc:
             raise StateMachineError(
                 "invalid_mechanical_state", "Stored component closure is incomplete"
@@ -1802,7 +1870,7 @@ class CharacterFacts:
     @instance_read("actor", None, "inventory", maintained="inventory")
     def inventory_model(self, sid, actor_id):
         """Validated owner projection; source relationships remain World facts."""
-        inventory, _ = self._validated_rule_components(sid, {actor_id}, full_audit=False)
+        inventory, _, _ = self._validated_rule_components(sid, {actor_id}, full_audit=False)
         return inventory
 
     @staticmethod
@@ -1886,6 +1954,7 @@ class CharacterFacts:
         carried_slugs=None,
         include_resources=True,
         include_proficiencies=True,
+        effect_states=None,
     ):
         """Combine core facts with detached current or fixed equipment values.
 
@@ -1910,6 +1979,25 @@ class CharacterFacts:
         life = self.life(sid, actor_id)
         data = parse(actor["state_json"])
         data.update(self.attributes(sid, actor_id, include_proficiencies=include_proficiencies))
+        effects = (
+            self.store.memory.model_json(
+                _EFFECTS, canonical_json(self.effects.for_targets(sid, (actor_id,)))
+            )
+            if effect_states is None
+            else (effect for effect in effect_states if effect.target_id == actor_id)
+        )
+        effects = tuple(effects)
+        if any(
+            change.key.startswith("system.abilities.")
+            for effect in effects
+            for change in effect.changes
+        ):
+            try:
+                data.update(project_ability_scores(data, effects, actor_id))
+            except ValueError as exc:
+                raise StateMachineError(
+                    "invalid_mechanical_state", "Actor ability effect is invalid"
+                ) from exc
         data.update(
             temp_hp=life["temp_hp"],
             is_alive=bool(life["is_alive"]),
@@ -2100,8 +2188,8 @@ class CharacterFacts:
         )
 
     @scoped_read
-    def rule_actors(self, sid, owner_ids=None):
-        """Return mechanical actors for the requested owners in stable order."""
+    def rule_actors(self, sid, owner_ids=None, *, effect_states=None):
+        """Return requested actors, reusing the caller's fixed effect inputs when supplied."""
         if owner_ids is None:
             owner_ids = tuple(
                 row[0]
@@ -2112,10 +2200,10 @@ class CharacterFacts:
         return {
             owner: data
             for owner in sorted(owner_ids)
-            if (data := self._rule_actor(sid, owner)) is not None
+            if (data := self._rule_actor(sid, owner, effect_states=effect_states)) is not None
         }
 
-    def combat_rule_actors(self, sid, owner_ids, inventory_entries):
+    def combat_rule_actors(self, sid, owner_ids, inventory_entries, *, effect_states=None):
         """Build combat actors from the validated component inventory.
 
         The bundle belongs to the caller's fixed read scope. Equipment fields carry
@@ -2128,7 +2216,12 @@ class CharacterFacts:
         actors = {
             owner: data
             for owner in sorted(owner_ids)
-            if (data := self._rule_actor(sid, owner, carried_slugs=tuple(slugs[owner]))) is not None
+            if (
+                data := self._rule_actor(
+                    sid, owner, carried_slugs=tuple(slugs[owner]), effect_states=effect_states
+                )
+            )
+            is not None
         }
         return actors
 

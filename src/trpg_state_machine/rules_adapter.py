@@ -2654,7 +2654,10 @@ class RulesAdapter:
                 )
             )
         owners = set(actor_ids)
-        actors = self.characters.rule_actors(sid, owners)
+        components, typed_effects = self.characters.rule_components(
+            sid, owners, with_typed_effects=True
+        )
+        actors = self.characters.rule_actors(sid, owners, effect_states=typed_effects)
         scene_data = self.facts.mechanical_scene(sid, row["current_scene_id"])
         if scene_data is not None and package is not None:
             projected, unknown, _ = self.world.objects.lights.current_project(
@@ -2674,7 +2677,7 @@ class RulesAdapter:
                         "session_id": sid,
                         "world_version": row["world_version"],
                         "character_states": [actors[a] for a in actor_ids],
-                        **self.characters.rule_components(sid, owners),
+                        **components,
                         "combat_setup": None,
                         "scene_state": scene_data,
                     }
@@ -2794,7 +2797,9 @@ class RulesAdapter:
                         },
                     }
         try:
-            components = self.characters.rule_components(sid, roster)
+            components, typed_effects = self.characters.rule_components(
+                sid, roster, with_typed_effects=True
+            )
             if self.loader.spell_turn_clock_ids:
                 exact_effects = {
                     effect_reference(
@@ -2815,7 +2820,10 @@ class RulesAdapter:
                 if clocks:
                     components["duration_clocks"] = clocks
             actors = self.characters.combat_rule_actors(
-                sid, roster, components["inventory_state"]["entries"]
+                sid,
+                roster,
+                components["inventory_state"]["entries"],
+                effect_states=typed_effects,
             )
             if dynamic and not state["ended"]:
                 # Active rules can only resolve participant references. The owning
