@@ -1699,13 +1699,10 @@ class CharacterFacts:
                 "invalid_mechanical_state", "Stored binding facts are incomplete"
             ) from exc
 
-    def rule_components(self, sid, owner_ids, *, full_audit=False, with_typed_effects=False):
-        """Validate components and optionally reuse the same parsed effect objects."""
-        inventory, values, effects = self._validated_rule_components(
-            sid, owner_ids, full_audit=full_audit
-        )
-        components = {"inventory_state": inventory.model_dump(mode="json"), **values}
-        return (components, effects) if with_typed_effects else components
+    def rule_components(self, sid, owner_ids, *, full_audit=False):
+        """Validate and return the requested owners' serialized rule components."""
+        inventory, values = self._validated_rule_components(sid, owner_ids, full_audit=full_audit)
+        return {"inventory_state": inventory.model_dump(mode="json"), **values}
 
     @scoped_read
     def _validated_rule_components(self, sid, owner_ids, *, full_audit=False):
@@ -1836,15 +1833,11 @@ class CharacterFacts:
                     "entries": tuple(e for e in typed_inventory.entries if e.owner_id in owner_ids)
                 }
             )
-            return (
-                typed_inventory,
-                {
-                    "resource_state": resources,
-                    "casting_state": casting,
-                    "effect_states": [v for v in effects if v["target_id"] in owner_ids],
-                },
-                tuple(effect for effect in typed_effects if effect.target_id in owner_ids),
-            )
+            return typed_inventory, {
+                "resource_state": resources,
+                "casting_state": casting,
+                "effect_states": [v for v in effects if v["target_id"] in owner_ids],
+            }
         except (ValueError, KeyError, TypeError) as exc:
             raise StateMachineError(
                 "invalid_mechanical_state", "Stored component closure is incomplete"
@@ -1869,7 +1862,7 @@ class CharacterFacts:
     @instance_read("actor", None, "inventory", maintained="inventory")
     def inventory_model(self, sid, actor_id):
         """Validated owner projection; source relationships remain World facts."""
-        inventory, _, _ = self._validated_rule_components(sid, {actor_id}, full_audit=False)
+        inventory, _ = self._validated_rule_components(sid, {actor_id}, full_audit=False)
         return inventory
 
     @staticmethod
