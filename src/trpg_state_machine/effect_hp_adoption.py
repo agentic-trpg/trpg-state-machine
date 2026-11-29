@@ -13,6 +13,7 @@ from dnd5e_engine.evaluation_aid import (
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_state import ConditionRecord, LifecycleRecord
 
+from .combat_movement import refresh_world_walk_modifier
 from .errors import StateMachineError
 from .package import canonical_json
 
@@ -210,6 +211,7 @@ def apply_confirmed_effect_end(
                 expected_concentration_id=expected_concentration_id,
                 expected_chain_ordinal=expected_chain_ordinal,
             )
+            refresh_world_walk_modifier(world, sid, expected)
             if clears_temp_hp_on_end:
                 world.characters.end_effect_temp_hp(
                     sid,

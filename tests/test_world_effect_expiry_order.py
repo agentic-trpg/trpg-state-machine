@@ -88,7 +88,7 @@ def test_world_expiry_preserves_actor_effect_list_order_after_rollback_and_reope
         assert all(event.event_seq in receipt.event_seqs for event in expiries)
         assert [event.payload["boundary_tick"] for event in expiries] == [3600, 3601, 3601, 3601]
         assert [tuple(event.payload["identity"]) for event in expiries] == [
-            (effect.target_id, effect.id, effect.origin)
+            (effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
             for effect in (earlier, other, first, second)
         ]
 
@@ -112,7 +112,12 @@ def test_world_expiry_selection_ignores_unrelated_future_and_untimed_effects(tim
                 for index in range(unrelated_count):
                     sm._characters.effects.add_effect(
                         sid,
-                        {**unrelated, "target_id": NPC, "origin": f"unrelated.{index}"},
+                        {
+                            **unrelated,
+                            "target_id": NPC,
+                            "origin": f"unrelated.{index}",
+                            "effect_instance_id": f"unrelated.instance.{index}",
+                        },
                         expires_tick=7200 if index % 2 else None,
                     )
 

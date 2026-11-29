@@ -11,10 +11,11 @@ from dnd5e_engine.evaluation_state import LifecycleRecord
 from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 from dnd_support import create, initialize, loader, make_package
+from test_hold_effect_candidate import pass_command
 from test_ongoing_effect_storage import _clock, _effect
 from test_real_saves import setup_save
 from test_session_time_coordination import submit
-from test_timed_spell_cast import ABILITY_SPELL, cast_command
+from test_timed_spell_cast import ABILITY_SPELL, cast_command, move_command
 from test_tremor_world import surface_data
 from world_support import setup as setup_world
 
@@ -206,6 +207,54 @@ def test_expired_unselected_instance_cannot_return_on_selected_end(timed_spell_w
         assert snapshot.effect_states == ()
         target = next(a for a in snapshot.character_states if a.entity_id == actor)
         assert current_speeds(target.base_speed, target.movement_modes, (), actor).walk == base
+
+
+def test_confirmed_walk_end_keeps_spent_distance_and_refreshes_budget(timed_spell_world):
+    """Removing the live Longstrider source updates only the unspent walk budget."""
+    session = timed_spell_world(walking=True)
+    sm, sid, package, context = session
+    with sm:
+        cast = sm.submit_command(cast_command(session), package, context=context)
+        assert cast.status == "committed", cast.error_code
+        assert (
+            submit(session, AdvanceSessionTime(3594), "end.walk.last-round").status == "committed"
+        )
+        assert initialize(sm, sid, package, context).status == "committed"
+        start = sm.read_combat_snapshot(sid, package, context=context)
+        assert (
+            sm.submit_command(
+                pass_command(sid, start, "end.walk.npc-pass"), package, context=context
+            ).status
+            == "committed"
+        )
+        actor_id = sm.read_session(sid, package, context=context).pc_actor_id
+        moved = sm.submit_command(
+            move_command(session, "2,0", "end.walk.spend-ten"), package, context=context
+        )
+        assert moved.status == "committed", moved.error_code
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        (effect,) = before.effect_states
+        assert (
+            sm._characters.effects.combat_duration_clocks(sid, before.combat_state.combat_id) == ()
+        )
+        ledger = before.combat_state.movement_ledgers[actor_id]
+        assert (ledger.spent_ft, ledger.distance_ft) == (10, 10)
+        with sm._store.transaction(write=True):
+            apply_confirmed_effect_end(
+                sm._world,
+                sid,
+                expected=effect,
+                expected_expires_tick=3600,
+                reason="confirmed",
+                clears_temp_hp_on_end=False,
+                package=package,
+                command_id="end.walk.confirmed",
+            )
+        after = sm.read_combat_snapshot(sid, package, context=context)
+        actor = next(a for a in after.character_states if a.entity_id == actor_id)
+        budget = after.combat_state.movement_ledgers[actor_id]
+        assert after.effect_states == ()
+        assert (budget.spent_ft, budget.distance_ft, actor.movement_remaining) == (10, 10, 20)
 
 
 def test_confirmed_aid_end_selects_remaining_bonus_after_period_damage(timed_spell_world):
