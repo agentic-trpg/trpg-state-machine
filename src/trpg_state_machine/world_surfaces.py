@@ -157,14 +157,18 @@ def _sense_profiles(handler, sid, actor_id, effective_range):
     and uses are not granted here. Other sources retain the same pinned RE
     passive-sense interpreter after this exact effect is excluded.
     """
-    row = handler.store.connection.execute(
-        "SELECT payload_json FROM ongoing_effects WHERE session_id=? AND target_id=? "
-        "AND effect_id=? AND origin=?",
+    rows = handler.store.connection.execute(
+        "SELECT effect_instance_id,payload_json FROM ongoing_effects "
+        "WHERE session_id=? AND target_id=? "
+        "AND effect_id=? AND origin=? LIMIT 2",
         (sid, actor_id, _STONECUNNING_EFFECT, _STONECUNNING_ORIGIN),
-    ).fetchone()
+    ).fetchall()
+    if len(rows) > 1:
+        raise StateMachineError("invalid_effect", "Stonecunning source is ambiguous")
+    row = rows[0] if rows else None
     active = False
     if row is not None:
-        effect = json.loads(row[0])
+        effect = json.loads(row["payload_json"])
         active = not effect["disabled"] and any(
             change["key"] == "system.attributes.senses.tremorsense"
             and str(change["value"]) == "60"
@@ -173,7 +177,9 @@ def _sense_profiles(handler, sid, actor_id, effective_range):
         )
     generic = (
         handler.characters.senses_excluding_effect(
-            sid, actor_id, (actor_id, _STONECUNNING_EFFECT, _STONECUNNING_ORIGIN)
+            sid,
+            actor_id,
+            (actor_id, _STONECUNNING_EFFECT, _STONECUNNING_ORIGIN, row["effect_instance_id"]),
         ).tremorsense
         if active
         else effective_range

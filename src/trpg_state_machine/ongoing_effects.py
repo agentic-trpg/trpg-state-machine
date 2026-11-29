@@ -790,14 +790,68 @@ class OngoingEffects:
         key = self._effect_key(
             sid, effect_reference(target_id, effect_id, origin, effect_instance_id)
         )
+        self._delete_instance(sid, key[3])
+
+    def _delete_instance(self, sid, instance_id):
+        """Delete one already checked row and release only its now-empty group."""
         deleted = self._conn.execute(
             "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
             "RETURNING concentration_id",
-            (sid, key[3]),
+            (sid, instance_id),
         ).fetchone()
         if deleted is None:
             raise StateMachineError("invalid_effect", "Target effect is missing")
         self._remove_empty_concentration(sid, deleted[0])
+
+    def remove_confirmed_effect(
+        self,
+        sid,
+        expected: EffectState,
+        *,
+        expected_expires_tick: int | None,
+        expected_combat_clock: tuple[str, StoredCombatDuration] | None = None,
+    ):
+        """Remove one exact instance after checking its payload and current clock.
+
+        The caller owns the write candidate and any rule consequences. Both
+        world and combat countdowns live on this same row, so deleting it also
+        withdraws its field contribution and deadline without a second owner.
+        """
+        self.store.require_write()
+        identity = effect_identity(expected)
+        if len(identity) != 4:
+            raise StateMachineError("invalid_effect", "Exact effect instance ID is required")
+        row = self._find_effect(sid, identity)
+        if row is None:
+            raise StateMachineError("version_conflict", "Effect pre-value changed")
+        expected_wire = expected.model_dump(mode="json")
+        if not row["identity_projected"]:
+            expected_wire.pop("effect_instance_id", None)
+        if self.effect_wire(row) != expected_wire:
+            raise StateMachineError("version_conflict", "Effect pre-value changed")
+        if row["expires_tick"] != expected_expires_tick:
+            raise StateMachineError("version_conflict", "Effect deadline changed")
+        if expected_combat_clock is None:
+            if row["duration_combat_id"] is not None:
+                raise StateMachineError("version_conflict", "Effect combat clock changed")
+        else:
+            combat_id, clock = expected_combat_clock
+            if (
+                clock.identity != identity
+                or row["duration_combat_id"] != combat_id
+                or tuple(
+                    row[field]
+                    for field in (
+                        "duration_anchor_id",
+                        "duration_phase",
+                        "duration_rounds",
+                        "duration_last_turn_serial",
+                    )
+                )
+                != _combat_duration_values(clock)
+            ):
+                raise StateMachineError("version_conflict", "Effect combat clock changed")
+        self._delete_instance(sid, identity[3])
 
     def _remove_empty_concentration(self, sid, group_id):
         """Delete the exact group only after its last actor member is removed."""

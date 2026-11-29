@@ -20,7 +20,12 @@ from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.evaluation_resources import ResourceState
 from dnd5e_engine.evaluation_state import InventoryState, NonCombatSnapshot
-from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
+from dnd5e_engine.evaluation_temp_hp import (
+    TempHPEndRequest,
+    TempHPGrantRequest,
+    decide_temp_hp_end,
+    decide_temp_hp_grant,
+)
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 from pydantic import TypeAdapter
@@ -605,6 +610,46 @@ class CharacterFacts:
         if changed.rowcount != 1:
             raise StateMachineError("version_conflict", "Temporary HP balance or source changed")
 
+    def end_effect_temp_hp(self, sid, actor_id, instance_id, *, clears_on_end):
+        """Adopt the bound rule's exact-source temporary HP end decision."""
+        self.store.require_write()
+        life = self.life(sid, actor_id)
+        if life is None:
+            raise StateMachineError("invalid_mechanical_state", "Actor life component is missing")
+        try:
+            decision = decide_temp_hp_end(
+                TempHPEndRequest(
+                    effect_instance_id=instance_id,
+                    expected_balance=life["temp_hp"],
+                    expected_source=life["temp_hp_source"],
+                    clears_on_end=clears_on_end,
+                )
+            )
+        except ValueError as exc:
+            raise StateMachineError(
+                "invalid_mechanical_state", "Temporary HP source is invalid"
+            ) from exc
+        if (decision.balance, decision.source) == (
+            decision.expected_balance,
+            decision.expected_source,
+        ):
+            return decision
+        changed = self._conn.execute(
+            "UPDATE mechanical_life SET temp_hp=?,temp_hp_source=? "
+            "WHERE session_id=? AND actor_id=? AND temp_hp=? AND temp_hp_source IS ?",
+            (
+                decision.balance,
+                decision.source,
+                sid,
+                actor_id,
+                decision.expected_balance,
+                decision.expected_source,
+            ),
+        ).rowcount
+        if changed != 1:
+            raise StateMachineError("version_conflict", "Temporary HP balance or source changed")
+        return decision
+
     def conditions(self, sid, actor_id):
         """Read ordered independent conditions for one actor from keyed current facts."""
         rows = self._conn.execute(
@@ -1052,12 +1097,23 @@ class CharacterFacts:
                 raise StateMachineError("invalid_mechanical_state", "Actor attributes are missing")
             return CombatantSenses()
         base = {field: row[field] for field in self.SENSE_FIELDS}
-        states = self.effects.for_targets(sid, (actor_id,))
-        if excluded is not None:
+        if excluded is None:
+            states = self.effects.for_targets(sid, (actor_id,))
+        else:
+            if len(excluded) != 4:
+                raise StateMachineError("invalid_effect", "Exact sense source is required")
             states = [
-                state
-                for state in states
-                if (state["target_id"], state["id"], state["origin"]) != excluded
+                self.effects.effect_wire(row)
+                for row in sorted(
+                    self.effects._target_rows(sid, actor_id), key=lambda item: item["ordinal"]
+                )
+                if (
+                    row["target_id"],
+                    row["effect_id"],
+                    row["origin"],
+                    row["effect_instance_id"],
+                )
+                != excluded
             ]
         if not states:
             return CombatantSenses(**base)
