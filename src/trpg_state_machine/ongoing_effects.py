@@ -810,6 +810,10 @@ class OngoingEffects:
         *,
         expected_expires_tick: int | None,
         expected_combat_clock: tuple[str, StoredCombatDuration] | None = None,
+        expected_conditions: tuple[str, ...] | None = None,
+        expected_lifecycle: LifecycleRecord | None = None,
+        expected_concentration_id: str | None = None,
+        expected_chain_ordinal: int | None = None,
     ):
         """Remove one exact instance after checking its payload and current clock.
 
@@ -829,6 +833,29 @@ class OngoingEffects:
             expected_wire.pop("effect_instance_id", None)
         if self.effect_wire(row) != expected_wire:
             raise StateMachineError("version_conflict", "Effect pre-value changed")
+        conditions = (
+            tuple(self.store.memory.json(row["conditions_json"]))
+            if row["conditions_json"] is not None
+            else None
+        )
+        lifecycle = (
+            self.store.memory.json(row["lifecycle_json"])
+            if row["lifecycle_json"] is not None
+            else None
+        )
+        expected_state = (
+            expected_lifecycle.model_dump(mode="json")["state"]
+            if expected_lifecycle is not None
+            else None
+        )
+        if (
+            conditions != expected_conditions
+            or lifecycle != expected_state
+            or (expected_lifecycle is not None and expected_lifecycle.identity != identity)
+            or row["concentration_id"] != expected_concentration_id
+            or row["chain_ordinal"] != expected_chain_ordinal
+        ):
+            raise StateMachineError("version_conflict", "Effect associations changed")
         if row["expires_tick"] != expected_expires_tick:
             raise StateMachineError("version_conflict", "Effect deadline changed")
         if expected_combat_clock is None:

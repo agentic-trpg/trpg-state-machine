@@ -7,10 +7,11 @@ from dnd5e_engine.evaluation_ability_effects import ABILITY_KEYS, project_abilit
 from dnd5e_engine.evaluation_aid import PairedHPTransition
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_field_movement import current_speeds
+from dnd5e_engine.evaluation_state import LifecycleRecord
 from dnd5e_engine.evaluation_temp_hp import TempHPGrantRequest, decide_temp_hp_grant
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 from dnd_support import create, initialize, loader, make_package
-from test_ongoing_effect_storage import _effect
+from test_ongoing_effect_storage import _clock, _effect
 from test_real_saves import setup_save
 from test_session_time_coordination import submit
 from test_timed_spell_cast import ABILITY_SPELL, cast_command
@@ -537,6 +538,112 @@ def test_stonecunning_exclusion_rejects_ambiguous_same_metadata(tmp_path, contex
                 sm._characters.effects.add_effect(sid, effect)
         with pytest.raises(StateMachineError, match="Stonecunning source is ambiguous"):
             sm.get_spatial_view(sid, actor, package, context=context)
+
+
+def test_confirmed_end_guards_links_and_keeps_concentration_sibling(
+    tmp_path, package_data, context
+):
+    """Lineage pre-values are required and an unrelated member keeps its group."""
+    sm, sid, package = setup_save(tmp_path, package_data, context)
+    with sm:
+        actors = sm.read_noncombat_snapshot(sid, package, context=context).character_states
+        caster = sm.read_session(sid, package, context=context).pc_actor_id
+        other = next(actor.entity_id for actor in actors if actor.entity_id != caster)
+        first = {
+            **_effect(caster, "effect.group", status="restrained"),
+            "effect_instance_id": "group.1",
+        }
+        second = {
+            **_effect(other, "effect.group", status="restrained"),
+            "effect_instance_id": "group.2",
+        }
+        with sm._store.transaction(write=True):
+            sm._characters.effects.create_concentration(
+                sid,
+                "concentration.1",
+                caster,
+                "effect.group",
+                0,
+                (
+                    {"effect": first, "conditions": ["restrained"]},
+                    {"effect": second, "conditions": ["restrained"]},
+                ),
+            )
+            expected = EffectState.model_validate_json(json.dumps(first))
+            with pytest.raises(StateMachineError, match="associations"):
+                _end(sm, sid, package, expected, tick=None)
+            apply_confirmed_effect_end(
+                sm._world,
+                sid,
+                expected=expected,
+                expected_expires_tick=None,
+                reason="confirmed",
+                clears_temp_hp_on_end=False,
+                package=package,
+                command_id="end.group.first",
+                expected_conditions=("restrained",),
+                expected_concentration_id="concentration.1",
+                expected_chain_ordinal=0,
+            )
+            assert sm._characters.effects.concentration_group(sid, caster) is not None
+            assert len(sm._characters.effects.for_targets(sid, (other,))) == 1
+            apply_confirmed_effect_end(
+                sm._world,
+                sid,
+                expected=EffectState.model_validate_json(json.dumps(second)),
+                expected_expires_tick=None,
+                reason="confirmed",
+                clears_temp_hp_on_end=False,
+                package=package,
+                command_id="end.group.second",
+                expected_conditions=("restrained",),
+                expected_concentration_id="concentration.1",
+                expected_chain_ordinal=1,
+            )
+        assert sm._characters.effects.concentration_group(sid, caster) is None
+
+
+def test_confirmed_end_guards_current_lifecycle_record(tmp_path, package_data, context):
+    """A lifecycle row cannot be deleted as though it had no active clock."""
+    sm, sid, package = setup_save(tmp_path, package_data, context)
+    with sm:
+        actor = sm.read_session(sid, package, context=context).pc_actor_id
+        effect = {
+            **_effect(actor, "effect.lifecycle", status=""),
+            "effect_instance_id": "lifecycle.1",
+            "statuses": [],
+        }
+        clock_data = _clock(actor, "effect.lifecycle")
+        clock = LifecycleRecord.model_validate_json(
+            json.dumps(
+                {
+                    "identity": [actor, "effect.lifecycle", "test", "lifecycle.1"],
+                    "state": clock_data,
+                }
+            )
+        )
+        with sm._store.transaction(write=True):
+            sm._characters.effects.add_effect(sid, effect, lifecycle=clock_data)
+            with pytest.raises(StateMachineError, match="associations"):
+                _end(
+                    sm,
+                    sid,
+                    package,
+                    EffectState.model_validate_json(json.dumps(effect)),
+                    tick=None,
+                )
+            apply_confirmed_effect_end(
+                sm._world,
+                sid,
+                expected=EffectState.model_validate_json(json.dumps(effect)),
+                expected_expires_tick=None,
+                reason="confirmed",
+                clears_temp_hp_on_end=False,
+                package=package,
+                command_id="end.lifecycle",
+                expected_lifecycle=clock,
+            )
+        assert sm._characters.effects.for_targets(sid, (actor,)) == []
 
 
 @pytest.mark.parametrize("unrelated", [0, 64])

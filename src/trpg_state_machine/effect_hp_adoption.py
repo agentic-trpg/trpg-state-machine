@@ -11,7 +11,7 @@ from dnd5e_engine.evaluation_aid import (
     validate_max_only_hp_transition,
 )
 from dnd5e_engine.evaluation_effects import EffectState
-from dnd5e_engine.evaluation_state import ConditionRecord
+from dnd5e_engine.evaluation_state import ConditionRecord, LifecycleRecord
 
 from .errors import StateMachineError
 from .package import canonical_json
@@ -169,6 +169,10 @@ def apply_confirmed_effect_end(
     command_id: str,
     expected_combat_clock=None,
     approved_hp_transition: PairedHPTransition | None = None,
+    expected_conditions: tuple[str, ...] | None = None,
+    expected_lifecycle: LifecycleRecord | None = None,
+    expected_concentration_id: str | None = None,
+    expected_chain_ordinal: int | None = None,
 ):
     """End one confirmed instance and adopt its HP consequences in one savepoint.
 
@@ -201,6 +205,10 @@ def apply_confirmed_effect_end(
                 expected,
                 expected_expires_tick=expected_expires_tick,
                 expected_combat_clock=expected_combat_clock,
+                expected_conditions=expected_conditions,
+                expected_lifecycle=expected_lifecycle,
+                expected_concentration_id=expected_concentration_id,
+                expected_chain_ordinal=expected_chain_ordinal,
             )
             if clears_temp_hp_on_end:
                 world.characters.end_effect_temp_hp(
