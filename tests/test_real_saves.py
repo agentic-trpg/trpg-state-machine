@@ -181,7 +181,39 @@ def test_paralyzed_dex_auto_failure_consumes_no_rng(tmp_path, package_data, cont
         roll = sm.get_command_rolls(sid, command.command_id, package, context=gm)["rolls"][0]
         assert roll["roll_detail"]["status"] == "automatic_failure"
         assert roll["natural"] is None and roll["succeeded"] is False
+        assert roll["advantage_sources"] == roll["disadvantage_sources"] == []
+        assert "sources" not in roll
         assert sm.read_rng_context(sid, package, context=gm).state == before.state
+
+
+@pytest.mark.parametrize("field", ("advantage_sources", "disadvantage_sources"))
+def test_automatic_save_failure_cannot_adopt_roll_sources(
+    tmp_path, package_data, context, monkeypatch, field
+):
+    gm = replace(context, can_adjudicate_checks=True)
+    sm, sid, package = setup_save(tmp_path, package_data, context, condition="paralyzed")
+    with sm:
+        command = save_command(sm, sid, package, gm)
+        before = sm.read_rng_context(sid, package, context=gm)
+        events_before = sm.read_events(sid, package, context=gm)
+        real = sm._rules._evaluate_dnd
+
+        async def forge_sources(request):
+            result = await real(request)
+            (save,) = result.proposed_events
+            assert save.roll_detail.status == "automatic_failure"
+            save = save.model_copy(update={field: ["flag"]})
+            return result.model_copy(update={"proposed_events": (save,)})
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sm._rules, "_evaluate_dnd", forge_sources)
+            with pytest.raises(StateMachineError) as failure:
+                sm.submit_command(command, package, context=gm)
+        assert failure.value.code == "invalid_rule_result"
+        assert sm.get_command_receipt(sid, command.command_id, package, context=gm) is None
+        assert sm.read_events(sid, package, context=gm) == events_before
+        assert sm.read_rng_context(sid, package, context=gm) == before
+        assert sm.submit_command(command, package, context=gm).status == "committed"
 
 
 def test_restrained_dex_and_wis_use_distinct_rule_modifiers(tmp_path, package_data, context):

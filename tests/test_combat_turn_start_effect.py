@@ -266,6 +266,9 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
         assert sm._read_event(sid, public_roll["event_seq"]).payload["engine_event"] == roll
         assert (public_roll["natural"], public_roll["roll_total"]) == (face, face)
         assert public_roll["dice_expression"] == "1d20"
+        assert public_roll["advantage_sources"] == roll["advantage_sources"] == []
+        assert public_roll["disadvantage_sources"] == roll["disadvantage_sources"] == []
+        assert "sources" not in roll and "sources" not in public_roll
         assert public_roll["roll_detail"]["d20"] == {
             "faces": [face],
             "kept_index": 0,
@@ -300,7 +303,7 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
             "UPDATE events SET payload_json=json_remove(payload_json, "
             "'$.engine_event.advantage', '$.engine_event.natural', "
             "'$.engine_event.modifier', '$.engine_event.dice_expression', "
-            "'$.engine_event.sources', '$.engine_event.advantage_sources', "
+            "'$.engine_event.advantage_sources', "
             "'$.engine_event.disadvantage_sources', '$.engine_event.roll_detail') "
             "WHERE session_id=? AND event_seq=?",
             (sid, public_roll["event_seq"]),
@@ -314,7 +317,6 @@ def test_zero_hp_at_entry_rolls_death_save_without_competing_start_effect(
             "natural",
             "modifier",
             "dice_expression",
-            "sources",
             "advantage_sources",
             "disadvantage_sources",
         ):

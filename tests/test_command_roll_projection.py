@@ -151,13 +151,10 @@ def test_pick_lock_tool_and_skill_advantage_survives_reopen_and_replay(tmp_path,
         assert event.event_type == "rules.check_rolled"
         assert roll["roll_detail"] == event.payload["engine_event"]["roll_detail"]
         engine = event.payload["engine_event"]
-        assert (roll["type"], roll["advantage"], roll["sources"]) == (
-            "check_rolled",
-            "advantage",
-            ["flag"],
-        )
-        assert engine["advantage_sources"] == ["flag"]
-        assert engine["disadvantage_sources"] == []
+        assert (roll["type"], roll["advantage"]) == ("check_rolled", "advantage")
+        assert roll["advantage_sources"] == engine["advantage_sources"] == ["flag"]
+        assert roll["disadvantage_sources"] == engine["disadvantage_sources"] == []
+        assert "sources" not in engine and "sources" not in roll
         expected = before.state.restore()
         faces = [expected.randint(1, 20) for _ in range(2)]
         assert faces[0] != faces[1]

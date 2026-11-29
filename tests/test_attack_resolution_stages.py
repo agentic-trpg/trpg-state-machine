@@ -191,7 +191,10 @@ def test_failed_sanctuary_save_forgo_keeps_one_rng_and_receipt(tmp_path, context
         assert sm.read_rng_context(sid, package, context=context) == rng_before
         assert sm.submit_command(attack, package, context=context) == pending
         pending_rolls = sm.get_command_rolls(sid, attack.command_id, package, context=context)
-        assert [roll["type"] for roll in pending_rolls["rolls"]] == ["save_rolled"]
+        (pending_roll,) = pending_rolls["rolls"]
+        assert pending_roll["type"] == "save_rolled"
+        assert pending_roll["advantage_sources"] == pending_roll["disadvantage_sources"] == []
+        assert "sources" not in pending_roll
         answer = TypedCommand(
             sid,
             "warded.forgo",
@@ -204,7 +207,7 @@ def test_failed_sanctuary_save_forgo_keeps_one_rng_and_receipt(tmp_path, context
         assert receipt.status == "committed", receipt
         committed_rolls = sm.get_command_rolls(sid, attack.command_id, package, context=context)
         assert committed_rolls["rolls"] == [
-            {**pending_rolls["rolls"][0], "event_seq": committed_rolls["rolls"][0]["event_seq"]}
+            {**pending_roll, "event_seq": committed_rolls["rolls"][0]["event_seq"]}
         ]
         assert sm.submit_command(answer, package, context=context) == receipt
         assert sm.read_rng_context(sid, package, context=context) != rng_before

@@ -71,7 +71,6 @@ def test_public_dodge_save_reason_expires_after_target_turn(tmp_path, context):
         (roll,) = sm.get_command_rolls(sid, cast.command_id, package, context=context)["rolls"]
         assert roll["advantage"] == "advantage"
         assert roll["advantage_sources"] == ["dodge"]
-        assert roll["sources"] == ["condition:target"]
         assert roll["disadvantage_sources"] == []
         assert roll["natural"] is not None
         assert sm.submit_command(cast, package, context=context).status == "committed"

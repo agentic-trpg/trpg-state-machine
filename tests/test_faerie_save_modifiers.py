@@ -334,13 +334,10 @@ def test_public_faerie_saves_use_each_targets_spell_and_conserve_order(timed_spe
             (OTHER_ENEMY, "dex", 13),
             (NPC, "dex", 13),
         ]
-        assert (a["natural"], a["roll_total"], a["succeeded"], a["sources"]) == (9, 13, True, [])
-        assert (b["natural"], b["roll_total"], b["succeeded"], b["sources"]) == (
-            14,
-            11,
-            False,
-            ["condition:target"],
-        )
+        assert (a["natural"], a["roll_total"], a["succeeded"]) == (9, 13, True)
+        assert (b["natural"], b["roll_total"], b["succeeded"]) == (14, 11, False)
+        assert a["advantage_sources"] == a["disadvantage_sources"] == b["advantage_sources"] == []
+        assert b["disadvantage_sources"] == ["target:Restrained"]
         assert (a["advantage"], b["advantage"]) == ("normal", "disadvantage")
         assert a["roll_detail"]["d20"] == {"faces": [9], "kept_index": 0, "origin": "rng"}
         assert b["roll_detail"]["d20"] == {"faces": [18, 14], "kept_index": 1, "origin": "rng"}
@@ -415,11 +412,7 @@ def test_faerie_magic_resistance_requires_bound_trait(timed_spell_world, bind_tr
 
         assert receipt.status == "committed", receipt
         (event,) = _saves(session, command)
-        assert (event["target_id"], event["advantage"], event["sources"]) == (
-            NPC,
-            "normal",
-            ["trait", "condition:target"],
-        )
+        assert (event["target_id"], event["advantage"]) == (NPC, "normal")
         assert event["advantage_sources"] == ["trait:MagicResistance"]
         assert event["disadvantage_sources"] == ["target:Restrained"]
         (reported,) = sm.get_command_rolls(sid, command.command_id, package, context=context)[
@@ -427,6 +420,7 @@ def test_faerie_magic_resistance_requires_bound_trait(timed_spell_world, bind_tr
         ]
         assert reported["advantage_sources"] == event["advantage_sources"]
         assert reported["disadvantage_sources"] == event["disadvantage_sources"]
+        assert "sources" not in event and "sources" not in reported
         assert event["roll_detail"]["d20"] == {"faces": [12], "kept_index": 0, "origin": "rng"}
         expected = before.state.restore()
         assert expected.randint(1, 20) == 12

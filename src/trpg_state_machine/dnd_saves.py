@@ -7,7 +7,10 @@ from .errors import StateMachineError
 
 
 def save_changes(request, result):
-    """Require a bound save or a verified unchanged-RNG applicability outcome."""
+    """Require a bound save or a verified unchanged-RNG applicability outcome.
+
+    An automatic failure must carry no roll sources and leave the RNG unchanged.
+    """
     payload = request.payload
     if result.state_delta.operations or len(result.proposed_events) != 1:
         raise StateMachineError("invalid_rule_result", "Save requires empty Delta and one event")
@@ -34,7 +37,8 @@ def save_changes(request, result):
             or event.roll_total != 0
             or event.modifier != 0
             or event.natural is not None
-            or event.sources
+            or event.advantage_sources
+            or event.disadvantage_sources
             or detail.d20 is not None
             or detail.modifiers
             or result.rng_transition.state_changed

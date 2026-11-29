@@ -166,7 +166,7 @@ def test_preview_requires_trusted_mechanics_grant_and_submit_revalidates(
             assert attack["roll_detail"]["d20"]["faces"] == faces
             assert attack["natural"] == min(faces)
             assert reported["disadvantage_sources"] == ["weapon:Heavy"]
-            assert reported["sources"] == ["trait"]
+            assert "sources" not in attack and "sources" not in reported
             assert reported["roll_detail"] == attack["roll_detail"]
             assert sm.submit_command(command, package, context=context) == receipt
         no_budget = sm.query_action_availability(sid, actor, payload, package, context=privileged)

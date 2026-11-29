@@ -1177,6 +1177,7 @@ class CommandRuntime:
 
         Return None for an unknown command, otherwise a JSON-ready mapping with
         receipt status and rolls, including attacks and death saves, in committed event order.
+        Advantage and disadvantage sources are projected independently when present.
         A roll_detail of None
         means that the stored event lacks detailed dice evidence, whether from an
         older event or a path without that evidence. Rest hit-die values are
@@ -1241,7 +1242,6 @@ class CommandRuntime:
                                     "modifier",
                                     "roll_total",
                                     "succeeded",
-                                    "sources",
                                     "advantage_sources",
                                     "disadvantage_sources",
                                 )
@@ -1334,7 +1334,6 @@ class CommandRuntime:
                                 "running_successes",
                                 "running_failures",
                                 "succeeded",
-                                "sources",
                                 "advantage_sources",
                                 "disadvantage_sources",
                                 "is_hit",

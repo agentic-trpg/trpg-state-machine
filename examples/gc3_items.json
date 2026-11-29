@@ -8,7 +8,7 @@
     "ruleset_binding": {
       "ruleset_id": "dnd-2024-srd-5.2.1",
       "data_revision": "sha256:bebffb159aa7dd3c1adf2c65f71ba6a9e4e09551f714fa7ff269341cf14a8401",
-      "evaluator_version": "dnd5e-evaluation/78"
+      "evaluator_version": "dnd5e-evaluation/79"
     },
     "player_setup": {
       "player_count": 1,
