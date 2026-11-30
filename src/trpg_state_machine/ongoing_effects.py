@@ -24,6 +24,12 @@ from dnd5e_engine.evaluation_region_effect import (
     region_conditions_preserve_visibility,
     region_effect_identity,
 )
+from dnd5e_engine.evaluation_roll_bonus import (
+    ROLL_BONUS_EFFECT_IDS,
+    RollBonusFact,
+    effect_roll_bonus_entries,
+    is_bound_roll_bonus_effect,
+)
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError
 from dnd5e_engine.evaluation_spell_termination import (
     SpellApplicationFacts,
@@ -125,6 +131,7 @@ class OngoingEffects:
         """Bind the domain owner to the shared transaction and RAM scope."""
         self.store = store
         self.spatial_lights = SpatialLightEffects(self)
+        self.roll_bonus_loader = None
 
     @property
     def _conn(self):
@@ -299,6 +306,7 @@ class OngoingEffects:
                 cast_slot_level,
             ),
         )
+        self._refresh_roll_bonuses(sid, target, effect_id)
         return (*identity[:3], instance_id)
 
     def add_world_effect(self, sid, proposal, *, expires_tick, spell_id, cast_slot_level=None):
@@ -627,12 +635,13 @@ class OngoingEffects:
         deleted = self._conn.execute(
             "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
             "AND expires_tick=? "
-            "RETURNING concentration_id",
+            "RETURNING concentration_id,target_id,effect_id",
             (sid, instance_id, expected_tick),
         ).fetchone()
         if deleted is None:
             raise StateMachineError("invalid_effect", "Effect deadline or identity changed")
         self._remove_empty_concentration(sid, deleted[0])
+        self._refresh_roll_bonuses(sid, deleted[1], deleted[2])
 
     def next_due_world_effect(self, sid, tick):
         """Read one due instance by deadline and stable target effect-list order."""
@@ -796,12 +805,13 @@ class OngoingEffects:
         """Delete one already checked row and release only its now-empty group."""
         deleted = self._conn.execute(
             "DELETE FROM ongoing_effects WHERE session_id=? AND effect_instance_id=? "
-            "RETURNING concentration_id",
+            "RETURNING concentration_id,target_id,effect_id",
             (sid, instance_id),
         ).fetchone()
         if deleted is None:
             raise StateMachineError("invalid_effect", "Target effect is missing")
         self._remove_empty_concentration(sid, deleted[0])
+        self._refresh_roll_bonuses(sid, deleted[1], deleted[2])
 
     def remove_confirmed_effect(
         self,
@@ -1006,6 +1016,57 @@ class OngoingEffects:
                 "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=?",
                 (sid, target_id),
             )
+        )
+
+    def _refresh_roll_bonuses(self, sid, target_id, effect_id):
+        """Stage the changed holder's replacement in the existing write candidate."""
+        if self.roll_bonus_loader is not None and is_bound_roll_bonus_effect(effect_id):
+            self.effect_roll_bonuses(sid, target_id)
+
+    @instance_read("actor", None, "effect_roll_bonuses", maintained="effect_roll_bonuses")
+    def effect_roll_bonuses(self, sid, target_id):
+        """Resolve this holder's bound dice in authoritative application order.
+
+        The existing target rows own instance IDs and deadlines. This immutable
+        candidate field is rebuilt on a cold read or after a relevant mutation.
+        """
+        if self.roll_bonus_loader is None:
+            raise StateMachineError("ruleset_binding_mismatch", "Roll bonus rules are unavailable")
+        rows = (
+            row
+            for effect_id in ROLL_BONUS_EFFECT_IDS
+            for row in self._conn.execute(
+                "SELECT * FROM ongoing_effects WHERE session_id=? AND target_id=? AND effect_id=?",
+                (sid, target_id, effect_id),
+            )
+        )
+        entries = []
+        for row in sorted(rows, key=lambda row: row["ordinal"]):
+            instance_id = row["effect_instance_id"]
+            wire = self.effect_wire(row)
+            wire["effect_instance_id"] = instance_id
+            try:
+                effect = EffectState.model_validate_json(canonical_json(wire))
+                entries.extend(
+                    effect_roll_bonus_entries(
+                        effect,
+                        self.roll_bonus_loader,
+                        holder_id=target_id,
+                        effect_instance_id=instance_id,
+                    )
+                )
+            except ValueError as exc:
+                raise StateMachineError("invalid_effect", str(exc)) from exc
+        return tuple(entries)
+
+    def roll_bonus_dice(self, sid, target_id, *, use):
+        """Fix covered contributions, including a checked empty field, for one use."""
+        return RollBonusFact(
+            holder_id=target_id,
+            use=use,
+            entries=tuple(
+                entry for entry in self.effect_roll_bonuses(sid, target_id) if use in entry.uses
+            ),
         )
 
     @scoped_read

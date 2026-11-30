@@ -350,7 +350,7 @@ class EquipmentBinding:
 
 @dataclass(frozen=True)
 class CharacterRuntime:
-    """Own bounded actor inventory, equipment, spells, senses and scene disclosure."""
+    """Own bounded inventory, spells, effect contributions and actor projections."""
 
     session_id: str
     actor_id: str
@@ -361,6 +361,7 @@ class CharacterRuntime:
     effective_senses: tuple = ()
     linked_conditions: tuple = ()
     linked_condition_names: tuple = ()
+    effect_roll_bonuses: tuple = ()
     scene_visibility: tuple = ()
 
 
