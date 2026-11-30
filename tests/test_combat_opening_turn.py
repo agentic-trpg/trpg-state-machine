@@ -4,7 +4,9 @@ from dataclasses import replace
 from random import Random
 
 import pytest
+from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetOverlay
 from dnd5e_engine.types.conditions import ActiveCondition
@@ -21,11 +23,12 @@ from test_combat_turn_start_effect import (
     turn_package,
 )
 from test_session_time_coordination import submit
-from test_timed_spell_cast import cast_command
+from test_timed_spell_cast import OTHER_ENEMY, cast_command
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
 from trpg_state_machine import (
     AdvanceSessionTime,
+    CombatOpponent,
     StateMachine,
     StateMachineError,
     TypedCommand,
@@ -176,7 +179,7 @@ def test_terminal_first_death_save_closes_only_the_started_round(
 
         with monkeypatch.context() as patch:
             patch.setattr(combat_handler, "evaluate_opening_turn", wrong_death_attribution)
-            with pytest.raises(StateMachineError, match="life ledger") as fault:
+            with pytest.raises(StateMachineError, match="Opening candidate differs") as fault:
                 sm.submit_command(command, package, context=host)
             assert fault.value.code == "invalid_rule_result"
         assert sm.read_noncombat_snapshot(sid, package, context=host) == before
@@ -199,6 +202,262 @@ def test_terminal_first_death_save_closes_only_the_started_round(
             "death_saves",
             None,
         )
+        assert sm.submit_command(command, package, context=host) == receipt
+
+
+def _seed_burning_sources(sm, sid, assets, sources):
+    """Admit separately identified applications in authoritative list order."""
+    definition = assets.get_item(ALCHEMISTS_FIRE).passive_effects[0]
+    applications = []
+    with sm._transaction(write=True):
+        for ordinal, (source, target) in enumerate(sources):
+            active = passive_effect_to_active_effect(definition, target_id=target, caster_id=source)
+            application = effect_state(active).model_copy(
+                update={
+                    "origin": f"item:{ALCHEMISTS_FIRE}:{source}",
+                    "effect_instance_id": f"opening-fire-{ordinal}",
+                }
+            )
+            sm._characters.effects.add_effect(sid, application.model_dump(mode="json"))
+            applications.append(application)
+    return applications
+
+
+@pytest.mark.parametrize("entry", ["opening", "pass"])
+@pytest.mark.parametrize("repeat_target", [False, True], ids=["distinct-targets", "shared-target"])
+def test_multi_burning_follows_actual_entries(
+    tmp_path, package_data, context, monkeypatch, entry, repeat_target
+):
+    """Multiple targets burn on their own entries and repeated ignition never doubles the tick."""
+    assets = turn_assets()
+    package = turn_package(package_data, assets)
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "opening-multiple-fires.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        seed_entry_life(sm, sid, pc, hp=1)
+        if entry == "pass":
+            initial = start_command(sm, sid, package, host, initiative_order=(NPC, pc))
+            assert sm.submit_command(initial, package, context=host).status == "committed"
+
+        sources = [(pc, pc)] if repeat_target else []
+        sources.extend(((NPC, pc), (pc, NPC)))
+        applications = _seed_burning_sources(sm, sid, assets, sources)
+
+        read_snapshot = sm.read_combat_snapshot if entry == "pass" else sm.read_noncombat_snapshot
+        before = read_snapshot(sid, package, context=host)
+        npc_hp = actor(before, NPC).hp_current
+        rng_before = sm.read_rng_context(sid, package, context=host)
+        before_events = sm.read_events(sid, package, context=host)
+        if entry == "pass":
+            command = TypedCommand(
+                sid,
+                "advance-two-burning-turns",
+                NPC,
+                "combat.intent",
+                CombatIntentPayload(intent_type="pass"),
+                before.world_version,
+            )
+        else:
+            command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
+
+        if repeat_target:
+
+            def substitute_older_source(events):
+                return tuple(
+                    event.model_copy(
+                        update={"source_actor_id": pc, "damage_instance_id": f"damage:1:{pc}:{pc}"}
+                    )
+                    if event.type == "damage_applied" and event.target_id == pc
+                    else event
+                    for event in events
+                )
+
+            with monkeypatch.context() as tamper:
+                if entry == "opening":
+                    evaluate_opening = combat_handler.evaluate_opening_turn
+
+                    def forged_opening(*args, **kwargs):
+                        proposal = evaluate_opening(*args, **kwargs)
+                        evaluation = proposal.evaluation
+                        return replace(
+                            proposal,
+                            evaluation={
+                                **evaluation,
+                                "proposed_events": substitute_older_source(
+                                    evaluation["proposed_events"]
+                                ),
+                            },
+                        )
+
+                    tamper.setattr(combat_handler, "evaluate_opening_turn", forged_opening)
+                else:
+                    evaluate_pass = sm._rules._evaluate_dnd
+
+                    async def forged_pass(request):
+                        proposal = await evaluate_pass(request)
+                        return proposal.model_copy(
+                            update={
+                                "proposed_events": substitute_older_source(proposal.proposed_events)
+                            }
+                        )
+
+                    tamper.setattr(sm._rules, "_evaluate_dnd", forged_pass)
+                with pytest.raises(StateMachineError) as incorrect_source:
+                    sm.submit_command(command, package, context=host)
+                assert incorrect_source.value.code == "invalid_rule_result"
+            assert read_snapshot(sid, package, context=host) == before
+            assert sm.read_rng_context(sid, package, context=host) == rng_before
+
+        sm._conn.execute(
+            "CREATE TEMP TRIGGER fail_multiple_fires BEFORE INSERT ON command_receipts "
+            "BEGIN SELECT RAISE(ABORT,'late multiple-fires failure'); END"
+        )
+        with pytest.raises(StateMachineError) as failure:
+            sm.submit_command(command, package, context=host)
+        assert failure.value.code == "storage_error", failure.value
+        assert read_snapshot(sid, package, context=host) == before
+        assert sm.read_rng_context(sid, package, context=host) == rng_before
+        assert sm.read_events(sid, package, context=host) == before_events
+        assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+        sm._conn.execute("DROP TRIGGER fail_multiple_fires")
+
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == [
+            pc,
+            NPC,
+        ]
+        assert not any(event["type"] == "death_save_rolled" for event in events)
+        expected = rng_before.state.restore()
+        pc_damage, npc_damage = expected.randint(1, 4), expected.randint(1, 4)
+        assert [
+            (
+                event["target_id"],
+                event["source_actor_id"],
+                event["amount"],
+                event["damage_instance_id"],
+            )
+            for event in events
+            if event["type"] == "damage_applied"
+        ] == [
+            (pc, NPC, pc_damage, f"damage:1:{NPC}:{pc}"),
+            (NPC, pc, npc_damage, f"damage:2:{pc}:{NPC}"),
+        ]
+        after = sm.read_combat_snapshot(sid, package, context=host)
+        assert actor(after, pc).hp_current == 0 and actor(after, pc).is_alive
+        assert actor(after, NPC).hp_current == npc_hp - npc_damage
+        assert tuple(after.effect_states) == tuple(before.effect_states)
+        assert {effect.effect_instance_id for effect in after.effect_states} == {
+            effect.effect_instance_id for effect in applications
+        }
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == (
+            6 if entry == "pass" else 0
+        )
+        rng_after = sm.read_rng_context(sid, package, context=host)
+        assert rng_after.version == rng_before.version + 1
+        assert rng_after.state == RNGState.capture(expected)
+        assert sm.submit_command(command, package, context=host) == receipt
+        assert sm.read_rng_context(sid, package, context=host) == rng_after
+
+
+def test_pass_skips_burning_when_no_affected_actor_enters(tmp_path, package_data, context):
+    """Already-active and later actors retain Burning without drawing damage RNG."""
+    assets = turn_assets()
+    package = turn_package(package_data, assets)
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "no-eligible-burning.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        opening = start_command(
+            sm,
+            sid,
+            package,
+            host,
+            participant_ids=(pc, NPC, OTHER_ENEMY),
+            initiative_order=(NPC, OTHER_ENEMY, pc),
+            opponent_profiles=(
+                CombatOpponent(NPC, "bandit"),
+                CombatOpponent(OTHER_ENEMY, "bandit"),
+            ),
+        )
+        assert sm.submit_command(opening, package, context=host).status == "committed"
+        _seed_burning_sources(sm, sid, assets, ((NPC, pc), (pc, NPC)))
+        before = sm.read_combat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        command = TypedCommand(
+            sid,
+            "pass-to-unaffected-actor",
+            NPC,
+            "combat.intent",
+            CombatIntentPayload(intent_type="pass"),
+            before.world_version,
+        )
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == [
+            OTHER_ENEMY
+        ]
+        assert not any(event["type"] == "damage_applied" for event in events)
+        after = sm.read_combat_snapshot(sid, package, context=host)
+        assert after.effect_states == before.effect_states
+        assert [actor(after, entity).hp_current for entity in (pc, NPC, OTHER_ENEMY)] == [
+            actor(before, entity).hp_current for entity in (pc, NPC, OTHER_ENEMY)
+        ]
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.submit_command(command, package, context=host) == receipt
+
+
+def test_pass_keeps_converted_expiry_order_with_more_than_one_burning_target(timed_spell_world):
+    """An earlier independent expiry precedes the first fire without consuming the second."""
+    overlay = _clock_overlay().model_dump()
+    overlay["spell_turn_clocks"]["longstrider"]["phase"] = "turn_start"
+    item = BundledAssetLoader().get_item(ALCHEMISTS_FIRE)
+    sm, sid, package, context = timed_spell_world(
+        additional_items=(item,), ruleset_overlay=RulesetOverlay.model_validate(overlay)
+    )
+    host = replace(context, can_start_combat=True)
+    with sm:
+        session = (sm, sid, package, host)
+        cast = cast_command(session, command_id="expiring-longstrider")
+        assert sm.submit_command(cast, package, context=host).status == "committed"
+        advance = submit(session, AdvanceSessionTime(59), "one-second-left")
+        assert advance.status == "committed"
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        seed_entry_life(sm, sid, pc, hp=1)
+        opening = start_command(
+            sm, sid, package, host, initiative_order=(NPC, pc), opponent_profiles=()
+        )
+        assert sm.submit_command(opening, package, context=host).status == "committed"
+        _seed_burning_sources(sm, sid, sm._rules.loader, ((NPC, pc), (pc, NPC)))
+        before = sm.read_combat_snapshot(sid, package, context=host)
+        (clock,) = before.duration_clocks
+        assert clock.remaining_rounds == 1 and clock.last_consumed_turn_serial is None
+        command = TypedCommand(
+            sid,
+            "pass-across-two-burns",
+            NPC,
+            "combat.intent",
+            CombatIntentPayload(intent_type="pass"),
+            before.world_version,
+        )
+        receipt = sm.submit_command(command, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [
+            (event["type"], event["target_id"])
+            for event in events
+            if event["type"] in {"effect_expired", "damage_applied"}
+        ] == [("effect_expired", pc), ("damage_applied", pc), ("damage_applied", NPC)]
+        after = sm.read_combat_snapshot(sid, package, context=host)
+        assert not after.duration_clocks
+        assert after.effect_states == tuple(
+            e for e in before.effect_states if e.id != "effect:longstrider"
+        )
+        assert actor(after, pc).hp_current == 0
+        amount = next(
+            e["amount"] for e in events if e["type"] == "damage_applied" and e["target_id"] == NPC
+        )
+        assert actor(after, NPC).hp_current == actor(before, NPC).hp_current - amount
         assert sm.submit_command(command, package, context=host) == receipt
 
 
