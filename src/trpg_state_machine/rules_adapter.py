@@ -39,6 +39,7 @@ from dnd5e_engine.evaluation_contracts import (
     IDENTIFY_ACTIVITY_SCHEMA_VERSION,
     MATERIAL_SPELL_SCHEMA_VERSION,
     MULTI_SPELL_SCHEMA_VERSION,
+    SAVE_ROLL_BONUS_SCHEMA_VERSION,
     STAFF_CAST_SCHEMA_VERSION,
     WARD_SPELL_SCHEMA_VERSION,
     CheckPayload,
@@ -83,7 +84,7 @@ from dnd5e_engine.evaluation_ruleset import (
     get_default_ruleset,
     verify_ruleset,
 )
-from dnd5e_engine.evaluation_saves import save_geometry_need
+from dnd5e_engine.evaluation_saves import save_geometry_need, save_roll_bonus_need
 from dnd5e_engine.evaluation_shield import (
     has_shield,
     plain_shield,
@@ -2426,6 +2427,7 @@ class RulesAdapter:
         self.store = store
         self.loader = loader
         self.characters = characters
+        self.characters.effects.roll_bonus_loader = loader
         self.facts = facts
         self.records = records
         self.world = world
@@ -2713,6 +2715,8 @@ class RulesAdapter:
                 "invalid_mechanical_state", "Stored Actor facts are invalid"
             ) from exc
         self.characters.rule_components(row["session_id"], set(actors), full_audit=True)
+        for actor_id in actors:
+            self.characters.effects.effect_roll_bonuses(row["session_id"], actor_id)
 
     @scoped_read
     def _combat_snapshot(
@@ -3551,8 +3555,15 @@ class RulesAdapter:
             if snapshot.snapshot_schema_version == "engine-snapshot/18"
             else "engine-evaluation/24"
         )
+        indexed_save = (
+            type(command.payload) is SavePayload
+            and mechanism_save_source is None
+            and snapshot.snapshot_schema_version == "engine-snapshot/20"
+        )
         request = RuleEvaluationRequest(
-            schema_version=SPELL_TERMINATION_SCHEMA_VERSION
+            schema_version=SAVE_ROLL_BONUS_SCHEMA_VERSION
+            if indexed_save
+            else SPELL_TERMINATION_SCHEMA_VERSION
             if spell_end_applications
             else cast_version,
             spell_end_facts=(
@@ -3577,6 +3588,7 @@ class RulesAdapter:
         if type(command.payload) is SavePayload:
             try:
                 need = save_geometry_need(request, self.loader)
+                bonus_need = save_roll_bonus_need(request, self.loader)
             except RulesetBindingError as exc:
                 raise StateMachineError(
                     "ruleset_binding_mismatch", "Evaluator data/configuration differ"
@@ -3591,6 +3603,14 @@ class RulesAdapter:
                 command.session_id, command.payload.source_id
             ):
                 raise StateMachineError("invalid_actor", "Save requires an existing actor source")
+            if bonus_need is not None:
+                request = request.model_copy(
+                    update={
+                        "save_roll_bonus": self.characters.effects.roll_bonus_dice(
+                            command.session_id, bonus_need.holder_id, use=bonus_need.use
+                        )
+                    }
+                )
         return request
 
     def _save_source_object(self, session_id, source_id):

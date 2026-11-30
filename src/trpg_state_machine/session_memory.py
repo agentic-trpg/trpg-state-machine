@@ -511,6 +511,7 @@ class SessionMemory:
             "container_members",
             "passage_index",
             "linked_conditions",
+            "effect_roll_bonuses",
         ):
             raise ValueError("Unknown maintained field protocol")
         dependency = self.dependency(f"{domain}:{identity!r}", sid)
@@ -647,6 +648,18 @@ class SessionMemory:
             return
         for sid, actor in {(row["session_id"], row["target_id"]) for row in rows}:
             self._advance_field("linked_conditions", sid, actor)
+
+    def _effect_roll_bonus_changes(self, old, new):
+        """Invalidate the affected holder when a signed dice application changes."""
+        from dnd5e_engine.evaluation_roll_bonus import is_bound_roll_bonus_effect
+
+        owners = {
+            (row["session_id"], row["target_id"])
+            for row in (old, new)
+            if row is not None and is_bound_roll_bonus_effect(row["effect_id"])
+        }
+        for sid, actor in owners:
+            self._advance_field("effect_roll_bonuses", sid, actor)
 
     def _light_profile(self, row, config=None, hp=...):
         """Compare one object's ground geometry and effective shared-door closure."""
@@ -1506,6 +1519,7 @@ class SessionMemory:
             self._inventory_changes(table, old, new)
             if table == "ongoing_effects":
                 self._linked_condition_changes(old, new)
+                self._effect_roll_bonus_changes(old, new)
         finally:
             self.collectors = collectors
             self._change_objects = previous_objects
