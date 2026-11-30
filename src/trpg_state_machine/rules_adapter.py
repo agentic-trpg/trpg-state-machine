@@ -3099,6 +3099,7 @@ class RulesAdapter:
             if spell is None:
                 return "spell.capability"
             level = spell.level
+            cure_wounds = spell.slug == "cure-wounds" and mechanism == "healing"
             point_save = mechanism == "area_save_damage"
             hit_speed_rider = spell_attack_has_speed_effect(canonical, payload.spell_id)
             basic = type(payload)(
@@ -3115,7 +3116,10 @@ class RulesAdapter:
             )
             if (
                 payload != basic
-                or payload.slot_level not in ((None, 0) if level == 0 else (level,))
+                or (
+                    not cure_wounds
+                    and payload.slot_level not in ((None, 0) if level == 0 else (level,))
+                )
                 or payload.source_id not in (None, actor_id)
                 or payload.spell_source_id is None
                 or (payload.target_zone_id is None if point_save else payload.target_id is None)

@@ -5,6 +5,7 @@ from dnd5e_engine.areas import creature_count
 from dnd5e_engine.damage_rules import healing_balance
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_area_spells import point_save_delivery, point_save_event
+from dnd5e_engine.evaluation_healing_execution import healing_life_changes
 from dnd5e_engine.evaluation_speed_effects import speed_cast_support_failure, speed_with_effects
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.movement import project_speeds, speed_for_mode
@@ -56,6 +57,7 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
     target = payload.target_id
     spell_id = payload.spell_id
     healing = mechanism == "healing"
+    cure_wounds = healing and spell_id == "cure-wounds"
     attack = mechanism == "attack_damage"
     point_save = mechanism == "area_save_damage"
     activity = spell.activities[0]
@@ -89,7 +91,7 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
         or any(
             (actor := before_actors.get(identity)) is None
             or not actor.is_alive
-            or actor.hp_current <= 0
+            or (actor.hp_current <= 0 and not cure_wounds)
             or identity in combat_before.dead_ids
             for identity in selected
         )
@@ -177,6 +179,7 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
                 "spell_cast",
                 "area_targeted",
                 "healing_applied",
+                "condition_removed",
                 "save_rolled",
                 "attack_rolled",
                 "damage_applied",
@@ -198,6 +201,35 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
         )
         for event in healed
     }
+    recovery = healing_life_changes(target_before, healing_results[target]) if cure_wounds else ()
+    expected_recovery = {type(change): change for change in recovery}
+    recovery_conditions = expected_recovery.get(delta.ConditionsUpdate)
+    recovery_movement = None
+    if recovery_conditions is not None:
+        restored = combatant(
+            target_before.model_copy(update={"conditions": list(recovery_conditions.value)})
+        )
+        target_ledger = combat_before.movement_ledgers[target]
+        speeds = project_speeds(
+            restored.base_speed,
+            restored.movement_modes,
+            condition_names=active_condition_names(restored.conditions),
+            exhaustion_level=exhaustion_level_of(restored.conditions),
+        )
+        recovery_movement = target_ledger.remaining(
+            speed_for_mode(speeds, target_ledger.active_mode)
+        )
+    removed = [e for e in result.proposed_events if e.type == "condition_removed"]
+    if recovery_conditions is not None:
+        healing_order.append("condition_removed")
+        if (
+            len(removed) != 1
+            or removed[0].target_id != target
+            or removed[0].condition != "unconscious"
+        ):
+            _invalid("Spell evidence must remove the healed target's downed condition")
+    elif removed:
+        _invalid("Spell removed an unrelated condition")
     hp_changes = {
         identity: value
         for identity, value in healing_results.items()
@@ -370,6 +402,19 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
             if expected_result is None or op.resulting_hp != expected_result:
                 _invalid("Spell HP differs from the healing event")
             edit("actor", op.target_id, "hp_current", op.expected_hp, op.resulting_hp)
+        elif healing and type(op) in (delta.DeathStateUpdate, delta.ConditionsUpdate):
+            if op != expected_recovery.pop(type(op), None):
+                _invalid("Healing life change differs from the fixed downed target")
+            if type(op) is delta.DeathStateUpdate:
+                edit(
+                    "actor",
+                    op.target_id,
+                    "death_saves",
+                    op.expected.death_saves,
+                    op.value.death_saves,
+                )
+            else:
+                edit("actor", op.target_id, "conditions", op.expected, op.value)
         elif not healing and type(op) in DAMAGE_OPERATIONS:
             if point_save and type(op) is delta.DeathLedgerUpdate:
                 if op.combat_id != combat_before.combat_id:
@@ -400,7 +445,11 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
                 if not changed <= permitted or not payment.keys() <= changed:
                     _invalid("Spell changed an unrelated caster budget")
                 budget_paid = all(value_budget[field] == value for field, value in payment.items())
-            elif creation is None or op.actor_id != target or changed != {"movement_remaining"}:
+            elif (
+                op.actor_id != target
+                or changed != {"movement_remaining"}
+                or (creation is None and value_budget["movement_remaining"] != recovery_movement)
+            ):
                 _invalid("Spell changed an unrelated action budget")
             for field in value_budget:
                 edit(
@@ -432,8 +481,15 @@ def ordinary_spell_changes(request, result, mechanism, spell, *, hit_effect=Fals
         ledger.slot_kind != resource.value.kind or ledger.level != resource.value.level
     ):
         _invalid("Spell payment and ledger disagree")
-    if hp_changes:
-        _invalid("Spell omitted HP changes required by its healing events")
+    if (
+        hp_changes
+        or expected_recovery
+        or (
+            recovery_movement is not None
+            and actors[target]["movement_remaining"] != recovery_movement
+        )
+    ):
+        _invalid("Spell omitted recovery changes required by its healing events")
     data.update(
         character_states=[actors[a.entity_id] for a in snapshot.character_states],
         combat_state=combat,

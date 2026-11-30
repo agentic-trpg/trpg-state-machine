@@ -129,7 +129,7 @@ def validate_start_combat(payload: StartCombat) -> None:
 
 
 def validate_foundation(value):
-    """Validate authored encounter fields and retain valid static cover in current schemas."""
+    """Validate authored encounter fields, static cover, and reviewed class facts."""
     if type(value) is not dict or set(value) != {"snapshot", "rng_state"}:
         raise StateMachineError("invalid_combat_foundation", "Expected snapshot and rng_state")
     try:
@@ -152,6 +152,7 @@ def validate_foundation(value):
             get_default_ruleset(),
             equipped=True,
             reviewed_class_lifecycle=True,
+            reviewed_life_cleric=True,
             allow_authored_cover=True,
         )
     else:

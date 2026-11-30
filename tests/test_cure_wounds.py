@@ -311,7 +311,16 @@ def cure_world(
 
 
 def cast_command(
-    sm, sid, package, context, *, key="cast", target=None, source_actor=False, spell=SPELL
+    sm,
+    sid,
+    package,
+    context,
+    *,
+    key="cast",
+    target=None,
+    source_actor=False,
+    spell=SPELL,
+    slot_level=1,
 ):
     """Build a typed public spell intent at the current world version."""
     state = sm.read_session(sid, package, context=context)
@@ -325,7 +334,7 @@ def cast_command(
             source_id=state.pc_actor_id if source_actor else None,
             spell_id=spell,
             target_id=target or state.pc_actor_id,
-            slot_level=1,
+            slot_level=slot_level,
             spell_source_id=SOURCE,
         ),
         state.world_version,

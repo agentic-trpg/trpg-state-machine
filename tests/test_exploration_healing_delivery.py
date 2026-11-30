@@ -4,11 +4,17 @@ from copy import deepcopy
 from random import Random
 
 import pytest
+from dnd5e_engine.evaluation_healing_rule import (
+    HealingExecutionRule,
+    bundled_healing_execution,
+)
 from dnd5e_engine.evaluation_rng import RNGState
+from dnd5e_engine.evaluation_ruleset import freeze_ruleset, ruleset_binding
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from item_support import NPC, A, submit
 from test_cure_wounds import HEALING_WORD, actor, cure_loader, cure_world, pool
+from test_cure_wounds import cast_command as combat_cast_command
 from test_exploration_cure_wounds import cast_command
 from test_object_spatial_service import changed_grid
 from test_world_spatial import spatial_world_data
@@ -186,7 +192,8 @@ def test_healing_word_rolls_back_with_receipt_failure(tmp_path, context):
         assert reopened.submit_command(command, package, context=context).status == "committed"
 
 
-def test_cure_wounds_slot_two_rolls_four_dice_and_debits_only_selected_pool(tmp_path, context):
+def _life_cleric_case(*, base_dice, remaining_second=2):
+    """Author the existing canonical Life Cleric with separate level-one and two pools."""
     canonical = BundledAssetLoader()
     base = cure_loader()
     channel_slug = "channel-divinity-cleric"
@@ -207,16 +214,30 @@ def test_cure_wounds_slot_two_rolls_four_dice_and_debits_only_selected_pool(tmp_
         monsters=list(base._monsters.values()),
     )
 
-    def configure(data, loader):
-        data["rule_bindings"].pop("combat_foundation")
-        snapshot = data["rule_bindings"]["noncombat_foundation"]["snapshot"]
+    if base_dice != 2:
+        recipe = bundled_healing_execution().model_dump()
+        recipe["steps"]["roll_healing"]["args"]["count"]["args"]["base"] = base_dice
+        changed = freeze_ruleset(
+            loader, healing_execution=HealingExecutionRule.model_validate(recipe)
+        )
+        assert changed.binding.data_revision != ruleset_binding(loader).data_revision
+        assert changed.get_spell("cure-wounds") == loader.get_spell("cure-wounds")
+        loader = changed
+
+    def configure(data, _loader):
+        """Use the same resource and class closure in both foundation snapshots."""
+        for foundation in data["rule_bindings"].values():
+            configure_snapshot(foundation["snapshot"])
+
+    def configure_snapshot(snapshot):
+        """Track both ordinary slots and the canonically granted feature pool."""
         caster = snapshot["character_states"][0]
         caster.update(
             classes={"cleric": 3},
             character_level=3,
             subclass_slug="life",
             granted_features=grants,
-            spell_slots={1: 4, 2: 2},
+            spell_slots={1: 4, 2: remaining_second},
             custom_counters={f"feature_use:{channel_slug}": {"spent": 0}},
         )
         pools = snapshot["resource_state"]["pools"]
@@ -227,7 +248,7 @@ def test_cure_wounds_slot_two_rolls_four_dice_and_debits_only_selected_pool(tmp_
                     kind="spell_slot",
                     owner_id=caster["entity_id"],
                     pool_id="spell:2",
-                    current=2,
+                    current=remaining_second,
                     maximum=2,
                     level=2,
                 ),
@@ -242,33 +263,101 @@ def test_cure_wounds_slot_two_rolls_four_dice_and_debits_only_selected_pool(tmp_
             ]
         )
 
+    return loader, configure
+
+
+@pytest.mark.parametrize("exploration", [True, False], ids=["world", "combat"])
+@pytest.mark.parametrize(("base_dice", "level"), [(2, 1), (2, 2), (3, 2)])
+def test_bound_cure_wounds_rolls_and_debits_selected_pool(
+    tmp_path, context, exploration, base_dice, level
+):
+    """Both commands use the same ruleset recipe and actual payment level."""
+    loader, configure = _life_cleric_case(base_dice=base_dice)
     sm, sid, package, loader, db = cure_world(
-        tmp_path, context, exploration=True, loader=loader, configure=configure
+        tmp_path, context, exploration=exploration, loader=loader, configure=configure
     )
     with sm:
-        command = cast_command(sm, sid, package, context, NPC, slot_level=2)
-        before = sm.read_noncombat_snapshot(sid, package, context=context)
+        read = sm.read_noncombat_snapshot if exploration else sm.read_combat_snapshot
+        command = (
+            cast_command(sm, sid, package, context, NPC, slot_level=level)
+            if exploration
+            else combat_cast_command(sm, sid, package, context, target=NPC, slot_level=level)
+        )
+        before = read(sid, package, context=context)
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
-        after = sm.read_noncombat_snapshot(sid, package, context=context)
+        after = read(sid, package, context=context)
         rng = Random(0)
-        expected = sum(rng.randint(1, 8) for _ in range(4)) + 3 + 4
+        dice = [rng.randint(1, 8) for _ in range(base_dice + 2 * (level - 1))]
+        expected = sum(dice) + 3 + (2 + level)
         assert actor(after, NPC).hp_current == actor(before, NPC).hp_current + expected
-        assert actor(after, command.actor_id).spell_slots == {1: 4, 2: 1}
+        assert actor(after, command.actor_id).spell_slots == (
+            {1: 3, 2: 2} if level == 1 else {1: 4, 2: 1}
+        )
         before_pools = {p.pool_id: p for p in before.resource_state.pools}
         after_pools = {p.pool_id: p for p in after.resource_state.pools}
+        paid = f"spell:{level}"
         assert after_pools == {
             **before_pools,
-            "spell:2": before_pools["spell:2"].model_copy(update={"current": 1}),
+            paid: before_pools[paid].model_copy(update={"current": before_pools[paid].current - 1}),
         }
+        cast, heal = [
+            e.payload["engine_event"]
+            for e in sm.read_events(sid, package, context=context)
+            if e.event_seq in receipt.event_seqs
+            and e.payload["engine_event"]["type"] in ("spell_cast", "healing_applied")
+        ]
+        assert cast["slot_level"] == level
+        assert [entry["face"] for entry in heal["roll_detail"]["dice"]] == dice
+        projected = sm.get_command_rolls(sid, command.command_id, package, context=context)
+        assert projected["rolls"][0]["roll_detail"] == heal["roll_detail"]
+        assert projected["rolls"][0]["hp_gained"] == expected
+        if not exploration:
+            caster = actor(after, command.actor_id)
+            assert not caster.action_available
+            assert caster.action_taken_this_turn
+            assert caster.bonus_action_available
+            assert after.combat_state.expended_resources[caster.entity_id] == {
+                f"spell_slot:{level}": 1
+            }
         assert sm.read_rng_context(sid, package, context=context).state == RNGState.capture(rng)
         assert sm.submit_command(command, package, context=context) == receipt
     with StateMachine(db, dnd_loader=loader) as reopened:
-        assert reopened.read_noncombat_snapshot(sid, package, context=context) == after
+        read = reopened.read_noncombat_snapshot if exploration else reopened.read_combat_snapshot
+        assert read(sid, package, context=context) == after
         assert (
             reopened.get_command_receipt(sid, command.command_id, package, context=context)
             == receipt
         )
+        assert (
+            reopened.get_command_rolls(sid, command.command_id, package, context=context)
+            == projected
+        )
+
+
+@pytest.mark.parametrize("exploration", [True, False], ids=["world", "combat"])
+def test_cure_wounds_refuses_empty_selected_slot_with_lower_slots_available(
+    tmp_path, context, exploration
+):
+    """An empty selected slot never spends an available lower slot or advances the RNG."""
+    loader, configure = _life_cleric_case(base_dice=2, remaining_second=0)
+    sm, sid, package, _, _ = cure_world(
+        tmp_path, context, exploration=exploration, loader=loader, configure=configure
+    )
+    with sm:
+        read = sm.read_noncombat_snapshot if exploration else sm.read_combat_snapshot
+        command = (
+            cast_command(sm, sid, package, context, NPC, slot_level=2)
+            if exploration
+            else combat_cast_command(sm, sid, package, context, target=NPC, slot_level=2)
+        )
+        before = read(sid, package, context=context)
+        rng = sm.read_rng_context(sid, package, context=context)
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.error_code == ("spell.slot" if exploration else "no_slot")
+        assert not receipt.event_seqs
+        assert read(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng
 
 
 @pytest.mark.parametrize("subject,condition", [("caster", "blinded"), ("target", "invisible")])
