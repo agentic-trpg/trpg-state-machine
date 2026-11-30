@@ -5,7 +5,7 @@ import json
 from dataclasses import asdict
 
 from dnd5e_engine import evaluation_delta as delta
-from dnd5e_engine.damage_rules import damage_balances, with_event_condition
+from dnd5e_engine.damage_rules import damage_balances
 from dnd5e_engine.death_saves import DeathSaveState
 from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.effect_lifecycle import concentration_rounds_after_turn_end
@@ -24,7 +24,6 @@ from dnd5e_engine.evaluation_availability import (
     query_action_availability,
 )
 from dnd5e_engine.evaluation_burning import (
-    BURNING_DAMAGE_SOURCE,
     BURNING_EFFECT_ID,
     burning_turn_input,
 )
@@ -91,7 +90,6 @@ from dnd5e_engine.evaluation_shield import (
     shield_graph,
     shield_support_failure,
 )
-from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
 from dnd5e_engine.evaluation_speed_effects import (
     has_speed_effects,
     speed_cast_support_failure,
@@ -121,7 +119,6 @@ from dnd5e_engine.events import (
     HealingApplied,
     IntentSubmitted,
     RoundEnded,
-    Unconscious,
 )
 from dnd5e_engine.movement import project_speeds, speed_for_mode
 from dnd5e_engine.outcome_rules import derive_ended_reason
@@ -187,7 +184,7 @@ from .shield_adoption import (
     shield_combat_fields,
 )
 from .spatial import SpatialPosition
-from .speed_effect_adoption import speed_effect_pass_admission
+from .speed_effect_adoption import speed_effect_pass_admission, verify_burning_speed_order
 from .spell_adoption import ordinary_spell_changes
 
 
@@ -1648,236 +1645,133 @@ def _turn_phase_payloads(events, actor_id, serial):
     return payloads, endings
 
 
-def _burning_pass_changes(request, result, plain, target_id, source_id, loader):
-    """Bind ordered start damage, optional Shield expiry and follow-up TurnEnd."""
+def _ordered_burning_pass_changes(request, result, plain, applications, loader):
+    """Adopt every actual entrant's selected Burning packet and aggregate edits."""
+    from .burning_adoption import inspect_burning_phases, life_delta_changes
+
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
-    events = result.proposed_events
-    phases, endings = _turn_phase_payloads(events, request.actor_id, combat.turn_serial)
-    starts = [phase for phase in phases if phase[1] == "turn_start"]
-    if starts and starts[0][0] != target_id:
-        plain_request = request.model_copy(update={"state_snapshot": plain})
-        if has_haste_effects(plain):
-            return haste_effect_changes(plain_request, result)
-        if has_shield(plain):
-            if shield_support_failure(plain, loader, turn=True) is not None:
-                _invalid("Burning requires the complete bound Shield graph")
-            adopted, _ = shield_changes(
-                plain_request,
-                result,
-                lambda combat, actor, turn, events: _turn_handoff(
-                    combat, actor, turn, [event for event in events if event.type in _TURN_EVENTS]
-                ),
-            )
-            _turn_intent_scope(plain_request, result, effect_operations=SHIELD_OPS)
-            return (*delta_changes(plain_request, result, effect_operations=SHIELD_OPS), *adopted)
-        if plain.duration_clocks or has_speed_effects(plain):
-            if speed_effect_support_failure(plain, loader) is not None:
-                _invalid("Burning requires the complete bound speed graph")
-            adopted, final_effects = speed_effect_pass_admission(plain_request, result)
-            targets = {effect.target_id for effect in plain.effect_states}
-            operations = (delta.EffectLifecycleUpdate, delta.CombatDurationClockUpdate)
-            _turn_intent_scope(
-                plain_request,
-                result,
-                effect_operations=operations,
-                effect_movement=(targets, final_effects),
-                effect_speed=speed_with_effects,
-            )
-            return (
-                *delta_changes(
-                    plain_request, result, effect_operations=operations, effect_targets=targets
-                ),
-                *adopted,
-            )
-        if (dying := _dying_pass_actor(plain, request.actor_id)) is not None:
-            return _dying_pass_changes(plain_request, result, dying)
-        _turn_intent_scope(plain_request, result)
-        if any(phases.values()) or result.rng_transition.state_changed:
-            _invalid("Pass before the Burning actor proposed unexpected rule consequences")
-        return delta_changes(plain_request, result)
-    if not starts or not result.rng_transition.state_changed:
-        _invalid("Burning requires its target's TurnStart and a resolved damage die")
-
-    entrant = next(a for a in snapshot.character_states if a.entity_id == target_id)
-    hp, damage_ops, instance = damage_result_balances(
-        request, result, entrant, source_id=BURNING_DAMAGE_SOURCE, is_crit=False, actor_id=source_id
+    phases, endings = _turn_phase_payloads(
+        result.proposed_events, request.actor_id, combat.turn_serial
     )
-    packet = phases.pop(starts[0])
-    shield_adopted = ()
-    shield_operations = ()
-    shield_preceding = ()
-    speed_adopted = ()
-    speed_operations = ()
-    speed_movement = None
+    extra_operations = ()
+    adopted = ()
+    movement = None
+    movement_speed = haste_speed
+    expiry_phase = None
+    effect_conditions = {}
     if has_shield(plain):
         if shield_support_failure(plain, loader, turn=True) is not None:
             _invalid("Burning requires the complete bound Shield graph")
         graph = shield_graph(plain)
         if graph is None:
             _invalid("Burning requires the complete bound Shield graph")
-        burning_effect = next(e for e in snapshot.effect_states if e.id == BURNING_EFFECT_ID)
-        shield_first = snapshot.effect_states.index(graph.effect) < snapshot.effect_states.index(
-            burning_effect
-        )
-        if graph.expiry_owner_id == target_id:
-            expiry = [event for event in packet if event.type == "effect_expired"]
-            if len(expiry) != 1:
-                _invalid("Shield requires exactly one ordered TurnStart expiry")
-            expiry_at = packet.index(expiry[0])
-            preceding = tuple(packet[:expiry_at])
-            if shield_first != (expiry_at == 0):
-                _invalid("TurnStart effects differ from the authoritative effect order")
-            if not shield_first and (not preceding or preceding[0].type != "damage_applied"):
-                _invalid("Burning must resolve before Shield in the authoritative order")
-            shield_preceding = preceding
-            packet = tuple(event for event in packet if event is not expiry[0])
-        elif graph.expiry_owner_id in (phase[0] for phase in starts[1:]):
-            owner_phase = next(phase for phase in starts[1:] if phase[0] == graph.expiry_owner_id)
-            phases[owner_phase] = [
-                event for event in phases[owner_phase] if event.type != "effect_expired"
-            ]
-        shield_operations = (ShieldStateTransition,)
-    elif plain.duration_clocks or has_speed_effects(plain):
-        if speed_effect_support_failure(plain, loader) is not None:
-            _invalid("Burning requires the complete bound speed graph")
-        plain_request = request.model_copy(update={"state_snapshot": plain})
-        speed_adopted, final_effects = speed_effect_pass_admission(
-            plain_request, result, verified_start_damage=True, burning_snapshot=snapshot
-        )
-        speed_targets = {effect.target_id for effect in plain.effect_states}
-        speed_movement = (speed_targets, final_effects)
-        speed_operations = (delta.EffectLifecycleUpdate, delta.CombatDurationClockUpdate)
-        speed_identities = {effect_identity(effect) for effect in plain.effect_states}
-        packet = tuple(
-            event
-            for event in packet
-            if not (event.type == "effect_expired" and event.identity in speed_identities)
-        )
-        for phase in starts[1:]:
-            phases[phase] = [
+        expiry = next(
+            (
                 event
-                for event in phases[phase]
-                if not (event.type == "effect_expired" and event.identity in speed_identities)
-            ]
-    if not packet or packet[0].type != "damage_applied" or packet[0].damage_type != "fire":
-        _invalid("Burning damage evidence must begin at the target's TurnStart")
-    dead = damage_ops.get(delta.DeathLedgerUpdate)
-    life = damage_ops.get(delta.DeathStateUpdate)
-    newly_dead = set() if dead is None else dead.dead_ids - dead.expected_dead_ids
-    if dead is not None and (
-        hp > 0
-        or newly_dead != {target_id}
-        or life is None
-        or life.value.is_alive
-        or len(dead.records) != len(dead.expected_records) + 1
-        or len(packet) != 2
-        or packet[1].type != "death"
-        or packet[1].target_id != target_id
-        or packet[1].reason != dead.records[-1].reason
-    ):
-        _invalid("Burning death lacks its matching phase evidence and life state")
-    if life is not None and (
-        life.target_id != target_id
-        or life.value.is_alive == bool(newly_dead)
-        or (not newly_dead and entrant.hp_current > 0)
-    ):
-        _invalid("Burning proposed a life update outside its damaged target")
-    processed = damage_ops.get(delta.ProcessedDamageUpdate)
-    knockout = hp == 0 and entrant.hp_current > 0 and not newly_dead
-    if processed is not None and (
-        hp != 0 or processed.value - processed.expected != {(target_id, instance)}
-    ):
-        _invalid("Burning changed damage history outside this instance")
-    if knockout and processed is None:
-        _invalid("A Burning knockout must record its zero-HP damage instance")
-
-    adopted = ()
-    conditions = {}
-    movement = None
-    if plain.effect_states and not (shield_operations or speed_operations):
-        adopted, conditions, phase, expiry, target, effects = lethargy_pass_expiry(
-            plain, result, endings
+                for event in result.proposed_events
+                if event.type == "effect_expired" and event.identity == graph.expiry_identity
+            ),
+            None,
         )
-        movement = ((target,), effects)
-        if phase is not None and tuple(phases.pop(phase)) != expiry:
-            _invalid("Lethargy lacks ordered expiry evidence at the covered TurnEnd")
-
-    gained_unconscious = knockout and "unconscious" not in active_condition_names(
-        entrant.conditions
-    )
-    condition_events = (
-        (
-            Unconscious(target_id=target_id),
-            ConditionApplied(target_id=target_id, condition="unconscious"),
-        )
-        if gained_unconscious
-        else ()
-    )
-    if not newly_dead and tuple(packet[1:]) != condition_events:
-        _invalid("Burning lacks matching unconsciousness evidence or proposed extra effects")
-    if gained_unconscious:
-        staged = combatant(entrant).model_copy(
-            update={"conditions": list(conditions.get(target_id, entrant.conditions))}
-        )
-        marked = with_event_condition(staged, "unconscious", round_number=starts[0][2])
-        conditions[target_id] = tuple(
-            ConditionRecord.model_validate(c.model_dump()) for c in marked.conditions
-        )
-    if any(phases.values()):
-        _invalid("Pass proposed extra effects outside Burning or the supported TurnEnd")
-    actual_conditions = [
-        (op.target_id, op.value)
-        for op in result.state_delta.operations
-        if type(op) is delta.ConditionsUpdate
-    ]
-    if len(actual_conditions) != len(conditions) or dict(actual_conditions) != conditions:
-        _invalid("Turn conditions differ from the verified damage and expiry")
-
-    skipped = target_id if len(starts) == 2 and hp == 0 else None
-    if hp == 0 and not newly_dead and skipped is None:
-        _invalid("An unconscious Burning entrant cannot keep the turn")
-    operations = (delta.EffectLifecycleUpdate,) if adopted else ()
-    starters = _turn_intent_scope(
-        request,
-        result,
-        effect_operations=(
-            *DAMAGE_OPERATIONS,
-            delta.ConditionsUpdate,
-            *operations,
-            *shield_operations,
-            *speed_operations,
-        ),
-        condition_changes=conditions,
-        effect_movement=speed_movement or movement,
-        effect_speed=speed_with_effects if speed_movement is not None else haste_speed,
-        skipped_actor=skipped,
-        newly_dead=newly_dead,
-        start_damage=True,
-    )
-    if shield_operations:
+        preceding = ()
+        if expiry is not None:
+            packet = next(
+                (
+                    packet
+                    for (actor, phase, _), packet in phases.items()
+                    if actor == graph.expiry_owner_id and phase == "turn_start" and expiry in packet
+                ),
+                None,
+            )
+            if packet is None:
+                _invalid("Shield expiry lacks its actual owner TurnStart")
+            preceding = tuple(packet[: packet.index(expiry)])
+        verify_burning_speed_order(snapshot, result.proposed_events, applications)
         plain_request = request.model_copy(update={"state_snapshot": plain})
-        shield_adopted, _ = shield_changes(
+        adopted, _ = shield_changes(
             plain_request,
             result,
             lambda combat, actor, turn, events: _turn_handoff(
                 combat, actor, turn, [event for event in events if event.type in _TURN_EVENTS]
             ),
-            preceding_start_events=shield_preceding,
-            verified_followup_handoff=knockout,
+            preceding_start_events=preceding,
+            verified_followup_handoff=True,
         )
-    return (
-        *delta_changes(
-            request,
+        extra_operations = SHIELD_OPS
+    elif plain.duration_clocks or has_speed_effects(plain):
+        if speed_effect_support_failure(plain, loader) is not None:
+            _invalid("Burning requires the complete bound speed graph")
+        plain_request = request.model_copy(update={"state_snapshot": plain})
+        adopted, final_effects = speed_effect_pass_admission(
+            plain_request,
             result,
-            effect_operations=(*operations, *shield_operations, *speed_operations),
-            effect_targets=tuple(conditions),
-            turn_damage=(source_id, target_id),
-            turn_budget_actors=starters,
-        ),
+            verified_start_damage=True,
+            burning_snapshot=snapshot,
+            burning_applications=applications,
+        )
+        movement = ({effect.target_id for effect in plain.effect_states}, final_effects)
+        movement_speed = speed_with_effects
+        extra_operations = (delta.EffectLifecycleUpdate, delta.CombatDurationClockUpdate)
+    elif plain.effect_states:
+        adopted, effect_conditions, expiry_phase, expiry, target, effects = lethargy_pass_expiry(
+            plain, result, endings
+        )
+        if expiry_phase is not None and tuple(phases[expiry_phase]) != expiry:
+            _invalid("Lethargy lacks ordered expiry evidence at its covered TurnEnd")
+        movement = ((target,), effects)
+        extra_operations = (delta.EffectLifecycleUpdate,)
+    packets = {
+        (actor_id, round_number): tuple(event for event in packet if event.type != "effect_expired")
+        for (actor_id, phase, round_number), packet in phases.items()
+        if phase == "turn_start"
+    }
+    if any(
+        packet and (actor_id, phase, round_number) != expiry_phase
+        for (actor_id, phase, round_number), packet in phases.items()
+        if phase != "turn_start"
+    ):
+        _invalid("Burning Pass proposed consequences outside actual TurnStart")
+    if not extra_operations and any(
+        event.type == "effect_expired" for packet in phases.values() for event in packet
+    ):
+        _invalid("Burning expiry requires its verified effect graph")
+    proof = inspect_burning_phases(snapshot, result, loader, packets)
+    if not (proof.damage_sources or proof.save_targets):
+        plain_request = request.model_copy(update={"state_snapshot": plain})
+        return validate_dnd_result(plain_request, result, loader=loader)[1]
+    life = life_delta_changes(
+        snapshot,
+        result,
+        proof,
+        effect_targets={*effect_conditions, *(effect.target_id for effect in plain.effect_states)},
+    )
+    conditions = life.conditions
+    newly_dead = life.newly_dead
+    operations = (*DAMAGE_OPERATIONS, delta.ConditionsUpdate, *extra_operations)
+    starters = _turn_intent_scope(
+        request,
+        result,
+        effect_operations=operations,
+        condition_changes=conditions,
+        effect_movement=movement,
+        effect_speed=movement_speed,
+        newly_dead=newly_dead,
+        start_damage=True,
+        verified_skips=life.verified_skips,
+    )
+    base = delta_changes(
+        request,
+        result,
+        effect_operations=operations,
+        effect_targets=tuple(conditions),
+        turn_budget_actors=starters,
+        allow_empty=True,
+    )
+    return (
+        *base,
+        *life.changes,
         *adopted,
-        *shield_adopted,
-        *speed_adopted,
     )
 
 
@@ -2326,8 +2220,15 @@ def validate_dnd_result(request, result, *, loader=None, preverified_spell_save=
             plain, sources = burning_turn_input(request.state_snapshot, loader)
         except ValueError as exc:
             raise StateMachineError("invalid_rule_result", str(exc)) from exc
-        ((target, source),) = sources.items()
-        return result, _burning_pass_changes(request, result, plain, target, source, loader)
+        entrants = {
+            event.actor_id
+            for event in result.proposed_events
+            if event.type == "turn_phase" and event.phase == "turn_start"
+        }
+        if not entrants.intersection(sources):
+            plain_request = request.model_copy(update={"state_snapshot": plain})
+            return validate_dnd_result(plain_request, result, loader=loader)
+        return result, _ordered_burning_pass_changes(request, result, plain, sources, loader)
     if (
         request.operation_kind == "combat.intent"
         and request.payload.intent_type == "pass"

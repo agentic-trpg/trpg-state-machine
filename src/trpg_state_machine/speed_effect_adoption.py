@@ -1,7 +1,6 @@
 """Verify speed-effect changes against the actual admitted Turn boundaries."""
 
 from dnd5e_engine import evaluation_delta as delta
-from dnd5e_engine.evaluation_burning import BURNING_EFFECT_ID
 from dnd5e_engine.events import EffectExpired, IntentSubmitted, TurnPhase, TurnStarted
 
 from .concentration_adoption import effect_identity
@@ -69,13 +68,13 @@ def _elapsed_updates(snapshot, boundaries):
     return operations, expiries
 
 
-def verify_burning_speed_order(snapshot, events):
-    """Require same-phase damage and speed expiry to follow the supplied effect list."""
+def verify_burning_speed_order(snapshot, events, applications):
+    """Order each selected target's damage and speed expiry by its effect list."""
     order = {effect_identity(effect): index for index, effect in enumerate(snapshot.effect_states)}
-    burning = [effect for effect in snapshot.effect_states if effect.id == BURNING_EFFECT_ID]
-    if len(burning) != 1:
-        _invalid("Burning order requires one verified damage application")
-    burning_position = order[effect_identity(burning[0])]
+    burning_positions = {
+        target: order[effect_identity(application.effect)]
+        for target, application in applications.items()
+    }
     phase_actor = None
     damage_position = None
     expiries = []
@@ -86,7 +85,7 @@ def verify_burning_speed_order(snapshot, events):
         for position, identity in expiries:
             effect_position = order.get(identity)
             if effect_position is not None and (position < damage_position) != (
-                effect_position < burning_position
+                effect_position < burning_positions[phase_actor]
             ):
                 _invalid("TurnStart effect order differs from the authoritative effect list")
 
@@ -103,9 +102,11 @@ def verify_burning_speed_order(snapshot, events):
             verify_phase()
             phase_actor = event.actor_id if event.phase == "turn_start" else None
             damage_position, expiries = None, []
-        elif phase_actor == burning[0].target_id and event.type == "damage_applied":
+        elif phase_actor in burning_positions and event.type == "damage_applied":
+            if damage_position is not None:
+                _invalid("Burning repeated damage at one TurnStart")
             damage_position = position
-        elif phase_actor == burning[0].target_id and isinstance(event, EffectExpired):
+        elif phase_actor in burning_positions and isinstance(event, EffectExpired):
             expiries.append((position, event.identity))
 
 
@@ -138,7 +139,12 @@ def _native_expiry(snapshot, effects, boundaries):
 
 
 def speed_effect_pass_admission(
-    request, result, *, verified_start_damage=False, burning_snapshot=None
+    request,
+    result,
+    *,
+    verified_start_damage=False,
+    burning_snapshot=None,
+    burning_applications=None,
 ):
     """Bind speed effects to actual phases, with optional separately checked damage."""
     snapshot = request.state_snapshot
@@ -186,9 +192,9 @@ def speed_effect_pass_admission(
     if actual_expiries != expected_expiries:
         _invalid("Speed effect expiry evidence differs from the actual Turn phases")
     if verified_start_damage:
-        if burning_snapshot is None:
+        if burning_snapshot is None or burning_applications is None:
             _invalid("Burning order requires the original effect list")
-        verify_burning_speed_order(burning_snapshot, events)
+        verify_burning_speed_order(burning_snapshot, events, burning_applications)
     operations = result.state_delta.operations
     if [op for op in operations if type(op) is delta.CombatDurationClockUpdate] != clocks or tuple(
         op for op in operations if type(op) is delta.EffectLifecycleUpdate

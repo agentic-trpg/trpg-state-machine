@@ -95,7 +95,7 @@ def _owner_died(owner, operations, events):
 def _verify_owner_turn_start(
     request, operations, events, start, turn_handoff, *, verified_followup_handoff=False
 ):
-    """Require the owner's first legal entry; the caller verifies any later knockout handoff."""
+    """Require the owner's entry, deferring a multi-entry handoff to its caller."""
     combat = request.state_snapshot.combat_state
     turns = [op for op in operations if type(op) is delta.TurnUpdate]
     if len(turns) != 1:
@@ -120,7 +120,9 @@ def _verify_owner_turn_start(
         handoff_input.dead_ids,
         handoff_input.current_turn_index + 1,
     )
-    if incoming is None or handoff_input.initiative_ids[incoming[0]] != start.actor_id:
+    if not verified_followup_handoff and (
+        incoming is None or handoff_input.initiative_ids[incoming[0]] != start.actor_id
+    ):
         _invalid("Shield expiry must match the verified incoming turn")
     if (
         not verified_followup_handoff

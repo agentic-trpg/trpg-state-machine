@@ -3,15 +3,9 @@
 from dataclasses import dataclass
 
 from dnd5e_engine import evaluation_delta as delta
-from dnd5e_engine.damage_rules import (
-    damage_balances,
-    death_record,
-    with_event_condition,
-    zero_hp_damage,
-)
 from dnd5e_engine.effect_lifecycle import effect_reference
-from dnd5e_engine.evaluation_actor import actor_state, combatant
-from dnd5e_engine.evaluation_burning import BURNING_DAMAGE_SOURCE, burning_turn_input
+from dnd5e_engine.evaluation_actor import combatant
+from dnd5e_engine.evaluation_burning import burning_turn_input
 from dnd5e_engine.evaluation_contracts import ProposedEvents
 from dnd5e_engine.evaluation_delta import AttackBudgetState
 from dnd5e_engine.evaluation_initial_state import initial_combat_state
@@ -21,18 +15,16 @@ from dnd5e_engine.evaluation_rng import RNGTransition
 from dnd5e_engine.evaluation_state import (
     CombatSetupState,
     CombatSnapshot,
-    DeathSaveRecord,
     NPCStatBlockBinding,
     ObjectState,
     PersistentAreasState,
     TimedActivitiesState,
 )
-from dnd5e_engine.events import Death, RoundStarted, TurnPhase, TurnStarted
-from dnd5e_engine.rules.conditions import active_condition_names, conditions_block_actions
+from dnd5e_engine.events import RoundStarted, TurnPhase, TurnStarted
 from dnd5e_engine.turn_rules import fresh_turn_budget
-from dnd5e_engine.types.conditions import ActiveCondition
 from pydantic import TypeAdapter, ValidationError
 
+from .burning_adoption import inspect_burning_phases, life_delta_changes
 from .combat import StartCombat
 from .damage_adoption import DAMAGE_OPERATIONS
 from .errors import StateMachineError
@@ -234,11 +226,18 @@ def opening_changes(snapshot, payload, rng, proposal, loader):
     if not set(entered) <= set(combat.initiative_ids):
         _invalid("Opening events refer to an actor outside initiative")
     scope = _OpeningDeltaScope(snapshot, actor_id, payload)
-    life_target, turn_damage = _verify_opening_life(scope, proposed, detached, loader)
-    if turn_damage is not None and snapshot.duration_clocks:
-        verify_burning_speed_order(snapshot, events)
+    life = inspect_burning_phases(snapshot, proposed, loader, _opening_start_evidence(proposed))
+    life_adoption = life_delta_changes(
+        snapshot,
+        proposed,
+        life,
+        effect_targets={effect.target_id for effect in snapshot.effect_states},
+    )
+    if life.damage_sources and snapshot.duration_clocks:
+        _, applications = burning_turn_input(snapshot, loader)
+        verify_burning_speed_order(snapshot, events, applications)
     boundaries, expiry_events = _boundary_evidence(
-        events, 0, verified_start_damage=turn_damage is not None
+        events, 0, verified_start_damage=bool(life.damage_sources)
     )
     clocks, expiries = _elapsed_updates(snapshot, boundaries)
     ordinal = {clock.identity: index for index, clock in enumerate(snapshot.duration_clocks)}
@@ -250,12 +249,15 @@ def opening_changes(snapshot, payload, rng, proposal, loader):
     base = delta_changes(
         scope,
         proposed,
-        effect_operations=(delta.CombatDurationClockUpdate,),
-        turn_life_target=life_target,
-        turn_damage=turn_damage,
+        effect_operations=(
+            *DAMAGE_OPERATIONS,
+            delta.ConditionsUpdate,
+            delta.CombatDurationClockUpdate,
+        ),
         turn_budget_actors=entered,
         allow_empty=True,
     )
+    base = (*base, *life_adoption.changes)
     _verify_opening_candidate(snapshot, detached, base, clocks)
     _verify_opening_budgets(snapshot, detached, loader)
     edits = (("combat_duration_clock", op.expected.identity, "update", op) for op in clocks)
@@ -282,159 +284,6 @@ def _opening_start_evidence(result):
         else:
             packets[active].append(event)
     return packets
-
-
-def _verify_opening_life(scope, result, candidate, loader):
-    """Check that actual entrant packets account for life changes before adoption."""
-    from .rules_adapter import _death_save_evidence
-
-    snapshot = scope.state_snapshot
-    initial = {actor.entity_id: actor for actor in snapshot.character_states}
-    actors = {actor_id: combatant(actor) for actor_id, actor in initial.items()}
-    _, burning = burning_turn_input(snapshot, loader)
-    packets = _opening_start_evidence(result)
-    turn_ends = {
-        (event.actor_id, event.round_number)
-        for event in result.proposed_events
-        if type(event) is TurnPhase and event.phase == "turn_end"
-    }
-    life_target, damage_scope, rolled = None, None, False
-    deaths, processed, sequence = [], frozenset(), 0
-    for (actor_id, round_number), packet in packets.items():
-        actor = actors[actor_id]
-        if (
-            actor.entity_type == "Character"
-            and actor.hp_current == 0
-            and actor.is_alive
-            and not actor.death_saves.get("is_stable")
-        ):
-            damage_at = next(
-                (i for i, event in enumerate(packet) if event.type == "damage_applied"),
-                len(packet),
-            )
-            previous = (
-                DeathSaveRecord.model_validate(actor.death_saves) if actor.death_saves else None
-            )
-            outcome, life = _death_save_evidence(actor_id, previous, packet[:damage_at])
-            hp = 1 if outcome == "critical_success" else actor.hp_current
-            actor = actor.model_copy(
-                update={
-                    "is_alive": life.is_alive,
-                    "death_saves": life.death_saves.model_dump(),
-                    "hp_current": hp,
-                }
-            )
-            if outcome == "critical_success":
-                actor = _revived_actor(actor)
-            if not actor.is_alive:
-                deaths.append((packet[damage_at - 1], actor, None))
-            packet = packet[damage_at:]
-            rolled = True
-            life_target = actor_id
-        if actor.is_alive and actor_id in burning and not packet:
-            _invalid("Opening omitted Burning on an eligible actual TurnStart")
-        if packet:
-            source_id = burning.get(actor_id)
-            if damage_scope not in (None, (source_id, actor_id)) or source_id is None:
-                _invalid("Opening damage is outside the bound Burning application")
-            damage_scope = (source_id, actor_id)
-            sequence += 1
-            actor, processed = _verify_opening_damage(
-                actor, source_id, packet, processed, sequence, round_number
-            )
-            if not actor.is_alive:
-                deaths.append((packet[-1], actor, source_id))
-        if actor.is_alive:
-            can_act = actor.hp_current > 0 and not conditions_block_actions(
-                active_condition_names(actor.conditions)
-            )
-            if can_act == ((actor_id, round_number) in turn_ends):
-                _invalid("Opening handoff differs from its actual entrant's action eligibility")
-        actors[actor_id] = actor
-    if result.rng_transition.state_changed != (rolled or sequence > 0):
-        _invalid("Opening RNG changed independently of actual entry consequences")
-    _verify_life_facts(candidate, initial, actors, deaths, processed, sequence)
-    return life_target, damage_scope
-
-
-def _revived_actor(actor):
-    """Restore the same independent conditions identified by a critical save."""
-    conditions = [c for c in actor.conditions if c.condition != "unconscious"]
-    if not any(c.condition == "prone" for c in conditions):
-        conditions.append(
-            ActiveCondition(condition="prone", source_entity_id="implied:revive", scope="combat")
-        )
-    return actor.model_copy(update={"conditions": conditions})
-
-
-def _verify_opening_damage(actor, source_id, packet, processed, sequence, round_number):
-    """Check one Burning packet against its target, source, HP balance and zero-HP evidence."""
-    event = packet[0]
-    target_id = actor.entity_id
-    if (
-        not actor.is_alive
-        or event.type != "damage_applied"
-        or event.target_id != target_id
-        or event.source_actor_id != source_id
-        or event.source_id != BURNING_DAMAGE_SOURCE
-        or event.source_parent_id is not None
-        or event.damage_instance_id != f"damage:{sequence}:{source_id}:{target_id}"
-        or event.damage_type != "fire"
-        or event.is_crit
-    ):
-        _invalid("Opening Burning lacks its bound source or eligible target")
-    hp_before = actor.hp_current
-    hp, temp, unabsorbed = damage_balances(hp_before, actor.temp_hp, event.amount)
-    actor = actor.model_copy(
-        update={
-            "hp_current": hp,
-            "temp_hp": temp,
-            "last_damaged_by": source_id if source_id != target_id else actor.last_damaged_by,
-        }
-    )
-    if hp > 0:
-        expected = ()
-    elif actor.entity_type != "Character":
-        actor = actor.model_copy(update={"is_alive": False})
-        expected = (Death(target_id=target_id, reason="damage"),)
-    else:
-        consequence = zero_hp_damage(
-            actor, event, hp_before=hp_before, damage_after_temp=unabsorbed, processed=processed
-        )
-        actor, expected, processed = consequence.actor, consequence.events, consequence.processed
-        if any(event.type == "condition_applied" for event in expected):
-            actor = with_event_condition(actor, "unconscious", round_number=round_number)
-    if tuple(packet[1:]) != expected:
-        _invalid("Opening Burning has inconsistent zero-HP evidence")
-    return actor, processed
-
-
-def _verify_life_facts(candidate, initial, actors, deaths, processed, sequence):
-    """Bind folded HP, conditions, attribution and the death ledger to the candidate."""
-    life_fields = (
-        "hp_current",
-        "temp_hp",
-        "is_alive",
-        "death_saves",
-        "conditions",
-        "last_damaged_by",
-    )
-    for actor in candidate.character_states:
-        expected = actor_state(actors[actor.entity_id], initial[actor.entity_id])
-        if any(getattr(actor, field) != getattr(expected, field) for field in life_fields):
-            _invalid("Opening actor life facts differ from the ordered entry evidence")
-    records = [
-        death_record(actor, event, location_id=candidate.scene_state.scene_id, killer_id=killer)
-        for event, actor, killer in deaths
-    ]
-    combat = candidate.combat_state
-    if (
-        combat.deaths_recorded != records
-        or combat.dead_ids != {record.target_id for record in records}
-        or combat.damage_instance_sequence != sequence
-        or combat.processed_zero_hp_damage_instances != processed
-    ):
-        _invalid("Opening encounter life ledger differs from its ordered entry evidence")
 
 
 def _verify_opening_candidate(snapshot, candidate, changes, clocks):
