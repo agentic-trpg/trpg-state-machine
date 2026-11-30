@@ -553,8 +553,8 @@ def test_full_hp_still_pays_and_draws(tmp_path, context):
         assert sm.read_rng_context(sid, package, context=context) != rng
 
 
-def test_only_living_caster_wraps_round_and_pays_slot(tmp_path, context):
-    """A paid cast retains Turn; Pass alone wraps the lone survivor's round."""
+def test_only_living_caster_terminal_pass_closes_round_and_pays_slot(tmp_path, context):
+    """The paid cast retains Turn; terminal Pass closes that Round once."""
     sm, sid, package, _, _ = cure_world(tmp_path, context, solo_dead=True)
     with sm:
         command = cast_command(sm, sid, package, context)
@@ -578,17 +578,19 @@ def test_only_living_caster_wraps_round_and_pays_slot(tmp_path, context):
         assert after.combat_state.expended_resources[command.actor_id]["spell_slot:1"] == 1
         assert sm.read_rng_context(sid, package, context=context) != before_rng
         assert sm.submit_command(command, package, context=context) == receipt
-        passed = sm.submit_command(
-            pass_command(sm, sid, package, context, command.actor_id),
-            package,
-            context=context,
-        )
+        clock = sm.world_time.read(sid, package, context=context).game_tick
+        pass_input = pass_command(sm, sid, package, context, command.actor_id)
+        passed = sm.submit_command(pass_input, package, context=context)
         assert passed.status == "committed", passed
         wrapped = sm.read_combat_snapshot(sid, package, context=context)
-        assert wrapped.combat_state.round_number == before.combat_state.round_number + 1
+        assert wrapped.combat_state.round_number == before.combat_state.round_number
         assert wrapped.combat_state.current_turn_index == before.combat_state.current_turn_index
-        assert actor(wrapped, command.actor_id).action_available
+        assert wrapped.combat_state.ended
+        assert not actor(wrapped, command.actor_id).action_available
         assert pool(wrapped) == pool(after)
+        assert sm.read_session(sid, package, context=context).phase == "exploration"
+        assert sm.world_time.read(sid, package, context=context).game_tick == clock + 6
+        assert sm.submit_command(pass_input, package, context=context) == passed
 
 
 def test_spent_next_actor_receives_ordinary_turn_reset(tmp_path, context):

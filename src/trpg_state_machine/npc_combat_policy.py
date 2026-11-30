@@ -28,6 +28,29 @@ class EnemyTurnResult:
 class NPCCombatPolicyRuntime:
     """Project one adopted goal and submit at most move, attack, and Pass."""
 
+    def _policy_closed_combat(self, session_id, receipts):
+        """Recognize a terminal combat event owned by a committed policy stage.
+
+        Follow only that stage's durable event identities, so another command
+        ending the same Turn cannot make this policy run appear completed.
+        """
+        with self._transaction():
+            for receipt in receipts:
+                if receipt.status != "committed":
+                    continue
+                for seq in receipt.event_seqs:
+                    event = self._read_event(session_id, seq)
+                    if event.source_command_id != receipt.command_id:
+                        raise StateMachineError(
+                            "invalid_event", "Policy receipt event has another command source"
+                        )
+                    if (
+                        event.event_type == "combat.engine_event"
+                        and event.payload.get("engine_event", {}).get("type") == "combat_ended"
+                    ):
+                        return True
+        return False
+
     def _enemy_policy(self, session_id, npc_id, package, context):
         """Read only the controlled NPC's current policy goal and source version."""
         with self._transaction():
@@ -71,8 +94,9 @@ class NPCCombatPolicyRuntime:
 
         The caller fixes the combat and Turn identity before invoking or retrying.
         Durable stage receipts take priority over current state, so a lost reply
-        after Pass still returns the original result. A refused active action
-        skips further tactics and tries Pass only on the same live Turn.
+        after Pass or a terminal policy action returns the original result. A
+        refused active action skips further tactics and tries Pass only on the
+        same live Turn.
         """
         if type(attack_id) is not str or not attack_id:
             raise StateMachineError("invalid_request", "An attack source is required")
@@ -133,6 +157,8 @@ class NPCCombatPolicyRuntime:
                 expected_turn_serial,
                 meta_version,
             )
+        if self._policy_closed_combat(session_id, receipts):
+            return EnemyTurnResult("completed", tuple(receipts), expected_turn_serial, meta_version)
         snapshot = self.read_combat_snapshot(session_id, package, context=context)
         combat = snapshot.combat_state
         serial = expected_turn_serial
@@ -158,6 +184,8 @@ class NPCCombatPolicyRuntime:
                         return EnemyTurnResult("blocked", tuple(receipts), serial, meta_version)
                     mode = "hold"
                 continue
+            if self._policy_closed_combat(session_id, receipts):
+                return EnemyTurnResult("completed", tuple(receipts), serial, meta_version)
             snapshot = self.read_combat_snapshot(session_id, package, context=context)
             combat = snapshot.combat_state
             if (

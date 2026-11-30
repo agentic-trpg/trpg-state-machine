@@ -17,6 +17,7 @@ from test_hold_effect_candidate import (
     pass_command,
 )
 
+import trpg_state_machine.rule_execution as rule_execution
 from trpg_state_machine.errors import StateMachineError
 
 
@@ -228,7 +229,9 @@ def test_hold_damage_and_concentration_drop_roll_back_together(tmp_path, context
         assert sm.submit_command(attack, package, context=context) == receipt
 
 
-def _assert_result_committed(sm, sid, package, context, before_rng, receipt, proposal):
+def _assert_result_committed(
+    sm, sid, package, context, before_rng, receipt, proposal, closure=None
+):
     """Compare one public receipt, ordered rules evidence and durable RNG transition."""
     assert (receipt.status, receipt.error_code) == ("committed", None)
     events = sm.read_events(sid, package, context=context)
@@ -237,8 +240,9 @@ def _assert_result_committed(sm, sid, package, context, before_rng, receipt, pro
         for event in events
         if event.source_command_id == receipt.command_id and "engine_event" in event.payload
     ]
+    proposed = (*proposal.proposed_events, *(closure.proposed_events if closure else ()))
     assert [event.payload["engine_event"] for event in engine_events] == [
-        event.model_dump(mode="json") for event in proposal.proposed_events
+        event.model_dump(mode="json") for event in proposed
     ]
     assert (
         tuple(event.event_seq for event in events if event.source_command_id == receipt.command_id)
@@ -280,16 +284,17 @@ def test_hold_attack_knockout_ends_exact_group_atomically(
         assert before.combat_state.concentration_chain[caster] == [identity]
         assert _effect_counts(sm, sid) == (1, 1)
 
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = rule_execution.evaluate_attack_with_gate
         proposals = []
 
-        async def observe(request):
-            """Record the fixed engine result without changing public command evaluation."""
-            result = await evaluate(request)
-            proposals.append(result)
-            return result
+        async def observe(*args, **kwargs):
+            """Record the genuine gated attack result used by the public command."""
+            evaluated = await evaluate(*args, **kwargs)
+            if isinstance(evaluated, tuple):
+                proposals.append(evaluated[1])
+            return evaluated
 
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        monkeypatch.setattr(rule_execution, "evaluate_attack_with_gate", observe)
         # The attack commits the knockout and graph deletion. The save belongs to Pass.
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_knockout_receipt BEFORE INSERT ON command_receipts "
@@ -469,7 +474,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         )
         with pytest.raises(StateMachineError):
             sm.submit_command(save, package, context=context)
-        assert len(proposals) == 1 and proposals[0].status == "accepted"
+        assert len(proposals) == 2 and all(p.status == "accepted" for p in proposals)
         assert sm.read_combat_snapshot(sid, package, context=context) == dying
         assert sm.read_rng_context(sid, package, context=context) == dying_rng
         assert sm.read_events(sid, package, context=context) == before_events
@@ -478,8 +483,10 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
 
         sm._conn.execute("DROP TRIGGER fail_save_receipt")
         receipt = sm.submit_command(save, package, context=context)
-        assert proposals[0] == proposals[1]
-        _assert_result_committed(sm, sid, package, context, dying_rng, receipt, proposals[1])
+        assert proposals[:2] == proposals[2:]
+        _assert_result_committed(
+            sm, sid, package, context, dying_rng, receipt, proposals[2], proposals[3]
+        )
         after = sm.read_combat_snapshot(sid, package, context=context)
         actor = next(a for a in after.character_states if a.entity_id == caster)
         assert (actor.hp_current, actor.is_alive) == (0, False)
@@ -501,25 +508,25 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         )
         committed = stored_state(db)
         assert sm.submit_command(save, package, context=context) == receipt
-        assert len(proposals) == 2 and stored_state(db) == committed
+        assert len(proposals) == 4 and stored_state(db) == committed
 
         close = close_command(sm, sid, package, context, "hold.knockout.close")
         xp = sm.read_session(sid, package, context=context).character.xp
         clock = sm.world_time.read(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
         closure_receipt = sm.submit_command(close, package, context=context)
-        _assert_result_committed(sm, sid, package, context, rng, closure_receipt, proposals[2])
-        (closure,) = proposals[2].state_delta.operations
+        assert closure_receipt.error_code == "combat_ended"
+        (closure,) = proposals[3].state_delta.operations
         assert closure.reason == "defeat_tpk"
         assert closure.xp_increments == {}
         assert closure.historical.residual_hp == {caster: 0}
         assert sm.read_combat_snapshot(sid, package, context=context).combat_state.ended
         final = sm.read_session(sid, package, context=context)
         assert (final.phase, final.character.xp) == ("exploration", xp)
-        assert sm.world_time.read(sid, package, context=context).game_tick == clock.game_tick + 6
+        assert sm.world_time.read(sid, package, context=context).game_tick == clock.game_tick
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.submit_command(close, package, context=context) == closure_receipt
-        assert len(proposals) == 3
+        assert len(proposals) == 5 and proposals[-1].error.code == "combat_ended"
 
 
 @pytest.mark.parametrize("mutation", ["cast_hp", "pass_damage", "pass_omits_turn", "plain_pass"])

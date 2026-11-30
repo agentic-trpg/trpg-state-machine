@@ -21,6 +21,7 @@ from trpg_state_machine.package import _validate
 
 
 def modern_setup(tmp_path, base, context, *, tpk=False, terminal=True):
+    """Seed an already terminal legacy encounter for explicit-close admission tests."""
     assets = modern_loader()
     data = modern_data(base, assets, npc_hp=1 if terminal else 50)
     if tpk:
@@ -37,10 +38,32 @@ def modern_setup(tmp_path, base, context, *, tpk=False, terminal=True):
     sid = create(sm, package, context)
     assert initialize(sm, sid, package, context).status == "committed"
     if terminal:
-        command = (
-            npc_command(sm, sid, package, context) if tpk else pc_attack(sm, sid, package, context)
+        pc = sm.read_session(sid, package, context=context).pc_actor_id
+        snapshot = sm.read_combat_snapshot(sid, package, context=context)
+        scene_id = snapshot.scene_state.scene_id
+        victim = pc if tpk else NPC
+        victim_kind = next(
+            actor.entity_type.lower()
+            for actor in snapshot.character_states
+            if actor.entity_id == victim
         )
-        assert sm.submit_command(command, package, context=context).status == "committed"
+        with sm._transaction(write=True):
+            sm._characters.set_hp(sid, victim, 0)
+            sm._characters.update_life_state(sid, victim, "is_alive", False)
+            sm._combat_records.update_rule_state(sid, "dead_ids", [victim])
+            sm._combat_records.update_rule_state(
+                sid,
+                "deaths_recorded",
+                [
+                    {
+                        "target_id": victim,
+                        "target_kind": victim_kind,
+                        "location_id": scene_id,
+                        "reason": "damage",
+                        "killer_id": NPC if tpk else pc,
+                    }
+                ],
+            )
     return sm, sid, package, assets, data
 
 
@@ -94,7 +117,7 @@ def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, 
 
         sm._rules._evaluate_dnd = capture
         receipt = sm.submit_command(command, package, context=context)
-        assert receipt.status == "committed"
+        assert receipt.status == "committed", (receipt, results[0].error)
         closure = next(op for op in results[0].state_delta.operations if op.kind == "combat.close")
         assert closure.reason == ("defeat_tpk" if tpk else "victory")
         after = sm.read_combat_snapshot(sid, package, context=context)
@@ -297,19 +320,13 @@ def test_closure_does_not_invent_a_turn_end(tmp_path, package_data, context, dea
                 )
                 sm._combat_records.update_rule_state(sid, "turn_serial", combat.turn_serial + 1)
         else:
-            passed = sm.submit_command(
-                TypedCommand(
+            combat = sm.read_combat_snapshot(sid, package, context=context).combat_state
+            with sm._transaction(write=True):
+                sm._combat_records.update_rule_state(
                     sid,
-                    "pass.terminal",
-                    session.pc_actor_id,
-                    "combat.intent",
-                    CombatIntentPayload(intent_type="pass"),
-                    session.world_version,
-                ),
-                package,
-                context=context,
-            )
-            assert passed.status == "committed", passed
+                    "last_ended_turn",
+                    [combat.round_number, session.pc_actor_id],
+                )
         before = sm.read_combat_snapshot(sid, package, context=context).combat_state
         current = before.initiative_ids[before.current_turn_index]
         assert current == (NPC if dead_cursor else session.pc_actor_id)
@@ -378,7 +395,7 @@ def test_nonterminal_conflict_and_revoked_npc_grant(tmp_path, package_data, cont
 
 
 def test_dynamic_start_attack_close_restores_exploration(tmp_path, package_data, context):
-    """A real public opening and attack feed the existing terminal close path."""
+    """The killing attack closes its active Round and returns to exploration."""
     assets = modern_loader()
     data = opening_data(package_data, assets)
     enemy = data["rule_bindings"]["noncombat_foundation"]["snapshot"]["character_states"][1]
@@ -392,21 +409,26 @@ def test_dynamic_start_attack_close_restores_exploration(tmp_path, package_data,
         opening = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
         assert sm.submit_command(opening, package, context=host).status == "committed"
         attack = pc_attack(sm, sid, package, host)
-        assert sm.submit_command(attack, package, context=host).status == "committed"
+        clock = sm.world_time.read(sid, package, context=host).game_tick
+        receipt = sm.submit_command(attack, package, context=host)
+        assert receipt.status == "committed", receipt
+        assert [event["type"] for event in _closure_events(sm, sid, package, host, receipt)][
+            -2:
+        ] == ["round_ended", "combat_ended"]
+        assert sm.world_time.read(sid, package, context=host).game_tick == clock + 6
+        assert sm.submit_command(attack, package, context=host) == receipt
         closing = close_command(sm, sid, package, host)
-        receipt = sm.submit_command(closing, package, context=host)
-        assert receipt.status == "committed"
+        assert sm.submit_command(closing, package, context=host).error_code == "combat_ended"
         assert sm.read_session(sid, package, context=host).phase == "exploration"
-        assert sm.submit_command(closing, package, context=host) == receipt
     with StateMachine(path, dnd_loader=assets) as reopened:
         assert (
-            reopened.get_command_receipt(sid, closing.command_id, package, context=host) == receipt
+            reopened.get_command_receipt(sid, attack.command_id, package, context=host) == receipt
         )
         assert reopened.read_session(sid, package, context=host).phase == "exploration"
 
 
 def test_dynamic_start_npc_kill_closes_defeat(tmp_path, package_data, context):
-    """A real NPC attack can end the sole PC before the same close path runs."""
+    """A lethal NPC attack closes defeat in its own public command."""
     assets = modern_loader()
     data = opening_data(package_data, assets)
     hero = data["rule_bindings"]["noncombat_foundation"]["snapshot"]["character_states"][0]
@@ -420,19 +442,21 @@ def test_dynamic_start_npc_kill_closes_defeat(tmp_path, package_data, context):
         opening = start_command(sm, sid, package, host)
         assert sm.submit_command(opening, package, context=host).status == "committed"
         attack = npc_command(sm, sid, package, host)
-        assert sm.submit_command(attack, package, context=host).status == "committed"
+        clock = sm.world_time.read(sid, package, context=host).game_tick
+        receipt = sm.submit_command(attack, package, context=host)
+        assert receipt.status == "committed", receipt
+        assert sm.world_time.read(sid, package, context=host).game_tick == clock + 6
         state = sm.read_combat_snapshot(sid, package, context=host)
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         assert pc in state.combat_state.dead_ids
         assert next(a for a in state.character_states if a.entity_id == pc).hp_current == 0
         closing = close_command(sm, sid, package, host)
-        receipt = sm.submit_command(closing, package, context=host)
-        assert receipt.status == "committed"
+        assert sm.submit_command(closing, package, context=host).error_code == "combat_ended"
         assert sm.read_session(sid, package, context=host).phase == "exploration"
-        assert sm.submit_command(closing, package, context=host) == receipt
+        assert sm.submit_command(attack, package, context=host) == receipt
     with StateMachine(path, dnd_loader=assets) as reopened:
         assert (
-            reopened.get_command_receipt(sid, closing.command_id, package, context=host) == receipt
+            reopened.get_command_receipt(sid, attack.command_id, package, context=host) == receipt
         )
         assert reopened.read_session(sid, package, context=host).phase == "exploration"
 

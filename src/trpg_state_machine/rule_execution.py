@@ -38,7 +38,12 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationRequest,
     SavePayload,
 )
-from dnd5e_engine.evaluation_delta import ConditionsUpdate, TurnUpdate, WorldRestEffectEnd
+from dnd5e_engine.evaluation_delta import (
+    ConditionsUpdate,
+    DeathLedgerUpdate,
+    TurnUpdate,
+    WorldRestEffectEnd,
+)
 from dnd5e_engine.evaluation_environmental_contracts import (
     EnvironmentalCreatureTarget,
     EnvironmentalMagicEffectTarget,
@@ -68,6 +73,7 @@ from dnd5e_engine.evaluation_ward_spells import (
     verify_bound_bane_result,
 )
 from dnd5e_engine.events import ObjectIdentified
+from dnd5e_engine.outcome_rules import derive_ended_reason
 from dnd5e_engine.spellcasting import spell_range_ft
 from pydantic import ValidationError
 
@@ -1846,6 +1852,85 @@ class RuleExecution:
                             if exc.code == "invalid_rule_result":
                                 raise
                             capability = exc.code
+                terminal_closure = None
+                if (
+                    capability is None
+                    and result is not None
+                    and result.status == "accepted"
+                    and request.operation_kind == "combat.intent"
+                    and request.payload.intent_type in {"pass", "attack", "cast_spell"}
+                ):
+                    combat_before = request.state_snapshot.combat_state
+                    death_updates = tuple(
+                        operation
+                        for operation in result.state_delta.operations
+                        if type(operation) is DeathLedgerUpdate
+                    )
+                    if len(death_updates) > 1:
+                        raise StateMachineError(
+                            "invalid_rule_result", "Action proposed multiple death ledgers"
+                        )
+                    dead_ids = (
+                        death_updates[0].dead_ids if death_updates else combat_before.dead_ids
+                    )
+                    terminal = bool(
+                        death_updates or request.payload.intent_type == "pass"
+                    ) and derive_ended_reason(
+                        (), combat_before.party_ids, combat_before.encounter_ids, dead_ids
+                    ) in {"victory", "defeat_tpk"}
+                    candidate = result.candidate_state
+                    if terminal and candidate is None:
+                        raise StateMachineError(
+                            "invalid_rule_result", "Terminal action omitted its candidate"
+                        )
+                    if candidate is not None and not terminal:
+                        raise StateMachineError(
+                            "invalid_rule_result", "Nonterminal action supplied a closure candidate"
+                        )
+                    if terminal:
+                        combat = candidate.combat_state
+                        if (
+                            combat.party_ids != combat_before.party_ids
+                            or combat.encounter_ids != combat_before.encounter_ids
+                            or combat.dead_ids != dead_ids
+                        ):
+                            raise StateMachineError(
+                                "invalid_rule_result", "Closure candidate changed roster or deaths"
+                            )
+                        if request.payload.intent_type != "pass":
+                            if candidate.scene_state != request.state_snapshot.scene_state:
+                                raise StateMachineError(
+                                    "invalid_rule_result", "Action changed its fixed scene"
+                                )
+                            # Action input may overlay a ray or passage onto its grid.
+                            # Closure consumes the encounter's ordinary scene projection.
+                            scene = self.rules._combat_snapshot(row, for_pass=True).scene_state
+                            candidate = candidate.model_copy(update={"scene_state": scene})
+                        successor = rng.model_copy(
+                            update={
+                                "state": result.rng_transition.next_state,
+                                "version": rng.version + int(result.rng_transition.state_changed),
+                            }
+                        )
+                        close_request = self.rules.request(
+                            replace(
+                                command,
+                                command_type="combat.close",
+                                payload=CombatClosePayload(kind="combat.close"),
+                            ),
+                            package,
+                            candidate,
+                            successor,
+                            row=row,
+                        )
+                        close_result = await self.rules._evaluate_dnd(copy.deepcopy(close_request))
+                        if close_result.status != "accepted":
+                            capability = close_result.error.code
+                        else:
+                            close_result, close_changes = validate_dnd_result(
+                                close_request, close_result, loader=self.rules.loader
+                            )
+                            terminal_closure = (candidate, close_result, close_changes)
             self.rules._verify_dnd_binding(package, row)
         choice_requested = result is not None and result.status == "needs_choice"
         bardic_candidate = (
@@ -2178,6 +2263,8 @@ class RuleExecution:
                                 "version_conflict", "Object check dependencies changed"
                             )
                     round_ends = closed_rounds(result)
+                    if terminal_closure is not None:
+                        round_ends = (*round_ends, *closed_rounds(terminal_closure[1]))
                     time_events = []
                     if rest:
                         expiries = prepare_rest_time_expiries(self.world, request, rest_plan)
@@ -2402,6 +2489,23 @@ class RuleExecution:
                     # original rule result's candidate RNG successor. Never
                     # overwrite a mechanism successor with this earlier state.
                     self.runtime.advance_rule_rng(command.session_id, result.rng_transition, rng)
+                    if terminal_closure is not None:
+                        candidate, close_result, close_changes = terminal_closure
+                        if self.rules._combat_snapshot(row, for_pass=True) != candidate:
+                            raise StateMachineError(
+                                "invalid_rule_result", "Staged action differs from closure input"
+                            )
+                        self.rules._apply_dnd_changes(
+                            row,
+                            close_changes,
+                            command_id=command.command_id,
+                            snapshot=candidate,
+                        )
+                    rule_events = (
+                        (*result.proposed_events, *terminal_closure[1].proposed_events)
+                        if terminal_closure is not None
+                        else result.proposed_events
+                    )
                     if casting_finish and isinstance(result.proposed_events[-1], ObjectIdentified):
                         self.world.spell_casts.record_identification(
                             command.session_id,
@@ -2503,7 +2607,7 @@ class RuleExecution:
                             phase="engine.intermediate_phase_unavailable",
                             unresolved=True,
                         )
-                        for event in result.proposed_events
+                        for event in rule_events
                         if not isinstance(event, ObjectIdentified)
                     ]
                     pass_audit_count = (

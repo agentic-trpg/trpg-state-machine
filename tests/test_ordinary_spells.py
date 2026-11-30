@@ -121,14 +121,15 @@ def observe_evaluation(sm, monkeypatch):
     return observed
 
 
-def assert_committed_events(sm, sid, package, context, receipt, result):
+def assert_committed_events(sm, sid, package, context, receipt, result, closure=None):
     """Compare the exact engine events linked to the successful command receipt."""
     committed = tuple(
         e.payload["engine_event"]
         for e in sm.read_events(sid, package, context=context)
         if e.event_seq in receipt.event_seqs and e.event_type == "combat.engine_event"
     )
-    assert committed == tuple(event.model_dump(mode="json") for event in result.proposed_events)
+    proposed = (*result.proposed_events, *(closure.proposed_events if closure else ()))
+    assert committed == tuple(event.model_dump(mode="json") for event in proposed)
 
 
 def assert_npc_death(before, after, result, caster):
@@ -266,21 +267,26 @@ def test_save_damage_commits_death_and_skips_dead_enemy(tmp_path, context, monke
         )
 
 
-def test_last_enemy_spell_defeat_allows_close_without_pass(tmp_path, context):
-    """The current actor can close a decided encounter after a lethal spell."""
+def test_last_enemy_spell_defeat_closes_without_pass(tmp_path, context):
+    """The lethal spell closes its Round without an extra Pass or close command."""
     sm, sid, package, _, _ = cure_world(
         tmp_path, context, extra_spells=("sacred-flame",), rng_seed=2, target_hp=1
     )
     with sm:
         cast = damage_command(sm, sid, package, context, key="last-enemy")
-        assert sm.submit_command(cast, package, context=context).status == "committed"
+        clock = sm.world_time.read(sid, package, context=context).game_tick
+        cast_receipt = sm.submit_command(cast, package, context=context)
+        assert cast_receipt.status == "committed", cast_receipt
         after_cast = sm.read_combat_snapshot(sid, package, context=context)
         assert NPC in after_cast.combat_state.dead_ids
         assert after_cast.combat_state.current_turn_index == 0
+        assert after_cast.combat_state.ended
+        assert sm.world_time.read(sid, package, context=context).game_tick == clock + 6
         close = close_command(sm, sid, package, context, "close-after-spell")
         receipt = sm.submit_command(close, package, context=context)
-        assert receipt.status == "committed", receipt
+        assert receipt.error_code == "combat_ended"
         assert sm.submit_command(close, package, context=context) == receipt
+        assert sm.submit_command(cast, package, context=context) == cast_receipt
         assert sm.read_session(sid, package, context=context).phase == "exploration"
 
 
@@ -408,7 +414,7 @@ def test_lethal_slotted_damage_receipt_failure_rolls_back_and_replays(
         )
         with pytest.raises(StateMachineError) as failure:
             sm.submit_command(command, package, context=context)
-        (first,) = observed
+        first, first_close = observed
         assert first.status == "accepted"
         assert str(failure.value.__cause__) == "injected after damage, payment and events"
         assert sm.read_combat_snapshot(sid, package, context=context) == before
@@ -428,8 +434,9 @@ def test_lethal_slotted_damage_receipt_failure_rolls_back_and_replays(
         sm._conn.execute("DROP TRIGGER fail_inflict_receipt")
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
-        retried = observed[1]
+        retried, retried_close = observed[2:]
         assert retried == first
+        assert retried_close == first_close
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert_npc_death(before, after, retried, command.actor_id)
         assert after.combat_state.initiative_ids[after.combat_state.current_turn_index] == (
@@ -442,10 +449,10 @@ def test_lethal_slotted_damage_receipt_failure_rolls_back_and_replays(
         assert sm.read_rng_context(sid, package, context=context).state == (
             retried.rng_transition.next_state
         )
-        assert_committed_events(sm, sid, package, context, receipt, retried)
+        assert_committed_events(sm, sid, package, context, receipt, retried, retried_close)
         committed = authority(sm, sid)
         assert sm.submit_command(command, package, context=context) == receipt
-        assert len(observed) == 2
+        assert len(observed) == 4
         assert authority(sm, sid) == committed
     with StateMachine(db, dnd_loader=loader) as reopened:
         assert reopened.read_combat_snapshot(sid, package, context=context) == after

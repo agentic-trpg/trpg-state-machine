@@ -247,9 +247,108 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
         strike = sm.submit_command(pc_attack(sm, sid, package, host), package, context=host)
         assert strike.status == "committed", strike
         assert NPC in sm.read_combat_snapshot(sid, package, context=host).combat_state.dead_ids
-        closing = sm.submit_command(close_command(sm, sid, package, host), package, context=host)
-        assert closing.status == "committed", closing
+        assert any(
+            event.event_seq in strike.event_seqs
+            and event.payload.get("engine_event", {}).get("type") == "combat_ended"
+            for event in sm.read_events(sid, package, context=host)
+        )
         assert sm.read_session(sid, package, context=host).phase == "exploration"
+        closing = sm.submit_command(close_command(sm, sid, package, host), package, context=host)
+        assert closing.status == "rejected" and closing.error_code == "combat_ended", closing
+
+
+@pytest.mark.parametrize("lose_reply", [False, True])
+def test_terminal_enemy_attack_completes_policy_without_pass_and_replays(
+    tmp_path, context, lose_reply
+):
+    """A lethal policy attack owns the close and needs no subsequent Pass."""
+    assets = modern_loader()
+    data = opening_data(yaml.safe_load(SOURCE.read_text("utf-8")), assets)
+    data.pop("time_binding")
+    data["actors"][0]["initial_cell"] = "1,0"
+    foundation = data["rule_bindings"]["noncombat_foundation"]
+    foundation["rng_state"] = RNGState.capture(Random(9)).model_dump(mode="json")
+    hero = foundation["snapshot"]["character_states"][0]
+    hero.update(hp_current=1, hp_max=1, ac=1)
+    data["pc_templates"][0]["character"]["hp"].update(current=1, max=1)
+    bandit = assets.get_monster("bandit")
+    enemy = foundation["snapshot"]["character_states"][1]
+    enemy.update(
+        {
+            name: value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+            for name, value in monster_rule_facts(bandit).items()
+        },
+        dexterity=bandit.ability_scores.dex,
+        hp_current=bandit.hp,
+        hp_max=bandit.hp,
+        ac=bandit.ac,
+        attack_bonus=None,
+        creature_type=bandit.creature_type,
+        base_speed=bandit.movement.walk,
+        movement_remaining=bandit.movement.walk,
+        senses=bandit.senses.model_dump(mode="json", exclude={"passive_perception"}),
+        damage_resistances=list(bandit.damage_resistances),
+        damage_immunities=list(bandit.damage_immunities),
+        damage_vulnerabilities=list(bandit.damage_vulnerabilities),
+        condition_immunities=list(bandit.condition_immunities),
+        physical_resistances_nonmagical_only=False,
+        granted_features=[],
+    )
+    package = _validate(data)
+    host = replace(context, can_start_combat=True)
+
+    with StateMachine(tmp_path / "lethal-policy.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        _adopt_goal(sm, sid, package, host, "engage")
+        opening = start_command(sm, sid, package, host, initiative_order=(NPC, pc))
+        assert sm.submit_command(opening, package, context=host).status == "committed"
+        before = sm.read_combat_snapshot(sid, package, context=host).combat_state
+        before_tick = sm.world_time.read(sid, package, context=host).game_tick
+        request = dict(
+            context=host,
+            attack_id="scimitar",
+            expected_combat_id=before.combat_id,
+            expected_turn_serial=before.turn_serial,
+        )
+        if lose_reply:
+            submit = sm.submit_command
+
+            def lose_attack_reply(command, *args, **kwargs):
+                """Drop the response after the terminal attack has committed."""
+                receipt = submit(command, *args, **kwargs)
+                if command.command_id.endswith(":attack"):
+                    raise RuntimeError("lost attack reply")
+                return receipt
+
+            sm.submit_command = lose_attack_reply
+            with pytest.raises(RuntimeError, match="lost attack reply"):
+                sm.run_enemy_turn(sid, NPC, package, **request)
+            sm.submit_command = submit
+        result = sm.run_enemy_turn(sid, NPC, package, **request)
+        assert result.status == "completed", result
+        assert tuple(r.command_id.rsplit(":", 1)[-1] for r in result.receipts) == ("attack",)
+        assert result.receipts[0].status == "committed"
+        events = sm.read_events(sid, package, context=host)
+        attack_events = [
+            event.payload["engine_event"]
+            for event in events
+            if event.event_seq in result.receipts[0].event_seqs
+            and event.event_type == "combat.engine_event"
+        ]
+        assert any(event["type"] == "combat_ended" for event in attack_events)
+        assert sm.read_session(sid, package, context=host).phase == "exploration"
+        assert sm.world_time.read(sid, package, context=host).game_tick == before_tick + 6
+        after = sm.read_combat_snapshot(sid, package, context=host)
+        assert sm.run_enemy_turn(sid, NPC, package, **request) == result
+        assert sm.read_combat_snapshot(sid, package, context=host) == after
+        assert sm.read_events(sid, package, context=host) == events
+        assert sm.world_time.read(sid, package, context=host).game_tick == before_tick + 6
+
+    with StateMachine(tmp_path / "lethal-policy.db", dnd_loader=assets) as reopened:
+        assert reopened.run_enemy_turn(sid, NPC, package, **request) == result
+        assert reopened.read_events(sid, package, context=host) == events
+        assert reopened.world_time.read(sid, package, context=host).game_tick == before_tick + 6
 
 
 def test_noncanonical_bandit_move_is_rejected_then_passes_same_turn(tmp_path, context):

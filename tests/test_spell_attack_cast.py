@@ -489,7 +489,7 @@ def test_lethal_spell_attack_rolls_back_late_receipt_failure(
         with pytest.raises(StateMachineError) as failure:
             sm.submit_command(command, package, context=context)
         assert str(failure.value.__cause__) == "injected after spell damage and events"
-        (first,) = observed
+        first, first_close = observed
         assert first.status == "accepted"
         assert authority(sm, sid) == stored
         assert sm.read_combat_snapshot(sid, package, context=context) == before
@@ -499,7 +499,7 @@ def test_lethal_spell_attack_rolls_back_late_receipt_failure(
         sm._conn.execute("DROP TRIGGER fail_spell_attack_receipt")
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
-        assert observed == [first, first]
+        assert observed == [first, first_close, first, first_close]
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert_npc_death(before, after, first, command.actor_id)
         assert actor(after, command.actor_id).attack_rolls_made_this_turn == 1
@@ -508,9 +508,9 @@ def test_lethal_spell_attack_rolls_back_late_receipt_failure(
             sm.read_rng_context(sid, package, context=context).state
             == first.rng_transition.next_state
         )
-        assert_committed_events(sm, sid, package, context, receipt, first)
+        assert_committed_events(sm, sid, package, context, receipt, first, first_close)
         assert sm.submit_command(command, package, context=context) == receipt
-        assert observed == [first, first]
+        assert observed == [first, first_close, first, first_close]
 
 
 @pytest.mark.parametrize("fault", ["natural", "modifier", "rng"])
