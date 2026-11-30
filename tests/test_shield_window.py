@@ -497,6 +497,83 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
         assert reopened.submit_command(command, package, context=context) == receipt
 
 
+@pytest.mark.parametrize("shield_first", [False, True], ids=["burning-first", "shield-first"])
+def test_public_pass_settles_shield_and_burning_on_different_actors(
+    timed_spell_world, shield_first
+):
+    """Each effect settles on its own actor's actual TurnStart."""
+    item = BundledAssetLoader().get_item("alchemists-fire")
+    session = _prepare(
+        timed_spell_world,
+        seed=3,
+        immediate_expiry=shield_first,
+        hp=(80, 100),
+        additional_items=(item,),
+    )
+    sm, sid, package, context = session
+    with sm:
+        assert initialize(sm, sid, package, context).status == "committed"
+        attack = _shield_attack(session)
+        owner = attack.payload.target_id
+        pending = sm.submit_command(attack, package, context=context)
+        shield_receipt = sm.submit_command(
+            _shield_answer(attack, pending), package, context=context
+        )
+        assert shield_receipt.status == "committed"
+        active = passive_effect_to_active_effect(
+            item.passive_effects[0], target_id=OTHER_ENEMY, caster_id=owner
+        )
+        origin = f"item:alchemists-fire:{owner}"
+        burning = effect_state(active.model_copy(update={"origin": origin}))
+        with sm._transaction(write=True):
+            sm._characters.effects.add_effect(sid, burning.model_dump(mode="json"))
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        plain, _ = burning_turn_input(before, sm._rules.loader)
+        shield = shield_graph(plain).effect
+        original = next(a for a in before.character_states if a.entity_id == OTHER_ENEMY)
+        rng = sm.read_rng_context(sid, package, context=context)
+        expected_rng = rng.state.restore()
+        damage = expected_rng.randint(1, 4)
+        departures = (NPC, owner if shield_first else OTHER_ENEMY)
+        for index, outgoing in enumerate(departures):
+            shield_turn = (index == 0) == shield_first
+            command = TypedCommand(
+                sid,
+                f"pass-separate-effects.{index}",
+                outgoing,
+                "combat.intent",
+                CombatIntentPayload(intent_type="pass"),
+                before.world_version,
+            )
+            receipt = sm.submit_command(command, package, context=context)
+            events = receipt_events(sm, sid, package, context, receipt)
+            starts = [e["actor_id"] for e in events if e["type"] == "turn_started"]
+            assert starts == [owner if shield_turn else OTHER_ENEMY]
+            expiries = [e for e in events if e["type"] == "effect_expired"]
+            burns = [e for e in events if e["type"] == "damage_applied"]
+            expected_hp = original.hp_current
+            if index != 0 or not shield_turn:
+                expected_hp -= damage
+            before = sm.read_combat_snapshot(sid, package, context=context)
+            burned_actor = next(a for a in before.character_states if a.entity_id == OTHER_ENEMY)
+            assert burned_actor.hp_current == expected_hp
+            if shield_turn:
+                (expiry,) = expiries
+                assert (expiry["target_id"], expiry["effect_id"]) == (owner, shield.id)
+                assert not burns
+            else:
+                (fire,) = burns
+                assert (fire["target_id"], fire["amount"]) == (OTHER_ENEMY, damage)
+                assert not expiries
+            assert before.effect_states == (
+                (shield, burning) if index == 0 and not shield_turn else (burning,)
+            )
+            assert sm.submit_command(command, package, context=context) == receipt
+        after_rng = sm.read_rng_context(sid, package, context=context)
+        assert after_rng.version == rng.version + 1
+        assert after_rng.state == RNGState.capture(expected_rng)
+
+
 def test_retained_shield_leaves_attackers_movement_available(timed_spell_world):
     """A retained Shield changes AC while the attacking Ogre can still walk."""
     session = _prepare(timed_spell_world, seed=3, immediate_expiry=True, hp=(80, 100))
@@ -663,7 +740,7 @@ def test_revoked_npc_handoff_releases_shield_window(
         assert sm.submit_command(handoff, package, context=context).status == "committed"
 
 
-def test_shield_expires_before_the_incoming_dying_defender_saves(timed_spell_world):
+def test_dying_shield_owner_saves_before_shield_expires(timed_spell_world):
     """Continue a real initiative handoff to the dying Shield owner."""
     session = _prepare(timed_spell_world, seed=5, hp=(1, 100))
     sm, sid, package, context = session
@@ -695,7 +772,53 @@ def test_shield_expires_before_the_incoming_dying_defender_saves(timed_spell_wor
             for event in sm.read_events(sid, package, context=context)
             if event.event_seq in receipt.event_seqs and event.event_type == "combat.engine_event"
         )
-        assert events.index("effect_expired") < events.index("death_save_rolled")
+        assert events.index("death_save_rolled") < events.index("effect_expired")
+
+
+def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkeypatch):
+    """A reordered expiry cannot consume the graph, life roll, or command RNG."""
+    session = _prepare(timed_spell_world, seed=5, hp=(1, 100))
+    sm, sid, package, context = session
+    with sm:
+        assert initialize(sm, sid, package, context).status == "committed"
+        attack = _shield_attack(session)
+        pending = sm.submit_command(attack, package, context=context)
+        assert (
+            sm.submit_command(_shield_answer(attack, pending), package, context=context).status
+            == "committed"
+        )
+        pass_turn(sm, sid, package, context, "attack-owner-pass")
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        rng = sm.read_rng_context(sid, package, context=context)
+        events = sm.read_events(sid, package, context=context)
+        handoff = TypedCommand(
+            sid,
+            "dying-pass-premature-expiry",
+            OTHER_ENEMY,
+            "combat.intent",
+            CombatIntentPayload(intent_type="pass"),
+            before.world_version,
+        )
+        evaluate = sm._rules._evaluate_dnd
+
+        async def premature_expiry(request):
+            result = await evaluate(request)
+            assert result.status == "accepted"
+            proposed = list(result.proposed_events)
+            expiry = next(i for i, event in enumerate(proposed) if event.type == "effect_expired")
+            save = next(i for i, event in enumerate(proposed) if event.type == "death_save_started")
+            proposed.insert(save, proposed.pop(expiry))
+            return result.model_copy(update={"proposed_events": tuple(proposed)})
+
+        with monkeypatch.context() as invalid:
+            invalid.setattr(sm._rules, "_evaluate_dnd", premature_expiry)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(handoff, package, context=context)
+            assert error.value.code == "invalid_rule_result"
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        assert sm.read_events(sid, package, context=context) == events
+        assert sm.submit_command(handoff, package, context=context).status == "committed"
 
 
 def test_unsupported_terminal_shield_accept_keeps_decline_available(timed_spell_world):

@@ -4,13 +4,16 @@ from dataclasses import replace
 from random import Random
 
 import pytest
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetOverlay
 from dnd5e_engine.types.conditions import ActiveCondition
+from dnd5e_srd_data import BundledAssetLoader
 from dnd_support import NPC, create
 from test_combat_converted_effect_clock import _clock_overlay
 from test_combat_start import start_command
 from test_combat_turn_start_effect import (
+    ALCHEMISTS_FIRE,
     actor,
     receipt_events,
     seed_burning,
@@ -21,7 +24,13 @@ from test_session_time_coordination import submit
 from test_timed_spell_cast import cast_command
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
-from trpg_state_machine import AdvanceSessionTime, StateMachine, StateMachineError, combat_handler
+from trpg_state_machine import (
+    AdvanceSessionTime,
+    StateMachine,
+    StateMachineError,
+    TypedCommand,
+    combat_handler,
+)
 
 
 def seed_entry_life(sm, sid, pc, *, hp, failures=0, seed=5):
@@ -191,6 +200,123 @@ def test_terminal_first_death_save_closes_only_the_started_round(
             None,
         )
         assert sm.submit_command(command, package, context=host) == receipt
+
+
+@pytest.mark.parametrize(
+    ("clock_phase", "cast_count", "expiry_order"),
+    [
+        (None, 1, None),
+        ("turn_end", 1, None),
+        ("turn_start", 2, None),
+        ("turn_start", 1, "burning-first"),
+        ("turn_start", 1, "expiry-first"),
+    ],
+    ids=[
+        "world-time",
+        "turn-end",
+        "two-live-sources-at-turn-start",
+        "burning-before-expiry",
+        "expiry-before-burning",
+    ],
+)
+def test_opening_composes_burning_and_speed_effects(
+    timed_spell_world, clock_phase, cast_count, expiry_order
+):
+    """A real opening adopts fire damage and each compatible speed instance."""
+    overlay = None
+    if clock_phase:
+        data = _clock_overlay().model_dump()
+        data["spell_turn_clocks"]["longstrider"]["phase"] = clock_phase
+        overlay = RulesetOverlay.model_validate(data)
+    item = BundledAssetLoader().get_item(ALCHEMISTS_FIRE)
+    sm, sid, package, context = timed_spell_world(additional_items=(item,), ruleset_overlay=overlay)
+    host = replace(context, can_start_combat=True)
+    with sm:
+        session = (sm, sid, package, host)
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        if clock_phase == "turn_end":
+            initial = sm.read_noncombat_snapshot(sid, package, context=host)
+            seed_entry_life(sm, sid, pc, hp=actor(initial, pc).hp_current, seed=2)
+        if expiry_order == "burning-first":
+            burning = seed_burning(sm, sid, pc, sm._rules.loader)
+        for index in range(cast_count):
+            cast = cast_command(session, command_id=f"speed.{index}")
+            assert sm.submit_command(cast, package, context=host).status == "committed"
+        if expiry_order != "burning-first":
+            burning = seed_burning(sm, sid, pc, sm._rules.loader)
+        tick = 59 if expiry_order else 0
+        if tick:
+            assert submit(session, AdvanceSessionTime(tick), "before-opening").status == "committed"
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        expected_rng = rng.state.restore()
+        damage = expected_rng.randint(1, 4)
+        opening = start_command(
+            sm, sid, package, host, initiative_order=(pc, NPC), opponent_profiles=()
+        )
+        receipt = sm.submit_command(opening, package, context=host)
+        events = receipt_events(sm, sid, package, host, receipt)
+        (burn,) = [event for event in events if event["type"] == "damage_applied"]
+        assert (burn["target_id"], burn["amount"]) == (pc, damage)
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        holder = actor(combat, pc)
+        assert holder.hp_current == actor(before, pc).hp_current - damage
+        assert holder.movement_remaining == holder.base_speed + (0 if expiry_order else 10)
+        assert combat.effect_states == ((burning,) if expiry_order else before.effect_states)
+        assert len(before.effect_states) == cast_count + 1
+        expected_clocks = cast_count if clock_phase and not expiry_order else 0
+        assert len(combat.duration_clocks) == expected_clocks
+        expiries = [event for event in events if event["type"] == "effect_expired"]
+        if expiry_order:
+            (expiry,) = expiries
+            assert expiry["effect_id"] == "effect:longstrider"
+            assert (events.index(burn) < events.index(expiry)) == (expiry_order == "burning-first")
+        else:
+            assert not expiries
+        for clock in combat.duration_clocks:
+            assert clock.remaining_rounds == (9 if clock_phase == "turn_start" else 10)
+            assert clock.last_consumed_turn_serial == (1 if clock_phase == "turn_start" else None)
+        after_rng = sm.read_rng_context(sid, package, context=host)
+        assert after_rng.version == rng.version + 1
+        assert after_rng.state == RNGState.capture(expected_rng)
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == tick
+        assert sm.submit_command(opening, package, context=host) == receipt
+        assert sm.read_combat_snapshot(sid, package, context=host) == combat
+        assert sm.read_rng_context(sid, package, context=host) == after_rng
+        if clock_phase == "turn_end":
+            out = TypedCommand(
+                sid,
+                "pass-to-enemy",
+                pc,
+                "combat.intent",
+                CombatIntentPayload(intent_type="pass"),
+                combat.world_version,
+            )
+            out_receipt = sm.submit_command(out, package, context=host)
+            out_events = receipt_events(sm, sid, package, host, out_receipt)
+            assert not any(event["type"] == "damage_applied" for event in out_events)
+            enemy_turn = sm.read_combat_snapshot(sid, package, context=host)
+            (clock,) = enemy_turn.duration_clocks
+            assert (clock.remaining_rounds, clock.last_consumed_turn_serial) == (9, 1)
+            incoming = TypedCommand(
+                sid,
+                "pass-back",
+                NPC,
+                "combat.intent",
+                CombatIntentPayload(intent_type="pass"),
+                enemy_turn.world_version,
+            )
+            in_receipt = sm.submit_command(incoming, package, context=host)
+            in_events = receipt_events(sm, sid, package, host, in_receipt)
+            (second_burn,) = [event for event in in_events if event["type"] == "damage_applied"]
+            assert (second_burn["target_id"], second_burn["amount"]) == (
+                pc,
+                expected_rng.randint(1, 4),
+            )
+            after = sm.read_combat_snapshot(sid, package, context=host)
+            assert after.duration_clocks == (clock,)
+            assert after.effect_states == combat.effect_states
+            assert actor(after, pc).movement_remaining == holder.base_speed + 10
 
 
 @pytest.mark.parametrize(("tick", "remaining"), [(53, 1), (59, 0)])

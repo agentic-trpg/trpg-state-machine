@@ -37,7 +37,11 @@ from .combat import StartCombat
 from .damage_adoption import DAMAGE_OPERATIONS
 from .errors import StateMachineError
 from .package import canonical_json
-from .speed_effect_adoption import _boundary_evidence, _elapsed_updates
+from .speed_effect_adoption import (
+    _boundary_evidence,
+    _elapsed_updates,
+    verify_burning_speed_order,
+)
 
 _BUDGET_FIELDS = tuple(AttackBudgetState.model_fields)
 _EVENTS = TypeAdapter(ProposedEvents)
@@ -231,7 +235,11 @@ def opening_changes(snapshot, payload, rng, proposal, loader):
         _invalid("Opening events refer to an actor outside initiative")
     scope = _OpeningDeltaScope(snapshot, actor_id, payload)
     life_target, turn_damage = _verify_opening_life(scope, proposed, detached, loader)
-    boundaries, expiry_events = _boundary_evidence(events, 0)
+    if turn_damage is not None and snapshot.duration_clocks:
+        verify_burning_speed_order(snapshot, events)
+    boundaries, expiry_events = _boundary_evidence(
+        events, 0, verified_start_damage=turn_damage is not None
+    )
     clocks, expiries = _elapsed_updates(snapshot, boundaries)
     ordinal = {clock.identity: index for index, clock in enumerate(snapshot.duration_clocks)}
     if (

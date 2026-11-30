@@ -1,6 +1,7 @@
 """Verify speed-effect changes against the actual admitted Turn boundaries."""
 
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine.evaluation_burning import BURNING_EFFECT_ID
 from dnd5e_engine.events import EffectExpired, IntentSubmitted, TurnPhase, TurnStarted
 
 from .concentration_adoption import effect_identity
@@ -17,7 +18,7 @@ def _invalid(message):
     raise StateMachineError("invalid_rule_result", message)
 
 
-def _boundary_evidence(events, turn_serial):
+def _boundary_evidence(events, turn_serial, *, verified_start_damage=False):
     """Read actual phase positions and the exact expiries observed within them."""
     boundaries, expiries = [], []
     phase_position = None
@@ -30,7 +31,16 @@ def _boundary_evidence(events, turn_serial):
             boundaries.append((position, event, turn_serial))
         elif isinstance(event, EffectExpired):
             expiries.append((phase_position, event.identity, event.reason))
-        else:
+        elif not verified_start_damage or event.type not in {
+            "damage_applied",
+            "unconscious",
+            "condition_applied",
+            "condition_removed",
+            "death_save_started",
+            "death_save_rolled",
+            "stabilized",
+            "death",
+        }:
             phase_position = None
     return boundaries, expiries
 
@@ -57,6 +67,46 @@ def _elapsed_updates(snapshot, boundaries):
                 )
             )
     return operations, expiries
+
+
+def verify_burning_speed_order(snapshot, events):
+    """Require same-phase damage and speed expiry to follow the supplied effect list."""
+    order = {effect_identity(effect): index for index, effect in enumerate(snapshot.effect_states)}
+    burning = [effect for effect in snapshot.effect_states if effect.id == BURNING_EFFECT_ID]
+    if len(burning) != 1:
+        _invalid("Burning order requires one verified damage application")
+    burning_position = order[effect_identity(burning[0])]
+    phase_actor = None
+    damage_position = None
+    expiries = []
+
+    def verify_phase():
+        if damage_position is None:
+            return
+        for position, identity in expiries:
+            effect_position = order.get(identity)
+            if effect_position is not None and (position < damage_position) != (
+                effect_position < burning_position
+            ):
+                _invalid("TurnStart effect order differs from the authoritative effect list")
+
+    for position, event in enumerate((*events, None)):
+        if event is None or event.type in {
+            "turn_started",
+            "turn_ended",
+            "round_started",
+            "round_ended",
+        }:
+            verify_phase()
+            phase_actor, damage_position, expiries = None, None, []
+        elif isinstance(event, TurnPhase):
+            verify_phase()
+            phase_actor = event.actor_id if event.phase == "turn_start" else None
+            damage_position, expiries = None, []
+        elif phase_actor == burning[0].target_id and event.type == "damage_applied":
+            damage_position = position
+        elif phase_actor == burning[0].target_id and isinstance(event, EffectExpired):
+            expiries.append((position, event.identity))
 
 
 def _native_expiry(snapshot, effects, boundaries):
@@ -87,8 +137,10 @@ def _native_expiry(snapshot, effects, boundaries):
     return (), ()
 
 
-def speed_effect_pass_admission(request, result):
-    """Bind retained or expired speed effects to actual, ordered Turn phases."""
+def speed_effect_pass_admission(
+    request, result, *, verified_start_damage=False, burning_snapshot=None
+):
+    """Bind speed effects to actual phases, with optional separately checked damage."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
@@ -96,7 +148,7 @@ def speed_effect_pass_admission(request, result):
     if (
         len(turns) != 1
         or not 0 <= turns[0].value.current_turn_index < len(combat.initiative_ids)
-        or result.rng_transition.state_changed
+        or (result.rng_transition.state_changed and not verified_start_damage)
     ):
         _invalid("Speed effect Pass requires a verified handoff without RNG")
 
@@ -104,22 +156,27 @@ def speed_effect_pass_admission(request, result):
     if (
         not events
         or events[0] != IntentSubmitted(actor_id=request.actor_id, intent_type="pass")
-        or any(
-            event.type
-            not in {
-                "turn_phase",
-                "turn_ended",
-                "round_started",
-                "round_ended",
-                "turn_started",
-                "effect_expired",
-            }
-            for event in events[1:]
+        or (
+            not verified_start_damage
+            and any(
+                event.type
+                not in {
+                    "turn_phase",
+                    "turn_ended",
+                    "round_started",
+                    "round_ended",
+                    "turn_started",
+                    "effect_expired",
+                }
+                for event in events[1:]
+            )
         )
     ):
         _invalid("Speed effect Pass proposed events outside its verified handoff")
 
-    boundaries, actual_expiries = _boundary_evidence(events, combat.turn_serial)
+    boundaries, actual_expiries = _boundary_evidence(
+        events, combat.turn_serial, verified_start_damage=verified_start_damage
+    )
     clocks, elapsed_expiries = _elapsed_updates(snapshot, boundaries)
     native, native_expiries = _native_expiry(snapshot, effects, boundaries)
     ordinal = {identity: index for index, identity in enumerate(effects)}
@@ -128,6 +185,10 @@ def speed_effect_pass_admission(request, result):
     )
     if actual_expiries != expected_expiries:
         _invalid("Speed effect expiry evidence differs from the actual Turn phases")
+    if verified_start_damage:
+        if burning_snapshot is None:
+            _invalid("Burning order requires the original effect list")
+        verify_burning_speed_order(burning_snapshot, events)
     operations = result.state_delta.operations
     if [op for op in operations if type(op) is delta.CombatDurationClockUpdate] != clocks or tuple(
         op for op in operations if type(op) is delta.EffectLifecycleUpdate
