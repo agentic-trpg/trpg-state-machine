@@ -7,7 +7,7 @@ manifest:
   ruleset_binding:
     ruleset_id: dnd-2024-srd-5.2.1
     data_revision: sha256:a4f054574636776beb042daebe19e352a35b411e094b64cdff157205f60bca54
-    evaluator_version: dnd5e-evaluation/78
+    evaluator_version: dnd5e-evaluation/79
   player_setup:
     player_count: 1
     pc_count: 1
