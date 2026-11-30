@@ -2495,8 +2495,7 @@ class RuleExecution:
                                             0,
                                         )
                                     }
-                                    if exploration_spell
-                                    and event.type == "healing_applied"
+                                    if event.type == "healing_applied"
                                     and event.roll_detail is not None
                                     else {}
                                 ),
