@@ -171,7 +171,15 @@ def test_move_attack_move_then_end_turn(tmp_path, package_data, context, npc_hp,
             assert sm.submit_command(withdraw, package, context=context) == withdrew
             assert sm.read_session(sid, package, context=context).phase == "exploration"
             assert sm.read_actor_position(sid, player, package, context=context).cell == "2,1"
-            assert sm.read_time_sync(sid, package, context=context).committed_tick == 6
+            round_closures = [
+                event.payload["engine_event"]["round_number"]
+                for event in sm.read_events(sid, package, context=context)
+                if event.event_seq in withdrew.event_seqs
+                and event.event_type == "combat.engine_event"
+                and event.payload["engine_event"]["type"] == "round_ended"
+            ]
+            assert round_closures == [state.round_number]
+            assert sm.read_time_sync(sid, package, context=context).committed_tick == 12
             explore = TypedCommand(
                 sid,
                 "explore-after-withdrawal",
