@@ -51,7 +51,10 @@ SM `4d62c6e` 已包含 SPELL-01 的受限实现：材料绑定与法术同一行
 RE 负责受支持机械规则，SM 负责输入准备、结果校验和采用，不能另算一套规则。
 受信任的 `combat.start` 从当前角色与场景事实建立单场遭遇，接收已确定的参战名单、
 出手顺序，以及固定防守区域或追击撤离距离。`read_combat_withdrawal` 返回本场采用的配置。
-普通武器攻击保留当前 Turn，显式 `combat.intent` Pass 采用绑定规则返回的交棒。
+普通武器攻击在战斗继续且当前角色仍存活时保留当前 Turn。开战与 `combat.intent` Pass 复用
+[回合编排](../src/trpg_state_machine/combat_turn_flow.py)。SM 沿先攻选择实际 Turn 并推进 Round，
+绑定 RE 结算指定 TurnStart／TurnEnd 后果并返回主动行动资格和机械终局。撤离和关闭沿同一
+实际 TurnEnd，在所属命令中一并提交变化、随机流、时钟和回执。
 `run_enemy_turn` 在单 PC、单敌 NPC 的受限遭遇中，从该 NPC 已提交且带版本的
 `goal.combat.policy` 目标读取 `engage`／`hold`，以确定性策略提交至多一步移动、
 一次攻击和显式 Pass。策略只在现有明亮、无遮挡的目标准入成立后使用目标位置；

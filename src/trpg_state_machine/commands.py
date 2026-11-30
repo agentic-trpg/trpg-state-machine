@@ -1042,7 +1042,7 @@ class CommandRuntime:
                                     package,
                                     events,
                                     command.command_id,
-                                    pass_audit_count=len(prepared.events),
+                                    pass_audit_count=len(prepared.flow.events),
                                 )
                             else:
                                 events = self._expand_events(

@@ -3157,72 +3157,14 @@ class RulesAdapter:
             ) or payload.source_id not in (None, actor_id):
                 return "intent.capability"
             return None
+        if payload.intent_type == "pass":
+            basic = type(payload)(intent_type="pass", source_id=payload.source_id)
+            return (
+                None
+                if payload == basic and payload.source_id in (None, actor_id)
+                else "intent.capability"
+            )
         if payload.intent_type != "attack":
-            if payload.intent_type == "pass":
-                basic = type(payload)(intent_type="pass", source_id=payload.source_id)
-                if (
-                    payload == basic
-                    and payload.source_id in (None, actor_id)
-                    and len(combat.pending_reactions) == 1
-                    and isinstance(
-                        combat.pending_reactions[0],
-                        (OpportunityAttackState, OpportunityDeclineState),
-                    )
-                    and not _has_combat_effects(snapshot)
-                ):
-                    return None
-                if (
-                    payload == basic
-                    and payload.source_id in (None, actor_id)
-                    and snapshot.snapshot_schema_version == "engine-snapshot/20"
-                    and combat.active_reaction_responses
-                    and not combat.pending_reactions
-                    and shield_support_failure(snapshot, self.loader, turn=True) is None
-                ):
-                    return None
-                if (
-                    payload == basic
-                    and payload.source_id in (None, actor_id)
-                    and snapshot.snapshot_schema_version == "engine-snapshot/20"
-                    and combat.active_reaction_responses
-                    and not combat.pending_reactions
-                    and any(e.id == BURNING_EFFECT_ID for e in snapshot.effect_states)
-                ):
-                    try:
-                        without_burning, sources = burning_turn_input(snapshot, self.loader)
-                    except ValueError:
-                        pass
-                    else:
-                        graph = (
-                            shield_graph(without_burning)
-                            if shield_support_failure(without_burning, self.loader, turn=True)
-                            is None
-                            else None
-                        )
-                        if graph is not None and sources:
-                            return None
-                if (
-                    payload == basic
-                    and payload.source_id in (None, actor_id)
-                    and not (
-                        combat.pending_reactions
-                        or combat.active_reaction_responses
-                        or combat.reaction_effects_pending_expiry
-                        or combat.sap_marks
-                    )
-                    and (
-                        not _has_combat_effects(snapshot)
-                        or _hold_source(snapshot) is not None
-                        or hold_poison_source(snapshot) is not None
-                        or _poison_only(snapshot)
-                        or has_haste_effects(snapshot)
-                        or has_speed_effects(snapshot)
-                        or snapshot.duration_clocks
-                        or supports_fixed_combat_regions(snapshot, self.loader)
-                        or any(effect.id == BURNING_EFFECT_ID for effect in snapshot.effect_states)
-                    )
-                ):
-                    return None
             return "intent.capability"
         selected = (
             payload.weapon_instance_id
@@ -3240,6 +3182,13 @@ class RulesAdapter:
             }:
                 return "unsupported_stat_block_action"
         return None
+
+    def _condition_projection_matches(self, sid, actor_id, expected):
+        """Check exact condition provenance in the owners' stable projection order."""
+        independent = [c for c in expected if c["source_effect_id"] is None]
+        return self.characters.effects.actor_conditions(sid, actor_id, independent) == sorted(
+            expected, key=lambda condition: condition["source_effect_id"] is not None
+        )
 
     def _apply_dnd_changes(
         self,
@@ -3275,16 +3224,13 @@ class RulesAdapter:
             if component == "hold_concentration":
                 self.characters.effects.assert_concentration(sid, operation)
         for component, identity, field, value in changes:
-            if component == "actor" and field == "conditions":
-                independent = [
-                    condition for condition in value if condition["source_effect_id"] is None
-                ]
-                if (
-                    not effect_updates
-                    and self.characters.effects.actor_conditions(sid, identity, independent)
-                    != value
-                ):
-                    _invalid("Delta changed effect-linked conditions")
+            if (
+                component == "actor"
+                and field == "conditions"
+                and not effect_updates
+                and not self._condition_projection_matches(sid, identity, value)
+            ):
+                _invalid("Delta changed effect-linked conditions")
         for component, identity, field, value in changes:
             if component == "item" and field == "consume":
                 before = self.facts.object(sid, identity)
@@ -3430,13 +3376,12 @@ class RulesAdapter:
                 _invalid("Unknown internal component edit")
         if effect_updates:
             for component, identity, field, value in changes:
-                if component == "actor" and field == "conditions":
-                    independent = [c for c in value if c["source_effect_id"] is None]
-                    if (
-                        self.characters.effects.actor_conditions(sid, identity, independent)
-                        != value
-                    ):
-                        _invalid("Effect-linked conditions differ after adoption")
+                if (
+                    component == "actor"
+                    and field == "conditions"
+                    and not self._condition_projection_matches(sid, identity, value)
+                ):
+                    _invalid("Effect-linked conditions differ after adoption")
         for incoming in turn_starts:
             adopt_combat_region_turn_start(
                 self.world, row, snapshot, incoming, effect_updates=effect_updates

@@ -4,6 +4,7 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_haste_delta import application_clock, canonical_haste_effect
@@ -161,25 +162,34 @@ def test_pass_start_damage_runs_turn_end_before_round_handoff_atomically(
         tick_before = sm.world_time.read(sid, package, context=host).game_tick
         persisted = stored_state(db)
         command = pass_command(sid, before, "npc.pass.into.burning")
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
         proposals = []
 
-        async def observe(request):
-            """Retain the genuine proposed result across the late failure and retry."""
-            result = await evaluate(request)
-            proposals.append(result)
+        def observe(snapshot, **kwargs):
+            """Retain actual phase requests across the late failure and retry."""
+            assert not sm._conn.in_transaction
+            result = evaluate(snapshot, **kwargs)
+            proposals.append((kwargs["phase"], kwargs["actor_id"], result))
             return result
 
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", observe)
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_turn_receipt BEFORE INSERT ON command_receipts "
             "BEGIN SELECT RAISE(ABORT,'turn receipt fault'); END"
         )
         with pytest.raises(StateMachineError) as exc:
             sm.submit_command(command, package, context=host)
-        assert exc.value.code == "storage_error"
-        (faulted_proposal,) = proposals
-        assert faulted_proposal.status == "accepted", faulted_proposal.error
+        assert exc.value.code == "storage_error", exc.value
+        faulted = list(proposals)
+        assert all(proposal.evaluation["status"] == "accepted" for _, _, proposal in faulted), [
+            (phase, owner, proposal.evaluation["error"]) for phase, owner, proposal in faulted
+        ]
+        assert [(phase, owner) for phase, owner, _ in faulted] == [
+            ("turn_end", NPC),
+            ("turn_start", pc),
+            ("turn_end", pc),
+            ("turn_start", NPC),
+        ]
         assert stored_state(db) == persisted
         assert sm.read_combat_snapshot(sid, package, context=host) == before
         assert sm.read_rng_context(sid, package, context=host) == rng_before
@@ -189,9 +199,14 @@ def test_pass_start_damage_runs_turn_end_before_round_handoff_atomically(
 
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
-        assert proposals == [faulted_proposal, faulted_proposal]
-        assert events == [
-            event.model_dump(mode="json") for event in faulted_proposal.proposed_events
+        assert proposals == [*faulted, *faulted]
+        boundaries = {"intent_submitted", "round_ended", "round_started"}
+        assert [
+            e for e in events if e["type"] not in boundaries and e.get("phase") != "round_start"
+        ] == [
+            event.model_dump(mode="json")
+            for _, _, proposal in faulted
+            for event in proposal.evaluation["proposed_events"]
         ]
         rng = sm.read_rng_context(sid, package, context=host)
         end = _assert_start_damage(events, pc, rng_before, rng)

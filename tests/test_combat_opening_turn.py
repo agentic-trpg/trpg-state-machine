@@ -4,6 +4,7 @@ from dataclasses import replace
 from random import Random
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_effects import effect_state
@@ -32,7 +33,6 @@ from trpg_state_machine import (
     StateMachine,
     StateMachineError,
     TypedCommand,
-    combat_handler,
 )
 
 
@@ -75,15 +75,16 @@ def test_actual_opening_burning_and_its_ordered_handoff(
         before = sm.read_noncombat_snapshot(sid, package, context=host)
         rng_before = sm.read_rng_context(sid, package, context=host)
         command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
-        original = combat_handler.evaluate_opening_turn
+        original = evaluation_turn.evaluate_turn_phase
         evaluations = []
 
         def observe_scope(*args, **kwargs):
             assert not sm._conn.in_transaction
-            evaluations.append(kwargs["rng_context"])
+            if kwargs["opening"]:
+                evaluations.append(kwargs["rng_context"])
             return original(*args, **kwargs)
 
-        monkeypatch.setattr(combat_handler, "evaluate_opening_turn", observe_scope)
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", observe_scope)
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_opening_receipt BEFORE INSERT ON command_receipts "
             "BEGIN SELECT RAISE(ABORT,'late opening failure'); END"
@@ -163,7 +164,7 @@ def test_terminal_first_death_save_closes_only_the_started_round(
         command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
         before = sm.read_noncombat_snapshot(sid, package, context=host)
         rng = sm.read_rng_context(sid, package, context=host)
-        real_opening = combat_handler.evaluate_opening_turn
+        real_opening = evaluation_turn.evaluate_turn_phase
 
         def wrong_death_attribution(*args, **kwargs):
             proposal = real_opening(*args, **kwargs)
@@ -178,8 +179,8 @@ def test_terminal_first_death_save_closes_only_the_started_round(
             )
 
         with monkeypatch.context() as patch:
-            patch.setattr(combat_handler, "evaluate_opening_turn", wrong_death_attribution)
-            with pytest.raises(StateMachineError, match="Opening candidate differs") as fault:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", wrong_death_attribution)
+            with pytest.raises(StateMachineError, match="Turn candidate differs") as fault:
                 sm.submit_command(command, package, context=host)
             assert fault.value.code == "invalid_rule_result"
         assert sm.read_noncombat_snapshot(sid, package, context=host) == before
@@ -262,50 +263,25 @@ def test_multi_burning_follows_actual_entries(
             command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
 
         if repeat_target:
+            evaluate_phase = evaluation_turn.evaluate_turn_phase
 
-            def substitute_older_source(events):
-                return tuple(
-                    event.model_copy(
-                        update={"source_actor_id": pc, "damage_instance_id": f"damage:1:{pc}:{pc}"}
+            def forged_phase(*args, **kwargs):
+                """Return a valid phase under the wrong actual serial."""
+                proposal = evaluate_phase(*args, **kwargs)
+                if kwargs["actor_id"] == pc and kwargs["phase"] == "turn_start":
+                    return replace(
+                        proposal,
+                        boundary=replace(
+                            proposal.boundary, turn_serial=proposal.boundary.turn_serial + 1
+                        ),
                     )
-                    if event.type == "damage_applied" and event.target_id == pc
-                    else event
-                    for event in events
-                )
+                return proposal
 
             with monkeypatch.context() as tamper:
-                if entry == "opening":
-                    evaluate_opening = combat_handler.evaluate_opening_turn
-
-                    def forged_opening(*args, **kwargs):
-                        proposal = evaluate_opening(*args, **kwargs)
-                        evaluation = proposal.evaluation
-                        return replace(
-                            proposal,
-                            evaluation={
-                                **evaluation,
-                                "proposed_events": substitute_older_source(
-                                    evaluation["proposed_events"]
-                                ),
-                            },
-                        )
-
-                    tamper.setattr(combat_handler, "evaluate_opening_turn", forged_opening)
-                else:
-                    evaluate_pass = sm._rules._evaluate_dnd
-
-                    async def forged_pass(request):
-                        proposal = await evaluate_pass(request)
-                        return proposal.model_copy(
-                            update={
-                                "proposed_events": substitute_older_source(proposal.proposed_events)
-                            }
-                        )
-
-                    tamper.setattr(sm._rules, "_evaluate_dnd", forged_pass)
-                with pytest.raises(StateMachineError) as incorrect_source:
+                tamper.setattr(evaluation_turn, "evaluate_turn_phase", forged_phase)
+                with pytest.raises(StateMachineError) as incorrect_boundary:
                     sm.submit_command(command, package, context=host)
-                assert incorrect_source.value.code == "invalid_rule_result"
+                assert incorrect_boundary.value.code == "invalid_rule_result"
             assert read_snapshot(sid, package, context=host) == before
             assert sm.read_rng_context(sid, package, context=host) == rng_before
 

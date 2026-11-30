@@ -103,7 +103,10 @@ def _closing_turn_changes(snapshot, actors, events, operations):
     )
 
 
-def closure_changes(request, result):
+_LEGACY_OUTCOME = object()
+
+
+def closure_changes(request, result, *, outcome=_LEGACY_OUTCOME):
     """Check the supported no-draw closing Turn and return edits for the command savepoint."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
@@ -115,9 +118,18 @@ def closure_changes(request, result):
     )
     close = operations[-1]
     configured = request.configured_close
-    reason = derive_ended_reason(
-        tuple(actors.values()), combat.party_ids, combat.encounter_ids, combat.dead_ids
-    )
+    if outcome is _LEGACY_OUTCOME:
+        reason = derive_ended_reason(
+            tuple(actors.values()), combat.party_ids, combat.encounter_ids, combat.dead_ids
+        )
+    else:
+        reason = outcome if outcome is not None else "forced"
+        _require(
+            combat.last_ended_turn
+            == (combat.round_number, combat.initiative_ids[combat.current_turn_index])
+            and len(operations) == 1,
+            "Closure needs the SM's previously consumed TurnEnd",
+        )
     _require(
         close.reason == reason
         and bool(combat.party_ids)
@@ -143,8 +155,12 @@ def closure_changes(request, result):
         ),
         "Closure requires the current RoundEnded before its corresponding CombatEnded",
     )
-    _require(not result.rng_transition.state_changed, "Bounded closure cannot consume RNG")
-    turn_changes = _closing_turn_changes(snapshot, actors, events[:-2], operations[:-1])
+    if outcome is _LEGACY_OUTCOME:
+        _require(not result.rng_transition.state_changed, "Bounded closure cannot consume RNG")
+        turn_changes = _closing_turn_changes(snapshot, actors, events[:-2], operations[:-1])
+    else:
+        _require(len(events) == 2, "Closure cannot report another evaluated TurnEnd")
+        turn_changes = ()
     _require(
         [r.model_dump(mode="json") for r in close.historical.deaths]
         == [r.model_dump(mode="json") for r in combat.deaths_recorded],

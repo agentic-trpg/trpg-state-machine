@@ -3558,6 +3558,7 @@ class CombatRecords:
             "dead_ids",
             "deaths_recorded",
             "pending_reactions",
+            "sap_marks",
         )
     )
 

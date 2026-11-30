@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.activities import attack as attack_activity
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_burning import burning_turn_input
@@ -27,11 +28,11 @@ from trpg_state_machine import (
     StateMachine,
     StateMachineError,
     TypedCommand,
+    combat_turn_flow,
     shield_window,
 )
 from trpg_state_machine.npc_results import NPCCombatIntent, NPCEvaluationResult
 from trpg_state_machine.perception import NPCContext
-from trpg_state_machine.shield_adoption import shield_changes
 
 LATER_NPC = "npc.later"
 FALLEN_NPC = "npc.fallen"
@@ -397,17 +398,17 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
             CombatIntentPayload(intent_type="pass"),
             before.world_version,
         )
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
         proposals = []
         requests = []
 
-        async def observe(request):
-            requests.append(request)
-            result = await evaluate(request)
+        def observe(snapshot, **kwargs):
+            requests.append((snapshot, kwargs))
+            result = evaluate(snapshot, **kwargs)
             proposals.append(result)
             return result
 
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", observe)
         stage_outcome = sm._session_runtime.stage_outcome
 
         def fail_after_staging(*args, **kwargs):
@@ -418,7 +419,11 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
             failure.setattr(sm._session_runtime, "stage_outcome", fail_after_staging)
             with pytest.raises(RuntimeError, match="injected late Shield-Burning failure"):
                 sm.submit_command(command, package, context=context)
-        assert proposals[0].status == "accepted", proposals[0].error
+        prior_proposals = tuple(proposals)
+        prior_requests = tuple(requests)
+        assert prior_proposals and all(
+            p.evaluation["status"] == "accepted" for p in prior_proposals
+        )
         assert stored_state(tmp_path / filename) == saved
         assert sm.read_combat_snapshot(sid, package, context=context) == before
         assert sm.read_rng_context(sid, package, context=context) == rng_before
@@ -426,9 +431,13 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
 
         receipt = sm.submit_command(command, package, context=context)
         events = receipt_events(sm, sid, package, context, receipt)
-        assert proposals == [proposals[0], proposals[0]]
-        assert requests == [requests[0], requests[0]]
-        assert events == [e.model_dump(mode="json") for e in proposals[0].proposed_events]
+        assert proposals == [*prior_proposals, *prior_proposals]
+        assert requests == [*prior_requests, *prior_requests]
+        assert [event for event in events if event["type"] != "intent_submitted"] == [
+            event.model_dump(mode="json")
+            for proposal in prior_proposals
+            for event in proposal.evaluation["proposed_events"]
+        ]
         start = next(
             i
             for i, e in enumerate(events)
@@ -473,24 +482,33 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
         assert sm.submit_command(command, package, context=context) == receipt
         assert stored_state(tmp_path / filename) == committed
         if starting_hp == 80 and burning_first:
-            forged = list(proposals[0].proposed_events)
-            expiry_index = next(i for i, e in enumerate(forged) if e.type == "effect_expired")
-            expiry_event = forged.pop(expiry_index)
-            start_index = next(
-                i
-                for i, e in enumerate(forged)
-                if e.type == "turn_phase" and e.phase == "turn_start" and e.actor_id == owner
+            (snapshot, facts), proposal = next(
+                (request, proposal)
+                for request, proposal in zip(prior_requests, prior_proposals, strict=True)
+                if request[1]["phase"] == "turn_start" and request[1]["actor_id"] == owner
             )
-            forged.insert(start_index, expiry_event)
-            plain, _ = burning_turn_input(requests[0].state_snapshot, sm._rules.loader)
-            forged_result = proposals[0].model_copy(update={"proposed_events": tuple(forged)})
-            with pytest.raises(StateMachineError) as malformed:
-                shield_changes(
-                    requests[0].model_copy(update={"state_snapshot": plain}),
-                    forged_result,
-                    lambda *_: owner,
-                )
-            assert malformed.value.code == "invalid_rule_result"
+            events = list(proposal.evaluation["proposed_events"])
+            expiry_index = next(
+                i for i, event in enumerate(events) if event.type == "effect_expired"
+            )
+            events.insert(1, events.pop(expiry_index))
+            forged = replace(
+                proposal, evaluation={**proposal.evaluation, "proposed_events": tuple(events)}
+            )
+            with monkeypatch.context() as tamper:
+                tamper.setattr(evaluation_turn, "evaluate_turn_phase", lambda *_args, **_kw: forged)
+                with pytest.raises(StateMachineError) as malformed:
+                    combat_turn_flow._phase(
+                        snapshot,
+                        owner,
+                        "turn_start",
+                        facts["started_turn_serial"],
+                        facts["rng_context"],
+                        facts["ruleset_binding"],
+                        facts["loader"],
+                        opening=False,
+                    )
+                assert malformed.value.code == "invalid_rule_result"
     with StateMachine(tmp_path / filename, dnd_loader=sm._rules.loader) as reopened:
         assert reopened.read_combat_snapshot(sid, package, context=context) == after
         assert reopened.read_rng_context(sid, package, context=context) == rng_after
@@ -631,12 +649,12 @@ def test_active_shield_rejects_premature_graph_change(timed_spell_world, monkeyp
         rng = sm.read_rng_context(sid, package, context=context)
         events = sm.read_events(sid, package, context=context)
         old = shield_graph(before)
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
 
-        async def alter_graph(request):
+        def alter_graph(snapshot, **kwargs):
             """Append a schema-valid graph edit to an otherwise genuine handoff."""
-            result = await evaluate(request)
-            assert result.status == "accepted"
+            result = evaluate(snapshot, **kwargs)
+            assert result.evaluation["status"] == "accepted"
             value = (
                 old.model_copy(update={"owner_dead": True, "response": None})
                 if fake_death
@@ -651,13 +669,15 @@ def test_active_shield_rejects_premature_graph_change(timed_spell_world, monkeyp
                 expected=old,
                 value=value,
             )
-            delta = result.state_delta
-            return result.model_copy(
-                update={
+            delta = result.evaluation["state_delta"]
+            return replace(
+                result,
+                evaluation={
+                    **result.evaluation,
                     "state_delta": delta.model_copy(
                         update={"operations": (*delta.operations, change)}
-                    )
-                }
+                    ),
+                },
             )
 
         handoff = TypedCommand(
@@ -669,7 +689,7 @@ def test_active_shield_rejects_premature_graph_change(timed_spell_world, monkeyp
             before.world_version,
         )
         with monkeypatch.context() as invalid:
-            invalid.setattr(sm._rules, "_evaluate_dnd", alter_graph)
+            invalid.setattr(evaluation_turn, "evaluate_turn_phase", alter_graph)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(handoff, package, context=context)
             assert error.value.code == "invalid_rule_result"
@@ -799,19 +819,23 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
             CombatIntentPayload(intent_type="pass"),
             before.world_version,
         )
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
 
-        async def premature_expiry(request):
-            result = await evaluate(request)
-            assert result.status == "accepted"
-            proposed = list(result.proposed_events)
+        def premature_expiry(snapshot, **kwargs):
+            result = evaluate(snapshot, **kwargs)
+            assert result.evaluation["status"] == "accepted"
+            proposed = list(result.evaluation["proposed_events"])
+            if not any(event.type == "effect_expired" for event in proposed):
+                return result
             expiry = next(i for i, event in enumerate(proposed) if event.type == "effect_expired")
             save = next(i for i, event in enumerate(proposed) if event.type == "death_save_started")
             proposed.insert(save, proposed.pop(expiry))
-            return result.model_copy(update={"proposed_events": tuple(proposed)})
+            return replace(
+                result, evaluation={**result.evaluation, "proposed_events": tuple(proposed)}
+            )
 
         with monkeypatch.context() as invalid:
-            invalid.setattr(sm._rules, "_evaluate_dnd", premature_expiry)
+            invalid.setattr(evaluation_turn, "evaluate_turn_phase", premature_expiry)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(handoff, package, context=context)
             assert error.value.code == "invalid_rule_result"
@@ -821,34 +845,29 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
         assert sm.submit_command(handoff, package, context=context).status == "committed"
 
 
-def test_unsupported_terminal_shield_accept_keeps_decline_available(timed_spell_world):
-    """A death without a future expiry never commits Shield or its payment."""
+def test_terminal_shield_accept_pays_and_expires_on_death(timed_spell_world):
+    """A terminal hit consumes the chosen reaction before immediately ending its effect."""
     session = _prepare(timed_spell_world, seed=5, hp=(1, 1))
     sm, sid, package, context = session
     with sm:
         assert initialize(sm, sid, package, context).status == "committed"
         attack = _shield_attack(session)
         pending = sm.submit_command(attack, package, context=context)
-        before = sm.read_combat_snapshot(sid, package, context=context)
-        rng = sm.read_rng_context(sid, package, context=context)
         cast = cast_command(session)
         accept = _shield_answer(attack, pending)
         receipt = sm.submit_command(accept, package, context=context)
-        assert (receipt.status, receipt.error_code) == (
-            "rejected",
-            "combat.shield_terminal_unsupported",
-        )
-        assert sm.submit_command(accept, package, context=context) == receipt
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == rng
-        assert first_level_balance(sm, cast) == 4
-        decline = replace(_shield_answer(attack, pending, "decline"), command_id="shield-decline")
-        settled = sm.submit_command(decline, package, context=context)
-        assert settled.status == "committed", settled
+        assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert not after.effect_states
         assert attack.payload.target_id in after.combat_state.dead_ids
-        assert first_level_balance(sm, cast) == 4
+        assert after.combat_state.ended
+        assert first_level_balance(sm, cast) == 3
+        events = receipt_events(sm, sid, package, context, receipt)
+        (expiry,) = [event for event in events if event["type"] == "effect_expired"]
+        assert expiry["reason"] == "source_dead"
+        assert sum(event["type"] == "turn_ended" for event in events) == 1
+        assert sm.submit_command(accept, package, context=context) == receipt
+        assert first_level_balance(sm, cast) == 3
 
 
 def _record_prior_npc_death(session, victim, killer):

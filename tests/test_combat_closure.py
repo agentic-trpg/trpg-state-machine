@@ -5,18 +5,27 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_contracts import (
     CombatClosePayload,
     CombatIntentPayload,
-    RuleEvaluationResult,
+    ProposedEvents,
 )
+from dnd5e_engine.evaluation_delta import StateDelta
 from dnd_support import NPC, create, initialize
 from modern_support import modern_data, modern_loader
+from pydantic import TypeAdapter
 from test_combat_start import opening_data, start_command
 from test_dnd_ledger_scope import stored_state
 from test_dnd_npc_availability import npc_command
 
-from trpg_state_machine import CombatOpponent, StateMachine, StateMachineError, TypedCommand
+from trpg_state_machine import (
+    CombatOpponent,
+    StateMachine,
+    StateMachineError,
+    TypedCommand,
+    combat_turn_flow,
+)
 from trpg_state_machine.package import _validate
 
 
@@ -100,25 +109,29 @@ def _closure_events(sm, sid, package, context, receipt):
 
 
 @pytest.mark.parametrize("tpk", [False, True])
-def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, context, tpk):
+def test_real_closure_atomic_balances_xp_replay_restart(
+    tmp_path, package_data, context, tpk, monkeypatch
+):
     sm, sid, package, assets, data = modern_setup(tmp_path, package_data, context, tpk=tpk)
     with sm:
         command = close_command(sm, sid, package, context)
         before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
-        real = sm._rules._evaluate_dnd
+        real = combat_turn_flow.evaluate_closure
         results = []
 
-        async def capture(request):
+        def capture(request, loader):
             assert not sm._conn.in_transaction
-            result = await real(request)
+            result = real(request, loader)
             results.append(result)
             return result
 
-        sm._rules._evaluate_dnd = capture
+        monkeypatch.setattr(combat_turn_flow, "evaluate_closure", capture)
         receipt = sm.submit_command(command, package, context=context)
-        assert receipt.status == "committed", (receipt, results[0].error)
-        closure = next(op for op in results[0].state_delta.operations if op.kind == "combat.close")
+        assert receipt.status == "committed", (receipt, results[0]["error"])
+        closure = next(
+            op for op in results[0]["state_delta"].operations if op.kind == "combat.close"
+        )
         assert closure.reason == ("defeat_tpk" if tpk else "victory")
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert after.combat_state.ended
@@ -208,20 +221,22 @@ def test_real_closure_atomic_balances_xp_replay_restart(tmp_path, package_data, 
     ],
 )
 def test_malformed_real_closure_leaves_all_sqlite_rows_and_allows_retry(
-    tmp_path, package_data, context, fault
+    tmp_path, package_data, context, fault, monkeypatch
 ):
     sm, sid, package, _, _ = modern_setup(tmp_path, package_data, context)
     with sm:
         command = close_command(sm, sid, package, context)
         before = stored_state(tmp_path / "modern.db")
-        real = sm._rules._evaluate_dnd
+        real = combat_turn_flow.evaluate_closure
 
-        async def corrupt(request):
-            result = await real(request)
-            raw = result.model_dump(mode="json")
+        def corrupt(request, loader):
+            result = real(request, loader)
+            raw = {
+                "state_delta": result["state_delta"].model_dump(mode="json"),
+                "proposed_events": [e.model_dump(mode="json") for e in result["proposed_events"]],
+            }
             ops = raw["state_delta"]["operations"]
             close = next(op for op in ops if op["kind"] == "combat.close")
-            turn = next(op for op in ops if op["kind"] == "combat.turn_update")
             events = raw["proposed_events"]
             pc = command.actor_id
             if fault == "combat":
@@ -248,14 +263,6 @@ def test_malformed_real_closure_leaves_all_sqlite_rows_and_allows_retry(
                 events.insert(-2, events[-2].copy())
             elif fault == "round_misordered":
                 events[-2:] = events[-2:][::-1]
-            elif fault == "phase_owner":
-                events[0]["actor_id"] = NPC
-            elif fault == "phase_missing":
-                events.pop(0)
-            elif fault == "cursor_expected":
-                turn["expected"]["last_ended_turn"] = [1, NPC]
-            elif fault == "cursor_value":
-                turn["value"]["turn_serial"] += 1
             elif fault == "missing_close":
                 raw["state_delta"]["operations"] = []
             elif fault == "duplicate":
@@ -270,15 +277,63 @@ def test_malformed_real_closure_leaves_all_sqlite_rows_and_allows_retry(
                         "resulting_hp": 7,
                     }
                 )
-            return RuleEvaluationResult.model_validate_json(json.dumps(raw))
+            return {
+                **result,
+                "state_delta": StateDelta.model_validate_json(json.dumps(raw["state_delta"])),
+                "proposed_events": TypeAdapter(ProposedEvents).validate_json(
+                    json.dumps(raw["proposed_events"])
+                ),
+            }
 
-        sm._rules._evaluate_dnd = corrupt
-        for _ in range(2):
-            with pytest.raises(StateMachineError) as error:
-                sm.submit_command(command, package, context=context)
-            assert error.value.code == "invalid_rule_result"
-            assert stored_state(tmp_path / "modern.db") == before
-        sm._rules._evaluate_dnd = real
+        real_phase = evaluation_turn.evaluate_turn_phase
+
+        def corrupt_phase(snapshot, **kwargs):
+            result = real_phase(snapshot, **kwargs)
+            evaluation = result.evaluation
+            ops = evaluation["state_delta"].operations
+            events = evaluation["proposed_events"]
+            if fault == "phase_owner":
+                events = (events[0].model_copy(update={"actor_id": NPC}), *events[1:])
+            elif fault == "phase_missing":
+                events = events[1:]
+            else:
+                turn = next(op for op in ops if op.kind == "combat.turn_update")
+                if fault == "cursor_expected":
+                    turn = turn.model_copy(
+                        update={
+                            "expected": turn.expected.model_copy(
+                                update={"last_ended_turn": (1, NPC)}
+                            )
+                        }
+                    )
+                else:
+                    turn = turn.model_copy(
+                        update={
+                            "value": turn.value.model_copy(
+                                update={"turn_serial": turn.value.turn_serial + 1}
+                            )
+                        }
+                    )
+                ops = tuple(turn if op.kind == "combat.turn_update" else op for op in ops)
+            return replace(
+                result,
+                evaluation={
+                    **evaluation,
+                    "proposed_events": events,
+                    "state_delta": evaluation["state_delta"].model_copy(update={"operations": ops}),
+                },
+            )
+
+        with monkeypatch.context() as patch:
+            if fault in {"phase_owner", "phase_missing", "cursor_expected", "cursor_value"}:
+                patch.setattr(evaluation_turn, "evaluate_turn_phase", corrupt_phase)
+            else:
+                patch.setattr(combat_turn_flow, "evaluate_closure", corrupt)
+            for _ in range(2):
+                with pytest.raises(StateMachineError) as error:
+                    sm.submit_command(command, package, context=context)
+                assert error.value.code == "invalid_rule_result"
+                assert stored_state(tmp_path / "modern.db") == before
         assert sm.submit_command(command, package, context=context).status == "committed"
 
 
@@ -307,7 +362,9 @@ def test_closure_storage_failure_rolls_back_and_retry_once(tmp_path, package_dat
 
 
 @pytest.mark.parametrize("dead_cursor", [False, True], ids=["settled-turn", "dead-cursor"])
-def test_closure_does_not_invent_a_turn_end(tmp_path, package_data, context, dead_cursor):
+def test_closure_consumes_only_an_unfinished_turn(
+    tmp_path, package_data, context, dead_cursor, monkeypatch
+):
     sm, sid, package, _, _ = modern_setup(tmp_path, package_data, context)
     with sm:
         session = sm.read_session(sid, package, context=context)
@@ -336,36 +393,48 @@ def test_closure_does_not_invent_a_turn_end(tmp_path, package_data, context, dea
             assert before.last_ended_turn == (before.round_number, current)
         rng = sm.read_rng_context(sid, package, context=context)
         close = close_command(sm, sid, package, context)
-        real = sm._rules._evaluate_dnd
+        real = combat_turn_flow.evaluate_closure
 
-        async def fabricate_phase(request):
-            result = await real(request)
-            raw = result.model_dump(mode="json")
-            raw["proposed_events"][:0] = [
-                {
-                    "type": "turn_phase",
-                    "actor_id": current,
-                    "phase": "turn_end",
-                    "round_number": before.round_number,
-                },
-                {"type": "turn_ended", "actor_id": current},
-            ]
-            return RuleEvaluationResult.model_validate_json(json.dumps(raw))
+        def fabricate_phase(request, loader):
+            result = real(request, loader)
+            from dnd5e_engine.events import TurnEnded, TurnPhase
 
-        sm._rules._evaluate_dnd = fabricate_phase
-        with pytest.raises(StateMachineError) as error:
-            sm.submit_command(close, package, context=context)
-        assert error.value.code == "invalid_rule_result"
-        assert sm.read_combat_snapshot(sid, package, context=context).combat_state == before
-        sm._rules._evaluate_dnd = real
+            return {
+                **result,
+                "proposed_events": (
+                    TurnPhase(actor_id=current, phase="turn_end", round_number=before.round_number),
+                    TurnEnded(actor_id=current),
+                    *result["proposed_events"],
+                ),
+            }
+
+        with monkeypatch.context() as patch:
+            patch.setattr(combat_turn_flow, "evaluate_closure", fabricate_phase)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(close, package, context=context)
+            assert error.value.code == "invalid_rule_result"
+            assert sm.read_combat_snapshot(sid, package, context=context).combat_state == before
         receipt = sm.submit_command(close, package, context=context)
         assert receipt.status == "committed", receipt
         assert _closure_events(sm, sid, package, context, receipt) == [
+            *(
+                [
+                    {
+                        "type": "turn_phase",
+                        "actor_id": current,
+                        "phase": "turn_end",
+                        "round_number": before.round_number,
+                    },
+                    {"type": "turn_ended", "actor_id": current},
+                ]
+                if dead_cursor
+                else []
+            ),
             {"type": "round_ended", "round_number": before.round_number},
             {"type": "combat_ended", "reason": "victory"},
         ]
         after = sm.read_combat_snapshot(sid, package, context=context).combat_state
-        assert after.last_ended_turn == before.last_ended_turn
+        assert after.last_ended_turn == (before.round_number, current)
         assert after.turn_serial == before.turn_serial
         assert sm.read_rng_context(sid, package, context=context) == rng
 

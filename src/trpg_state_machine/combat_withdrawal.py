@@ -276,7 +276,17 @@ def pass_snapshot_after_walk(snapshot, move_result, position):
 
 
 def commit_withdrawal(
-    world, records, row, package, snapshot, actor_id, origin, next_actor, *, landing=None
+    world,
+    records,
+    row,
+    package,
+    snapshot,
+    actor_id,
+    origin,
+    next_actor,
+    *,
+    landing=None,
+    round_closed=False,
 ):
     """Commit withdrawal, returning its events and any terminal Round closure."""
     sid = row["session_id"]
@@ -290,7 +300,7 @@ def commit_withdrawal(
         records.withdraw_participant(sid, combat_id, actor_id, next_actor)
     events = []
     round_ends = ()
-    if next_actor is None:
+    if next_actor is None and not round_closed:
         round_end = RoundEnded(round_number=snapshot.combat_state.round_number)
         round_ends = (round_end,)
         events.append(

@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from random import Random
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_delta import (
     ActionBudgetUpdate,
@@ -850,7 +851,7 @@ def test_forged_other_actor_budget_rolls_back_spell(tmp_path, context, field, fo
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
 
-def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context):
+def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context, monkeypatch):
     """Pass after a paid cast must retain the next actor's turn-start event."""
     sm, sid, package, _, _ = cure_world(tmp_path, context)
     with sm:
@@ -862,19 +863,22 @@ def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context)
         before_events = sm._conn.execute(
             "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
         ).fetchone()[0]
-        original = sm._rules._evaluate_dnd
+        original = evaluation_turn.evaluate_turn_phase
 
-        async def without_turn_start(request):
-            """Remove one genuine turn event after RE accepts Pass."""
-            result = await original(request)
-            assert result.status == "accepted"
+        def without_turn_start(snapshot, **kwargs):
+            """Remove one genuine event from its successful TurnStart."""
+            result = original(snapshot, **kwargs)
+            if kwargs["phase"] != "turn_start":
+                return result
+            evaluation = result.evaluation
+            assert evaluation["status"] == "accepted"
             events = tuple(
-                event for event in result.proposed_events if event.type != "turn_started"
+                event for event in evaluation["proposed_events"] if event.type != "turn_started"
             )
-            assert len(events) == len(result.proposed_events) - 1
-            return result.model_copy(update={"proposed_events": events})
+            assert len(events) == len(evaluation["proposed_events"]) - 1
+            return replace(result, evaluation={**evaluation, "proposed_events": events})
 
-        sm._rules._evaluate_dnd = without_turn_start
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", without_turn_start)
         with pytest.raises(StateMachineError) as error:
             sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
@@ -890,7 +894,7 @@ def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context)
 
 
 @pytest.mark.parametrize("fault", ["forged_move", "omitted_budget"])
-def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault):
+def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault, monkeypatch):
     """Pass after a paid cast adopts only the next actor's ordinary reset."""
     sm, sid, package, _, _ = cure_world(
         tmp_path, context, next_actor_spent=fault == "omitted_budget"
@@ -904,15 +908,17 @@ def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault):
         before_events = sm._conn.execute(
             "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
         ).fetchone()[0]
-        original = sm._rules._evaluate_dnd
+        original = evaluation_turn.evaluate_turn_phase
 
-        async def tampered(request):
+        def tampered(snapshot, **kwargs):
             """Insert a false movement spend or remove the real budget reset."""
-            result = await original(request)
-            assert result.status == "accepted"
-            operations = list(result.state_delta.operations)
-            turn = next(op for op in operations if op.kind == "combat.turn_update")
-            next_actor = before.combat_state.initiative_ids[turn.value.current_turn_index]
+            result = original(snapshot, **kwargs)
+            if kwargs["phase"] != "turn_start":
+                return result
+            evaluation = result.evaluation
+            assert evaluation["status"] == "accepted"
+            operations = list(evaluation["state_delta"].operations)
+            next_actor = kwargs["actor_id"]
             if fault == "forged_move":
                 old = before.combat_state.movement_ledgers[next_actor]
                 assert not any(
@@ -935,15 +941,17 @@ def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault):
                 ]
                 assert len(budget) == 1
                 operations.remove(budget[0])
-            return result.model_copy(
-                update={
-                    "state_delta": result.state_delta.model_copy(
+            return replace(
+                result,
+                evaluation={
+                    **evaluation,
+                    "state_delta": evaluation["state_delta"].model_copy(
                         update={"operations": tuple(operations)}
-                    )
-                }
+                    ),
+                },
             )
 
-        sm._rules._evaluate_dnd = tampered
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", tampered)
         with pytest.raises(StateMachineError) as error:
             sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"

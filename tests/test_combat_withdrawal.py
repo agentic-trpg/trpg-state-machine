@@ -230,12 +230,19 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
         assert [event.event_type for event in events] == [
             "combat.engine_event",
             "combat.engine_event",
+            "combat.engine_event",
+            "combat.engine_event",
             "combat.withdrawn",
             "game.time_advanced",
         ]
         assert events[0].payload["engine_event"]["path"] == ["0,1", "0,2"]
-        assert events[1].payload["engine_event"] == {"type": "round_ended", "round_number": 1}
-        assert events[2].payload["reason"] == "withdrawal"
+        assert [event.payload["engine_event"]["type"] for event in events[1:4]] == [
+            "turn_phase",
+            "turn_ended",
+            "round_ended",
+        ]
+        assert events[3].payload["engine_event"]["round_number"] == 1
+        assert events[4].payload["reason"] == "withdrawal"
         assert sync(timeline).state == "running"
         assert sync(timeline).committed_tick == sync(timeline).estimated_target_tick == 10
         clock.advance(2)
@@ -308,6 +315,8 @@ def test_combat_passage_respects_world_door_and_commits_actual_landing(
         assert ended.movement_ledgers[pc].distance_ft == 5
         events = command_events(sm, sid, package, context, receipt)
         assert [event.event_type for event in events] == [
+            "combat.engine_event",
+            "combat.engine_event",
             "combat.engine_event",
             "combat.engine_event",
             "scene.exited",
@@ -613,6 +622,8 @@ def test_distance_withdrawal_requires_nearest_hostile_distance_and_spends_no_mov
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,4"
         assert [e.event_type for e in command_events(sm, sid, package, context, receipt)] == [
+            "combat.engine_event",
+            "combat.engine_event",
             "combat.engine_event",
             "combat.withdrawn",
             "game.time_advanced",

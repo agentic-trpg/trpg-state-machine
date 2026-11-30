@@ -1,13 +1,11 @@
 """Real pinned evaluate(), closed delta validation and one SQLite commit boundary."""
 
 import json
-from copy import deepcopy
-from dataclasses import dataclass, replace
-from types import MappingProxyType, SimpleNamespace
+from dataclasses import dataclass
+from types import MappingProxyType
 from uuid import uuid4
 
 from dnd5e_engine.evaluation_bardic_grant import ExplorationFeaturePayload
-from dnd5e_engine.evaluation_closure import evaluate_closure
 from dnd5e_engine.evaluation_contracts import (
     CheckPayload,
     CombatClosePayload,
@@ -19,9 +17,6 @@ from dnd5e_engine.evaluation_contracts import (
     ItemUsePayload,
     SavePayload,
 )
-from dnd5e_engine.evaluation_turn import evaluate_opening_turn
-from dnd5e_engine.events import RoundEnded
-from dnd5e_engine.outcome_rules import derive_ended_reason
 
 from .combat import (
     DistanceWithdrawal,
@@ -37,10 +32,10 @@ from .combat_effect_clocks import (
     propose_opening_effect_clocks,
 )
 from .combat_regions import adopt_combat_region_turn_start
-from .combat_start_rules import opening_changes, prepare_start
+from .combat_start_rules import prepare_start
+from .combat_turn_flow import adopt_turn_flow, close_turn_flow, evaluate_turn_flow
 from .combat_withdrawal import CombatWithdraw
 from .commands import validate_command
-from .dnd_closure import closure_changes
 from .errors import StateMachineError
 from .grid import cell_in_bounds
 from .package import canonical_json
@@ -67,9 +62,7 @@ class _OpeningPlan:
     facts: _OpeningFacts
     snapshot: object
     conversions: tuple
-    events: tuple
-    changes: tuple
-    transition: object
+    flow: object
 
 
 class CombatHandler:
@@ -285,45 +278,12 @@ class CombatHandler:
         candidate = candidate.model_copy(
             update={"duration_clocks": tuple(clock for _, clock in conversions)}
         )
-        proposal = evaluate_opening_turn(
-            deepcopy(candidate),
-            schema_version="engine-evaluation/30",
-            ruleset_binding=facts.binding,
-            rng_context=facts.rng,
-            loader=self.rules.loader,
+        flow = evaluate_turn_flow(
+            candidate, facts.rng, facts.binding, self.rules.loader, opening=True
         )
-        events, transition, changes = opening_changes(
-            candidate, command.payload, facts.rng, proposal, self.rules.loader
-        )
-        after = proposal.candidate_state
-        combat = after.combat_state
-        if derive_ended_reason((), combat.party_ids, combat.encounter_ids, combat.dead_ids) in {
-            "victory",
-            "defeat_tpk",
-        }:
-            close_request = self.rules.request(
-                replace(
-                    command,
-                    command_type="combat.close",
-                    payload=CombatClosePayload(kind="combat.close"),
-                ),
-                package,
-                after,
-                facts.rng.model_copy(
-                    update={
-                        "state": transition.next_state,
-                        "version": facts.rng.version + int(transition.state_changed),
-                    }
-                ),
-                row=facts.session_row,
-            )
-            result = SimpleNamespace(**evaluate_closure(close_request, self.rules.loader))
-            if result.status != "accepted":
-                raise StateMachineError(result.error.code, result.error.reason)
-            result.rng_transition.verify_input(close_request.rng_context)
-            events = (*events, *result.proposed_events)
-            changes = (*changes, *closure_changes(close_request, result))
-        return _OpeningPlan(facts, candidate, conversions, events, changes, transition)
+        if flow.outcome is not None:
+            flow = close_turn_flow(self.rules, facts.session_row, package, command, flow)
+        return _OpeningPlan(facts, candidate, conversions, flow)
 
     def start(self, row, package, command, plan):
         """Publish the verified first Turn and encounter together in the command savepoint."""
@@ -356,15 +316,7 @@ class CombatHandler:
                         sid, actor.entity_id, field, getattr(changed, field)
                     )
         adopt_opening_effect_clocks(self.world, sid, combat, plan.conversions)
-        self.rules._apply_dnd_changes(
-            row,
-            plan.changes,
-            command_id=command.command_id,
-            snapshot=candidate,
-            turn_starts=tuple(e.actor_id for e in plan.events if e.type == "turn_started"),
-        )
-        if plan.transition.state_changed:
-            self.runtime.advance_rule_rng(sid, plan.transition, fixed.rng)
+        adopt_turn_flow(self.rules, row, command.command_id, plan.flow)
         if self.runtime.time:
             self.runtime.time.invalidate(sid)
         events = [
@@ -389,7 +341,7 @@ class CombatHandler:
                 phase="engine.intermediate_phase_unavailable",
                 unresolved=True,
             )
-            for event in plan.events
+            for event in plan.flow.events
         )
         return events
 
@@ -400,7 +352,7 @@ class CombatHandler:
             package,
             command.command_id,
             plan.snapshot.combat_state,
-            tuple(event for event in plan.events if type(event) is RoundEnded),
+            plan.flow.round_ends,
             event_offset,
         )
 

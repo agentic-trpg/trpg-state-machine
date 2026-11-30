@@ -2,6 +2,7 @@
 
 import copy
 from dataclasses import asdict, replace
+from types import SimpleNamespace
 
 from dnd5e_engine.evaluation import (
     PendingPreAttackChoice,
@@ -41,7 +42,7 @@ from dnd5e_engine.evaluation_contracts import (
 from dnd5e_engine.evaluation_delta import (
     ConditionsUpdate,
     DeathLedgerUpdate,
-    TurnUpdate,
+    StateDelta,
     WorldRestEffectEnd,
 )
 from dnd5e_engine.evaluation_environmental_contracts import (
@@ -67,13 +68,13 @@ from dnd5e_engine.evaluation_shield_window import (
 )
 from dnd5e_engine.evaluation_speed_effects import spell_attack_has_speed_effect
 from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd
+from dnd5e_engine.evaluation_turn import evaluate_combat_outcome
 from dnd5e_engine.evaluation_ward_spells import (
     evaluate_bound_bane_step,
     prepare_ward_spell,
     verify_bound_bane_result,
 )
 from dnd5e_engine.events import ObjectIdentified
-from dnd5e_engine.outcome_rules import derive_ended_reason
 from dnd5e_engine.spellcasting import spell_range_ft
 from pydantic import ValidationError
 
@@ -90,6 +91,14 @@ from .choice_models import (
     PendingChoice,
 )
 from .combat import DistanceWithdrawal, EncounterRegion, process_id
+from .combat_turn_flow import (
+    TurnFlow,
+    adopt_turn_flow,
+    close_turn_flow,
+    current_actor,
+    evaluate_turn_flow,
+    rng_successor,
+)
 from .combat_withdrawal import (
     CombatWithdraw,
     boundary_blockers,
@@ -254,65 +263,101 @@ class RuleExecution:
             else None
         )
 
+    def _plan_turn(self, row, package, command, snapshot, rng, **options):
+        """Prepare a shared turn sequence and mechanical closure without a write lock."""
+        flow = evaluate_turn_flow(
+            snapshot, rng, self.rules.session_binding(row), self.rules.loader, **options
+        )
+        if flow.outcome is not None:
+            flow = close_turn_flow(self.rules, row, package, command, flow)
+        return flow
+
+    def _plan_explicit_closure(self, row, package, command, request, end_condition_ref):
+        """Authorize mechanical or configured closure before settling the actual TurnEnd."""
+        snapshot = request.state_snapshot
+        binding, rng = request.ruleset_binding, request.rng_context
+        if snapshot.combat_state.ended:
+            raise StateMachineError("combat_ended", "The encounter has already ended")
+        outcome = evaluate_combat_outcome(
+            snapshot, ruleset_binding=binding, loader=self.rules.loader
+        )
+        configured = None
+        if outcome is None:
+            condition_id = end_condition_ref[1] if end_condition_ref is not None else None
+            if condition_id is not None:
+                provider = self.rules.records_end_conditions.get(condition_id)
+                if provider is None:
+                    raise StateMachineError(
+                        "unknown_end_condition", "Encounter end condition is unavailable"
+                    )
+                met = provider(copy.deepcopy(snapshot))
+                if type(met) is not bool:
+                    raise StateMachineError(
+                        "invalid_end_condition_result", "Condition must return a boolean"
+                    )
+                if met:
+                    configured = ConfiguredCloseFact(
+                        condition_id=condition_id,
+                        combat_id=end_condition_ref[0],
+                        world_version=snapshot.world_version,
+                        satisfied=True,
+                    )
+            if configured is None:
+                raise StateMachineError(
+                    "closure.nonterminal", "Combat is not mechanically terminal"
+                )
+        combat = snapshot.combat_state
+        if combat.last_ended_turn == (combat.round_number, current_actor(snapshot)):
+            flow = TurnFlow(snapshot, rng, (), (), outcome, ())
+        else:
+            flow = evaluate_turn_flow(snapshot, rng, binding, self.rules.loader, finish_only=True)
+        flow = close_turn_flow(self.rules, row, package, command, flow, configured=configured)
+        return flow, request.model_copy(update={"configured_close": configured})
+
     async def _prepare_withdrawal_turn(
         self, row, package, context, command, region, passage, request, result, changes
     ):
-        """Evaluate the leaving actor's normal handoff outside the shared write lock."""
+        """Prepare the real TurnEnd from the movement and random successor."""
         position = walking_position(changes)
         check_withdrawal(request.state_snapshot, region, position, passage, result)
-        if not withdrawal_continues(request.state_snapshot, command.actor_id):
-            return None
         with self.store.transaction():
             current = self.sessions._session(command.session_id, package, context)
             if current["world_version"] != row["world_version"]:
                 return None
             pass_base = self.rules._combat_snapshot(current, for_pass=True)
         turn_input = pass_snapshot_after_walk(pass_base, result, position)
-        return await self._evaluate_withdrawal_turn(
-            row, package, command, turn_input, request.rng_context
-        )
+        rng = rng_successor(request.rng_context, result.rng_transition)
+        return self._evaluate_withdrawal_turn(row, package, command, turn_input, rng)
 
-    async def _evaluate_withdrawal_turn(self, row, package, command, turn_input, rng):
-        """Use the ordinary stateless Pass contract for the remaining encounter."""
-        turn_payload = CombatIntentPayload(intent_type="pass")
-        turn_request = self.rules.request(
-            replace(command, command_type="combat.intent", payload=turn_payload),
+    def _evaluate_withdrawal_turn(self, row, package, command, turn_input, rng):
+        """End the departing actor's actual turn and leave its next position ineligible."""
+        continues = withdrawal_continues(turn_input, command.actor_id)
+        if current_actor(turn_input) != command.actor_id:
+            return turn_input, None, None if not continues else current_actor(turn_input)
+        flow = self._plan_turn(
+            row,
             package,
+            command,
             turn_input,
             rng,
-            row=row,
+            finish_only=not continues,
+            excluded=(command.actor_id,),
         )
-        turn_result = await self.rules._evaluate_dnd(copy.deepcopy(turn_request))
-        turn_result, turn_changes = validate_dnd_result(
-            turn_request, turn_result, loader=self.rules.loader
+        next_actor = (
+            current_actor(flow.candidate)
+            if continues and not flow.candidate.combat_state.ended
+            else None
         )
-        if turn_result.status != "accepted":
-            raise StateMachineError(turn_result.error.code, "Withdrawal handoff was refused")
-        turn = next(
-            operation
-            for operation in turn_result.state_delta.operations
-            if type(operation) is TurnUpdate
-        )
-        next_actor = turn_input.combat_state.initiative_ids[turn.value.current_turn_index]
-        return turn_input, turn_result, turn_changes, next_actor
+        return turn_input, flow, next_actor
 
-    def _adopt_withdrawal_turn(self, row, package, command, turn, rng):
-        """Apply the verified turn and return its events and shared-clock boundaries."""
+    def _adopt_withdrawal_turn(self, row, package, command, turn, *, rng_before=None):
+        """Stage the shared phase sequence and capture its mechanical audit in order."""
         if turn is None:
             return None, [], ()
-        turn_input, turn_result, turn_changes, next_actor = turn
-        self.rules._apply_dnd_changes(
-            row,
-            turn_changes,
-            command_id=command.command_id,
-            snapshot=turn_input,
-            turn_starts=tuple(
-                event.actor_id
-                for event in turn_result.proposed_events
-                if event.type == "turn_started"
-            ),
-        )
-        self.runtime.advance_rule_rng(command.session_id, turn_result.rng_transition, rng)
+        turn_input, flow, next_actor = turn
+        if flow is None:
+            return next_actor, [], ()
+        adopt_turn_flow(self.rules, row, command.command_id, flow, rng_before=rng_before)
         events = [
             self.capture._capture_event(
                 command.session_id,
@@ -326,10 +371,9 @@ class RuleExecution:
                 phase="engine.intermediate_phase_unavailable",
                 unresolved=True,
             )
-            for event in turn_result.proposed_events
-            if event.type != "intent_submitted"
+            for event in flow.events
         ]
-        return next_actor, events, closed_rounds(turn_result)
+        return next_actor, events, flow.round_ends
 
     async def _submit_distance_withdrawal(self, command, package, context, fingerprint):
         """Commit a no-move exit, with an ordinary RE handoff only when combat continues."""
@@ -376,9 +420,9 @@ class RuleExecution:
                         )
                     except StateMachineError as exc:
                         status, error = "rejected", exc.code
-        if status == "committed" and withdrawal_continues(snapshot, command.actor_id):
+        if status == "committed":
             try:
-                turn = await self._evaluate_withdrawal_turn(row, package, command, snapshot, rng)
+                turn = self._evaluate_withdrawal_turn(row, package, command, snapshot, rng)
             except StateMachineError as exc:
                 if exc.code == "invalid_rule_result":
                     raise
@@ -406,7 +450,7 @@ class RuleExecution:
                 try:
                     with self.store.savepoint():
                         next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
-                            row, package, command, turn, rng
+                            row, package, command, turn
                         )
                         events, terminal_round = commit_withdrawal(
                             self.world,
@@ -417,8 +461,9 @@ class RuleExecution:
                             command.actor_id,
                             origin,
                             next_actor,
+                            round_closed=bool(round_ends),
                         )
-                        events.extend(turn_events)
+                        events[:0] = turn_events
                         events.extend(
                             self.runtime.finish_time_wait_reply(row, package, command, events)
                         )
@@ -1574,6 +1619,10 @@ class RuleExecution:
             capability = "world_precondition_failed"
         result, changes, shield_token = None, (), None
         withdrawal_turn = None
+        turn_flow = None
+        action_flow = None
+        explicit_close = type(command.payload) is CombatClosePayload
+        pass_requested = getattr(command.payload, "intent_type", None) == "pass"
         spent_spell_grants = ()
         preverified_spell_save = False
         if _spell_save_resume is not None:
@@ -1755,44 +1804,40 @@ class RuleExecution:
                                 else None,
                             )
                         request, result = evaluated
+                    elif explicit_close or pass_requested:
+                        try:
+                            if explicit_close:
+                                turn_flow, request = self._plan_explicit_closure(
+                                    row, package, command, request, end_condition_ref
+                                )
+                            elif current_actor(request.state_snapshot) != command.actor_id:
+                                raise StateMachineError(
+                                    "not_actor_turn", "Actor does not own current Turn"
+                                )
+                            else:
+                                turn_flow = self._plan_turn(
+                                    row,
+                                    package,
+                                    command,
+                                    request.state_snapshot,
+                                    rng,
+                                    emit_pass=True,
+                                )
+                        except StateMachineError as exc:
+                            if exc.code in {"invalid_rule_result", "invalid_end_condition_result"}:
+                                raise
+                            capability = exc.code
+                        if turn_flow is not None:
+                            result = SimpleNamespace(
+                                status="accepted",
+                                proposed_events=turn_flow.events,
+                                state_delta=StateDelta(
+                                    operations=(),
+                                    expected_world_version=request.state_snapshot.world_version,
+                                ),
+                            )
                     else:
                         result = await self.rules._evaluate_dnd(copy.deepcopy(request))
-                        if (
-                            type(command.payload) is CombatClosePayload
-                            and result.status == "rejected"
-                            and result.error.code == "closure.nonterminal"
-                            and end_condition_ref is not None
-                            and end_condition_ref[1] is not None
-                        ):
-                            condition_id = end_condition_ref[1]
-                            provider = self.rules.records_end_conditions.get(condition_id)
-                            if provider is None:
-                                raise StateMachineError(
-                                    "unknown_end_condition",
-                                    "Encounter end condition is unavailable",
-                                )
-                            # A host-installed predicate only sees detached fixed facts;
-                            # this stage never supplies Store or a live Session owner.
-                            met = provider(copy.deepcopy(request.state_snapshot))
-                            if type(met) is not bool:
-                                raise StateMachineError(
-                                    "invalid_end_condition_result",
-                                    "Condition must return a boolean",
-                                )
-                            if met:
-                                request = type(request).model_validate(
-                                    request.model_copy(
-                                        update={
-                                            "configured_close": ConfiguredCloseFact(
-                                                condition_id=condition_id,
-                                                combat_id=end_condition_ref[0],
-                                                world_version=request.state_snapshot.world_version,
-                                                satisfied=True,
-                                            )
-                                        }
-                                    )
-                                )
-                                result = await self.rules._evaluate_dnd(copy.deepcopy(request))
                 except RulesetBindingError as exc:
                     raise StateMachineError(
                         "ruleset_binding_mismatch", "Evaluator binding differs"
@@ -1808,7 +1853,7 @@ class RuleExecution:
                         "rule_evaluation_failed",
                         "Evaluator failed; original command may be retried",
                     ) from exc
-                if result is not None:
+                if result is not None and turn_flow is None:
                     try:
                         result, changes = validate_dnd_result(
                             request,
@@ -1852,85 +1897,74 @@ class RuleExecution:
                             if exc.code == "invalid_rule_result":
                                 raise
                             capability = exc.code
-                terminal_closure = None
                 if (
                     capability is None
+                    and turn_flow is None
+                    and not withdrawal_requested
                     and result is not None
                     and result.status == "accepted"
                     and request.operation_kind == "combat.intent"
-                    and request.payload.intent_type in {"pass", "attack", "cast_spell"}
                 ):
-                    combat_before = request.state_snapshot.combat_state
-                    death_updates = tuple(
-                        operation
-                        for operation in result.state_delta.operations
-                        if type(operation) is DeathLedgerUpdate
-                    )
-                    if len(death_updates) > 1:
-                        raise StateMachineError(
-                            "invalid_rule_result", "Action proposed multiple death ledgers"
-                        )
-                    dead_ids = (
-                        death_updates[0].dead_ids if death_updates else combat_before.dead_ids
-                    )
-                    terminal = bool(
-                        death_updates or request.payload.intent_type == "pass"
-                    ) and derive_ended_reason(
-                        (), combat_before.party_ids, combat_before.encounter_ids, dead_ids
-                    ) in {"victory", "defeat_tpk"}
-                    candidate = result.candidate_state
-                    if terminal and candidate is None:
-                        raise StateMachineError(
-                            "invalid_rule_result", "Terminal action omitted its candidate"
-                        )
-                    if candidate is not None and not terminal:
-                        raise StateMachineError(
-                            "invalid_rule_result", "Nonterminal action supplied a closure candidate"
-                        )
-                    if terminal:
-                        combat = candidate.combat_state
+                    before = request.state_snapshot.combat_state
+                    ledgers = [
+                        op for op in result.state_delta.operations if type(op) is DeathLedgerUpdate
+                    ]
+                    if ledgers:
+                        candidate = result.candidate_state
                         if (
-                            combat.party_ids != combat_before.party_ids
-                            or combat.encounter_ids != combat_before.encounter_ids
-                            or combat.dead_ids != dead_ids
+                            len(ledgers) != 1
+                            or candidate is None
+                            or candidate.combat_state.dead_ids != ledgers[0].dead_ids
+                            or candidate.combat_state.party_ids != before.party_ids
+                            or candidate.combat_state.encounter_ids != before.encounter_ids
+                            or candidate.scene_state != request.state_snapshot.scene_state
                         ):
                             raise StateMachineError(
-                                "invalid_rule_result", "Closure candidate changed roster or deaths"
+                                "invalid_rule_result", "Action death candidate differs"
                             )
-                        if request.payload.intent_type != "pass":
-                            if candidate.scene_state != request.state_snapshot.scene_state:
-                                raise StateMachineError(
-                                    "invalid_rule_result", "Action changed its fixed scene"
-                                )
-                            # Action input may overlay a ray or passage onto its grid.
-                            # Closure consumes the encounter's ordinary scene projection.
-                            scene = self.rules._combat_snapshot(row, for_pass=True).scene_state
-                            candidate = candidate.model_copy(update={"scene_state": scene})
-                        successor = rng.model_copy(
-                            update={
-                                "state": result.rng_transition.next_state,
-                                "version": rng.version + int(result.rng_transition.state_changed),
+                        binding = self.rules.session_binding(row)
+                        outcome = evaluate_combat_outcome(
+                            candidate, ruleset_binding=binding, loader=self.rules.loader
+                        )
+                        if (
+                            outcome is not None
+                            or current_actor(candidate) in candidate.combat_state.dead_ids
+                        ):
+                            with self.store.transaction():
+                                live = self.sessions._session(command.session_id, package, context)
+                                if live["world_version"] != row["world_version"]:
+                                    raise StateMachineError(
+                                        "version_conflict", "Action combat facts changed"
+                                    )
+                                base = self.rules._combat_snapshot(live, for_pass=True)
+                            effect_ids = {
+                                e.effect_instance_id or (e.target_id, e.id, e.origin)
+                                for e in base.effect_states
                             }
-                        )
-                        close_request = self.rules.request(
-                            replace(
-                                command,
-                                command_type="combat.close",
-                                payload=CombatClosePayload(kind="combat.close"),
-                            ),
-                            package,
-                            candidate,
-                            successor,
-                            row=row,
-                        )
-                        close_result = await self.rules._evaluate_dnd(copy.deepcopy(close_request))
-                        if close_result.status != "accepted":
-                            capability = close_result.error.code
-                        else:
-                            close_result, close_changes = validate_dnd_result(
-                                close_request, close_result, loader=self.rules.loader
+                            filtered = {
+                                e.effect_instance_id or (e.target_id, e.id, e.origin)
+                                for e in request.state_snapshot.effect_states
+                            } - effect_ids
+                            candidate = candidate.model_copy(
+                                update={
+                                    "scene_state": base.scene_state,
+                                    "effect_states": tuple(
+                                        e
+                                        for e in candidate.effect_states
+                                        if (e.effect_instance_id or (e.target_id, e.id, e.origin))
+                                        not in filtered
+                                    ),
+                                }
                             )
-                            terminal_closure = (candidate, close_result, close_changes)
+                            next_rng = rng_successor(rng, result.rng_transition)
+                            try:
+                                action_flow = self._plan_turn(
+                                    row, package, command, candidate, next_rng
+                                )
+                            except StateMachineError as exc:
+                                if exc.code == "invalid_rule_result":
+                                    raise
+                                capability = exc.code
             self.rules._verify_dnd_binding(package, row)
         choice_requested = result is not None and result.status == "needs_choice"
         bardic_candidate = (
@@ -2209,8 +2243,10 @@ class RuleExecution:
                     )
                 # These casts already verified their ordered saves before
                 # writes. The live read fence and facts above guard adoption.
-                if not ward_spell and not (
-                    environmental_spell and command.payload.spell_id == "faerie-fire"
+                if (
+                    turn_flow is None
+                    and not ward_spell
+                    and not (environmental_spell and command.payload.spell_id == "faerie-fire")
                 ):
                     result, changes = validate_dnd_result(
                         request,
@@ -2248,11 +2284,7 @@ class RuleExecution:
                             require_walk_bystander_clearance(
                                 self.world, command.session_id, snapshot, position
                             )
-                        if (
-                            withdrew
-                            and withdrawal_continues(snapshot, command.actor_id)
-                            and (withdrawal_turn is None)
-                        ):
+                        if withdrew and (withdrawal_turn is None):
                             raise StateMachineError("version_conflict", "Withdrawal turn changed")
                     if domain_check:
                         current_plan = check_service.prepare_check(
@@ -2262,9 +2294,9 @@ class RuleExecution:
                             raise StateMachineError(
                                 "version_conflict", "Object check dependencies changed"
                             )
-                    round_ends = closed_rounds(result)
-                    if terminal_closure is not None:
-                        round_ends = (*round_ends, *closed_rounds(terminal_closure[1]))
+                    round_ends = (
+                        turn_flow.round_ends if turn_flow is not None else closed_rounds(result)
+                    )
                     time_events = []
                     if rest:
                         expiries = prepare_rest_time_expiries(self.world, request, rest_plan)
@@ -2433,7 +2465,7 @@ class RuleExecution:
                         turn_starts=tuple(
                             event.actor_id
                             for event in result.proposed_events
-                            if event.type == "turn_started"
+                            if turn_flow is None and event.type == "turn_started"
                         ),
                     )
                     if spent_spell_grants:
@@ -2488,22 +2520,34 @@ class RuleExecution:
                     # Failure consequences and automatic hooks both consume the
                     # original rule result's candidate RNG successor. Never
                     # overwrite a mechanism successor with this earlier state.
-                    self.runtime.advance_rule_rng(command.session_id, result.rng_transition, rng)
-                    if terminal_closure is not None:
-                        candidate, close_result, close_changes = terminal_closure
+                    if turn_flow is not None:
+                        adopt_turn_flow(
+                            self.rules,
+                            row,
+                            command.command_id,
+                            turn_flow,
+                            write_unchanged_rng=True,
+                        )
+                    elif action_flow is None and (
+                        withdrawal_turn is None or withdrawal_turn[1] is None
+                    ):
+                        self.runtime.advance_rule_rng(
+                            command.session_id, result.rng_transition, rng
+                        )
+                    if action_flow is not None:
+                        candidate = action_flow.steps[0].before
                         if self.rules._combat_snapshot(row, for_pass=True) != candidate:
                             raise StateMachineError(
-                                "invalid_rule_result", "Staged action differs from closure input"
+                                "invalid_rule_result",
+                                "Staged action differs from its TurnEnd input",
                             )
-                        self.rules._apply_dnd_changes(
-                            row,
-                            close_changes,
-                            command_id=command.command_id,
-                            snapshot=candidate,
+                        adopt_turn_flow(
+                            self.rules, row, command.command_id, action_flow, rng_before=rng
                         )
+                        round_ends = (*round_ends, *action_flow.round_ends)
                     rule_events = (
-                        (*result.proposed_events, *terminal_closure[1].proposed_events)
-                        if terminal_closure is not None
+                        (*result.proposed_events, *action_flow.events)
+                        if action_flow is not None
                         else result.proposed_events
                     )
                     if casting_finish and isinstance(result.proposed_events[-1], ObjectIdentified):
@@ -2610,12 +2654,8 @@ class RuleExecution:
                         for event in rule_events
                         if not isinstance(event, ObjectIdentified)
                     ]
-                    pass_audit_count = (
-                        len(events)
-                        if request.operation_kind == "combat.intent"
-                        and request.payload.intent_type == "pass"
-                        else 0
-                    )
+                    planned_turn = turn_flow or action_flow
+                    pass_audit_count = len(planned_turn.events) if planned_turn is not None else 0
                     if long_rest:
                         events[0:0] = [
                             self.capture._capture_event(
@@ -2645,7 +2685,7 @@ class RuleExecution:
                                 "Movement changed the fixed withdrawal turn facts",
                             )
                         next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
-                            row, package, command, withdrawal_turn, rng
+                            row, package, command, withdrawal_turn, rng_before=rng
                         )
                         withdrawal_events, terminal_round = commit_withdrawal(
                             self.world,
@@ -2657,9 +2697,10 @@ class RuleExecution:
                             SpatialPosition(position.scene_id, position.value),
                             next_actor,
                             landing=passage.landing if passage is not None else None,
+                            round_closed=bool(round_ends) and next_actor is None,
                         )
-                        events.extend(withdrawal_events)
                         events.extend(turn_events)
+                        events.extend(withdrawal_events)
                         pass_audit_count += len(turn_events)
                         round_ends = (*round_ends, *terminal_round)
                     events.extend(spell_end_events)

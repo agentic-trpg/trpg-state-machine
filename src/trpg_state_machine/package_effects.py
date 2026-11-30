@@ -29,7 +29,7 @@ class PackageEffects:
 
         An admitted direct action's activation drains synchronous consequences
         before World admits the next candidate for the same source event.
-        Verified Pass audit events already present in the input queue are outside
+        Verified turn audit events already present in the input queue are outside
         the cascade budget; every consequence they generate still counts.
         """
         self.store.require_write()

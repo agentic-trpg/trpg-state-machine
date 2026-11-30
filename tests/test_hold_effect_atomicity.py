@@ -1,9 +1,11 @@
 """Transaction and old-reader checks through the public Hold Person command path."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_state import DeathSaveRecord
 from dnd_support import NPC
 from test_combat_closure import close_command
@@ -18,6 +20,7 @@ from test_hold_effect_candidate import (
 )
 
 import trpg_state_machine.rule_execution as rule_execution
+from trpg_state_machine import combat_turn_flow
 from trpg_state_machine.errors import StateMachineError
 
 
@@ -371,6 +374,32 @@ def test_hold_attack_knockout_ends_exact_group_atomically(
         )
 
 
+def _observe_turn_flows(monkeypatch):
+    """Record the real prepared command flow across rollback and replay."""
+    original = rule_execution.RuleExecution._plan_turn
+    flows = []
+
+    def observe(execution, *args, **kwargs):
+        flow = original(execution, *args, **kwargs)
+        flows.append(flow)
+        return flow
+
+    monkeypatch.setattr(rule_execution.RuleExecution, "_plan_turn", observe)
+    return flows
+
+
+def _assert_flow_committed(sm, sid, package, context, rng, receipt, flow):
+    """Match the ordered command event stream and aggregate random successor."""
+    result = SimpleNamespace(
+        proposed_events=flow.events,
+        rng_transition=SimpleNamespace(
+            next_state=flow.rng.state,
+            state_changed=flow.rng.state != rng.state,
+        ),
+    )
+    _assert_result_committed(sm, sid, package, context, rng, receipt, result)
+
+
 @pytest.mark.parametrize(("seed", "revived"), [(11, False), (390, True)])
 def test_hold_knockout_public_pass_adopts_nonterminal_saves(
     tmp_path, context, monkeypatch, seed, revived
@@ -390,19 +419,10 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
         before_rng = sm.read_rng_context(sid, package, context=context)
         save = pass_command(sid, before_save, "hold.nonterminal.save")
 
-        evaluate = sm._rules._evaluate_dnd
-        proposals = []
-
-        async def observe(request):
-            """Retain the real RE save so the test can match its committed evidence."""
-            result = await evaluate(request)
-            proposals.append(result)
-            return result
-
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        flows = _observe_turn_flows(monkeypatch)
         receipt = sm.submit_command(save, package, context=context)
-        (proposal,) = proposals
-        _assert_result_committed(sm, sid, package, context, before_rng, receipt, proposal)
+        (flow,) = flows
+        _assert_flow_committed(sm, sid, package, context, before_rng, receipt, flow)
         after = sm.read_combat_snapshot(sid, package, context=context)
         pc = next(a for a in after.character_states if a.entity_id == cast.actor_id)
         assert (pc.hp_current, pc.is_alive) == (int(revived), True)
@@ -453,16 +473,16 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         assert save.actor_id == NPC
         before_events = sm.read_events(sid, package, context=context)
         persisted = stored_state(db)
-        evaluate = sm._rules._evaluate_dnd
-        proposals = []
+        flows = _observe_turn_flows(monkeypatch)
+        close_results = []
+        evaluate_close = combat_turn_flow.evaluate_closure
 
-        async def observe(request):
-            """Record the genuine save outcome before the SQLite fault and retry."""
-            result = await evaluate(request)
-            proposals.append(result)
+        def observe_close(request, loader):
+            result = evaluate_close(request, loader)
+            close_results.append(result)
             return result
 
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", observe)
+        monkeypatch.setattr(combat_turn_flow, "evaluate_closure", observe_close)
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_save_receipt BEFORE INSERT ON command_receipts "
             "WHEN NEW.command_id='hold.terminal.pass' AND "
@@ -474,7 +494,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         )
         with pytest.raises(StateMachineError):
             sm.submit_command(save, package, context=context)
-        assert len(proposals) == 2 and all(p.status == "accepted" for p in proposals)
+        assert len(flows) == len(close_results) == 1 and close_results[0]["status"] == "accepted"
         assert sm.read_combat_snapshot(sid, package, context=context) == dying
         assert sm.read_rng_context(sid, package, context=context) == dying_rng
         assert sm.read_events(sid, package, context=context) == before_events
@@ -483,10 +503,8 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
 
         sm._conn.execute("DROP TRIGGER fail_save_receipt")
         receipt = sm.submit_command(save, package, context=context)
-        assert proposals[:2] == proposals[2:]
-        _assert_result_committed(
-            sm, sid, package, context, dying_rng, receipt, proposals[2], proposals[3]
-        )
+        assert flows[0] == flows[1] and close_results[0] == close_results[1]
+        _assert_flow_committed(sm, sid, package, context, dying_rng, receipt, flows[1])
         after = sm.read_combat_snapshot(sid, package, context=context)
         actor = next(a for a in after.character_states if a.entity_id == caster)
         assert (actor.hp_current, actor.is_alive) == (0, False)
@@ -508,7 +526,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         )
         committed = stored_state(db)
         assert sm.submit_command(save, package, context=context) == receipt
-        assert len(proposals) == 4 and stored_state(db) == committed
+        assert len(flows) == 2 and stored_state(db) == committed
 
         close = close_command(sm, sid, package, context, "hold.knockout.close")
         xp = sm.read_session(sid, package, context=context).character.xp
@@ -516,7 +534,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         rng = sm.read_rng_context(sid, package, context=context)
         closure_receipt = sm.submit_command(close, package, context=context)
         assert closure_receipt.error_code == "combat_ended"
-        (closure,) = proposals[3].state_delta.operations
+        (closure,) = close_results[1]["state_delta"].operations
         assert closure.reason == "defeat_tpk"
         assert closure.xp_increments == {}
         assert closure.historical.residual_hp == {caster: 0}
@@ -526,7 +544,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         assert sm.world_time.read(sid, package, context=context).game_tick == clock.game_tick
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.submit_command(close, package, context=context) == closure_receipt
-        assert len(proposals) == 5 and proposals[-1].error.code == "combat_ended"
+        assert len(flows) == len(close_results) == 2
 
 
 @pytest.mark.parametrize("mutation", ["cast_hp", "pass_damage", "pass_omits_turn", "plain_pass"])
@@ -578,8 +596,42 @@ def test_hold_command_rejects_out_of_scope_delta(tmp_path, context, monkeypatch,
             )
             return result.model_copy(update={"state_delta": state_delta})
 
+        real_turn = evaluation_turn.evaluate_turn_phase
+
+        def forge_turn(snapshot, **kwargs):
+            result = real_turn(snapshot, **kwargs)
+            assert result.evaluation["status"] == "accepted"
+            if kwargs["phase"] != "turn_end":
+                return result
+            state_delta = result.evaluation["state_delta"]
+            if mutation == "pass_omits_turn":
+                operations = tuple(
+                    op for op in state_delta.operations if type(op) is not delta.TurnUpdate
+                )
+            else:
+                combat = snapshot.combat_state
+                operations = (
+                    *state_delta.operations,
+                    delta.DamageSequenceUpdate(
+                        kind="combat.damage_sequence_update",
+                        combat_id=combat.combat_id,
+                        expected=combat.damage_instance_sequence,
+                        value=combat.damage_instance_sequence + 1,
+                    ),
+                )
+            return replace(
+                result,
+                evaluation={
+                    **result.evaluation,
+                    "state_delta": state_delta.model_copy(update={"operations": operations}),
+                },
+            )
+
         with monkeypatch.context() as patch:
-            patch.setattr(sm._rules, "_evaluate_dnd", forge)
+            if mutation == "cast_hp":
+                patch.setattr(sm._rules, "_evaluate_dnd", forge)
+            else:
+                patch.setattr(evaluation_turn, "evaluate_turn_phase", forge_turn)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"

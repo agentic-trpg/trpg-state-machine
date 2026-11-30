@@ -213,19 +213,26 @@ def shield_changes(
                 ("slot_ledger", owner, "expended_resources", ledgers[0]),
             )
         )
-        # The attack retains its own turn, so Shield must persist until a later Pass.
-        if len(graphs) != 1 or graphs[0].value is None:
-            _invalid("Shield response lacks its persistent effect")
+        died = _owner_died(owner, operations, events)
+        if (died and graphs) or (not died and (len(graphs) != 1 or graphs[0].value is None)):
+            _invalid("Shield response graph differs from the adopted life state")
     else:
         if resources or ledgers or consumed or reactions or casts or applied or old is None:
             _invalid("Active Shield attack or Pass cannot make a new response payment")
         owner, identity = old.expiry_owner_id, old.expiry_identity
         removed = len(graphs) == 1 and graphs[0].value is None
-        if removed != (owner in starts):
-            _invalid("Shield must expire at the owner's turn start")
+        died = _owner_died(owner, operations, events)
+        if removed != (owner in starts or died):
+            _invalid("Shield removal lacks its actual expiry boundary")
     if len(graphs) > 1:
         _invalid("Shield result has more than one effect graph transition")
-    if expired:
+    if died and expired and expired[0].reason == "source_dead":
+        if (
+            len(expired) != 1
+            or (expired[0].target_id, expired[0].effect_id, expired[0].origin) != identity
+        ):
+            _invalid("Shield death expiry names another effect")
+    elif expired:
         if (
             len(expired) != 1
             or owner not in starts
@@ -253,11 +260,8 @@ def shield_changes(
             turn_handoff,
             verified_followup_handoff=verified_followup_handoff,
         )
-    elif owner in starts:
-        _invalid("Shield removal lacks its TurnStart expiry evidence")
-    died = _owner_died(owner, operations, events)
-    if died and not graphs and owner not in starts:
-        _invalid("Shield owner death must remove the retained response")
+    elif owner in starts or died:
+        _invalid("Shield removal lacks the effect's expiry evidence")
     successor = old
     if graphs:
         graph = graphs[0]

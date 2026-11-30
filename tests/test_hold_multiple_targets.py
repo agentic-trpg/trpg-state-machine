@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from item_support import NPC
 from test_hold_effect_atomicity import _effect_counts
@@ -202,14 +203,17 @@ def test_hold_two_target_caster_duration_expires_both_members(tmp_path, context,
         assert retained[0] == SECOND_TARGET
         rng = sm.read_rng_context(sid, package, context=context)
         events = sm.read_events(sid, package, context=context)
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
 
-        async def forge_partial_expiry(request):
+        def forge_partial_expiry(snapshot, **kwargs):
             """Keep the second member, its condition and its movement after final TurnEnd."""
-            result = await evaluate(request)
-            assert result.status == "accepted"
+            result = evaluate(snapshot, **kwargs)
+            evaluation = result.evaluation
+            assert evaluation["status"] == "accepted"
+            if kwargs["actor_id"] != cast.actor_id or kwargs["phase"] != "turn_end":
+                return result
             operations = []
-            for op in result.state_delta.operations:
+            for op in evaluation["state_delta"].operations:
                 if type(op) is delta.ConcentrationUpdate:
                     assert not op.chain
                     op = op.model_copy(
@@ -229,25 +233,27 @@ def test_hold_two_target_caster_duration_expires_both_members(tmp_path, context,
                 ):
                     continue
                 operations.append(op)
-            return result.model_copy(
-                update={
-                    "state_delta": result.state_delta.model_copy(
+            return replace(
+                result,
+                evaluation={
+                    **evaluation,
+                    "state_delta": evaluation["state_delta"].model_copy(
                         update={"operations": tuple(operations)}
                     ),
                     "proposed_events": tuple(
                         event
-                        for event in result.proposed_events
+                        for event in evaluation["proposed_events"]
                         if event.type != "concentration_dropped"
                         and not (
                             event.type in {"effect_expired", "condition_removed"}
                             and event.target_id == SECOND_TARGET
                         )
                     ),
-                }
+                },
             )
 
         with monkeypatch.context() as patch:
-            patch.setattr(sm._rules, "_evaluate_dnd", forge_partial_expiry)
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", forge_partial_expiry)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(final_turn, package, context=context)
         assert error.value.code == "invalid_rule_result"
@@ -290,13 +296,16 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
         _, other_clock = before.combat_state.effect_lifecycles
         _, other_link = before.combat_state.conditions_by_effect
         other = next(actor for actor in before.character_states if actor.entity_id == SECOND_TARGET)
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
 
-        async def forge(request):
-            """Start with the real Pass and add a fully linked removal of the other member."""
-            result = await evaluate(request)
-            assert result.status == "accepted"
-            operations = list(result.state_delta.operations)
+        def forge(snapshot, **kwargs):
+            """Add a linked removal of another member to the actual saved End."""
+            result = evaluate(snapshot, **kwargs)
+            evaluation = result.evaluation
+            assert evaluation["status"] == "accepted"
+            if kwargs["phase"] != "turn_end" or kwargs["actor_id"] != NPC:
+                return result
+            operations = list(evaluation["state_delta"].operations)
             operations = [
                 op
                 for op in operations
@@ -353,7 +362,7 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
                     value=value.model_copy(update={"movement_remaining": other.base_speed}),
                 )
             )
-            events = list(result.proposed_events)
+            events = list(evaluation["proposed_events"])
             save = next(
                 event for event in events if event.type == "save_rolled" and event.target_id == NPC
             )
@@ -368,17 +377,19 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
             if reason == "save_succeeded":
                 forged.insert(0, save.model_copy(update={"target_id": SECOND_TARGET}))
             events[wrong_boundary:wrong_boundary] = forged
-            return result.model_copy(
-                update={
+            return replace(
+                result,
+                evaluation={
+                    **evaluation,
                     "proposed_events": tuple(events),
-                    "state_delta": result.state_delta.model_copy(
+                    "state_delta": evaluation["state_delta"].model_copy(
                         update={"operations": tuple(operations)}
                     ),
-                }
+                },
             )
 
         with monkeypatch.context() as patch:
-            patch.setattr(sm._rules, "_evaluate_dnd", forge)
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", forge)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(turn, package, context=context)
         assert error.value.code == "invalid_rule_result"

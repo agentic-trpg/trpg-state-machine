@@ -5,6 +5,7 @@ from random import Random
 
 import pytest
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_pre_attack import sanctuary_application
@@ -798,45 +799,59 @@ def test_haste_duration_applies_and_expires_follow_up_within_one_pass(
     rng = sm.read_rng_context(sid, package, context=context)
     tick = sm.world_time.read(sid, package, context=context).game_tick
     initial_events = sm.read_events(sid, package, context=context)
-    evaluate = sm._rules._evaluate_dnd
+    evaluate = evaluation_turn.evaluate_turn_phase
+    created = []
 
-    async def omit_child_expiry(request):
-        """Return a shape-valid proposal which claims the consumed child survives."""
-        result = await evaluate(request)
-        assert result.status == "accepted", result.error
-        operations = result.state_delta.operations
-        (child,) = (op for op in operations if type(op) is delta.EffectFollowUpCreate)
-        (parent_end, child_end) = (
-            op for op in operations if type(op) is delta.EffectLifecycleUpdate
-        )
-        assert parent_end.identity == child.ended_identity
-        assert child.effect == lethargy == child_end.expected_effect
+    def omit_child_expiry(snapshot, **kwargs):
+        """Drop the actual child's End edit after retaining its earlier creation."""
+        result = evaluate(snapshot, **kwargs)
+        evaluation = result.evaluation
+        assert evaluation["status"] == "accepted", evaluation["error"]
+        state_delta = evaluation["state_delta"]
+        operations = state_delta.operations
+        creates = [op for op in operations if type(op) is delta.EffectFollowUpCreate]
+        if creates:
+            (child,) = creates
+            (parent_end,) = [op for op in operations if type(op) is delta.EffectLifecycleUpdate]
+            assert parent_end.identity == child.ended_identity
+            assert child.effect == lethargy and child.lineage.statuses == ["incapacitated"]
+            clock = child.lifecycle.state
+            assert (clock.application.source_id, clock.expiry_actor_id) == (caster, NPC)
+            assert (clock.applied_turn_serial, clock.applied_round) == (
+                before.combat_state.turn_serial,
+                before.combat_state.round_number,
+            )
+            created.append(child)
+            return result
+        if not created or kwargs["actor_id"] != NPC or kwargs["phase"] != "turn_end":
+            return result
+        (child,) = created
+        (child_end,) = [
+            op
+            for op in operations
+            if type(op) is delta.EffectLifecycleUpdate and op.identity == child.lifecycle.identity
+        ]
+        assert child.effect == child_end.expected_effect
         assert child.lifecycle == child_end.expected_lifecycle
         assert child.lineage == child_end.expected_lineage
-        assert child.lineage.statuses == ["incapacitated"]
-        clock = child.lifecycle.state
-        assert (clock.application.source_id, clock.expiry_actor_id) == (caster, NPC)
-        assert (clock.applied_turn_serial, clock.applied_round) == (
-            before.combat_state.turn_serial,
-            before.combat_state.round_number,
+        return replace(
+            result,
+            evaluation={
+                **evaluation,
+                "state_delta": state_delta.model_copy(
+                    update={
+                        "operations": tuple(op for op in operations if op is not child_end),
+                    }
+                ),
+            },
         )
-        assert not any(type(op) is delta.ConditionsUpdate for op in operations)
-        forged = result.model_copy(
-            update={
-                "state_delta": result.state_delta.model_copy(
-                    update={"operations": tuple(op for op in operations if op is not child_end)}
-                )
-            }
-        )
-        forged.verify_request(request)
-        return forged
 
     with monkeypatch.context() as patch:
-        patch.setattr(sm._rules, "_evaluate_dnd", omit_child_expiry)
+        patch.setattr(evaluation_turn, "evaluate_turn_phase", omit_child_expiry)
         with pytest.raises(StateMachineError) as failure:
             sm.submit_command(command, package, context=context)
     assert failure.value.code == "invalid_rule_result", failure.value.__cause__
-    assert "effect removal differs" in str(failure.value)
+    assert "Turn candidate differs" in str(failure.value)
     assert sm.read_combat_snapshot(sid, package, context=context) == before
     assert _effect_counts(sm, sid) == (1, 1)
 

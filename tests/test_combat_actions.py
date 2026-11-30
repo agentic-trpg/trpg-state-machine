@@ -6,6 +6,7 @@ import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd_support import NPC, create
 from test_combat_withdrawal import (
+    OTHER,
     command,
     command_events,
     start_encounter,
@@ -358,17 +359,27 @@ def test_reaction_decision_does_not_block_npc_attack_before_pass(tmp_path, packa
         ).combat_state.pending_reactions
 
 
-@pytest.mark.parametrize("npc_hp,arrival", [(13, "0,3"), (1, "0,2")])
+@pytest.mark.parametrize(
+    "npc_hp,arrival,continuing", [(13, "0,3", False), (1, "0,2", False), (1, "0,2", True)]
+)
 def test_opportunity_preserves_prefix_and_suffix_or_lethal_stop(
-    tmp_path, package_data, context, npc_hp, arrival
+    tmp_path, package_data, context, npc_hp, arrival, continuing
 ):
     package, assets = withdrawal_package(
-        package_data, reviewed_reactions=True, reaction_split=True, npc_hp=npc_hp
+        package_data, reviewed_reactions=True, reaction_split=True, npc_hp=npc_hp, third=continuing
     )
     context = replace(context, can_start_combat=True)
     with StateMachine(tmp_path / f"segmented-{npc_hp}.db", dnd_loader=assets) as sm:
         sid = create(sm, package, context)
-        start_encounter(sm, sid, package, context, npc_first=True, distance=20)
+        start_encounter(
+            sm,
+            sid,
+            package,
+            context,
+            npc_first=True,
+            distance=20,
+            enemies=(OTHER, NPC) if continuing else (NPC,),
+        )
         decision = command(
             sm,
             sid,
@@ -389,10 +400,22 @@ def test_opportunity_preserves_prefix_and_suffix_or_lethal_stop(
         ]
         assert sum(event["type"] == "attack_rolled" for event in events) == 1
         assert sum(event["type"] == "actor_moved" for event in events) == (2 if npc_hp == 13 else 1)
-        assert (
-            sm.read_combat_snapshot(sid, package, context=context).combat_state.actor_zone[NPC]
-            == arrival
-        )
+        state = sm.read_combat_snapshot(sid, package, context=context).combat_state
+        assert state.actor_zone[NPC] == arrival
+        if npc_hp == 1:
+            assert NPC in state.dead_ids
+            assert [event["actor_id"] for event in events if event["type"] == "turn_ended"] == [NPC]
+            assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == (
+                [OTHER] if continuing else []
+            )
+            assert state.ended is not continuing
+            assert sum(event["type"] == "round_ended" for event in events) == int(not continuing)
+            assert sm.read_time_sync(sid, package, context=context).committed_tick == (
+                0 if continuing else 6
+            )
+            assert sm.submit_command(route, package, context=context) == result
+        else:
+            assert not any(event["type"] == "turn_ended" for event in events)
 
 
 def test_spent_opportunity_cannot_fire_on_second_exit(tmp_path, package_data, context):
