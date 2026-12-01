@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from random import Random
 
 import pytest
+from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_initiative import CombatInitiativeRequest, evaluate_combat_initiative
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
@@ -464,6 +465,45 @@ def test_opening_completes_with_canonical_exhaustion(tmp_path, package_data, con
         )
         assert passed.status == "committed", passed
         assert sm.read_combat_turn_status(sid, package, context=host).actor_id == NPC
+
+
+def test_public_attack_availability_waits_for_first_turn(
+    tmp_path, package_data, context, monkeypatch
+):
+    """Pending entry and a ready actor expose different availability on the same intent."""
+    assets = modern_loader()
+    package = _validate(closed_door_opening_data(package_data, assets, "1,0", 0))
+    host = replace(context, can_start_combat=True, can_preview_attack_mechanics=True)
+    with StateMachine(tmp_path / "opening-availability.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        opening = start_command(sm, sid, package, host)
+
+        def fail_turn_start(*args, **kwargs):
+            raise StateMachineError("opening_test_failure", "Injected first TurnStart failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", fail_turn_start)
+            with pytest.raises(StateMachineError) as fault:
+                sm.submit_command(opening, package, context=host)
+            assert fault.value.code == "opening_test_failure"
+        pending = sm.read_combat_turn_status(sid, package, context=host)
+        assert (pending.actor_id, pending.phase) == (NPC, "turn_start")
+        attack = npc_command(sm, sid, package, host, action="light-crossbow")
+        with pytest.raises(StateMachineError) as fault:
+            sm.submit_command(attack, package, context=host)
+        assert fault.value.code == "combat_phase_pending"
+        rng = sm.read_rng_context(sid, package, context=host)
+        queried = sm.query_action_availability(sid, NPC, attack.payload, package, context=host)
+        assert (queried.status, queried.reason.code) == ("unavailable", "combat_phase_pending")
+        assert queried.snapshot_world_version == pending.world_version
+        assert queried.hit_preview.status == "unknown"
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.read_combat_turn_status(sid, package, context=host) == pending
+
+        assert sm.submit_command(opening, package, context=host).status == "committed"
+        ready = sm.query_action_availability(sid, NPC, attack.payload, package, context=host)
+        assert ready.status == "available"
+        assert sm.get_command_receipt(sid, attack.command_id, package, context=host) is None
 
 
 def closed_door_opening_data(package_data, assets, npc_cell, door_count):

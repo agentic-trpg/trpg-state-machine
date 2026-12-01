@@ -2584,9 +2584,29 @@ class RulesAdapter:
         row=None,
         can_preview_attack_mechanics=False,
     ):
-        """Build the snapshot after verifying the pinned binding, then query availability."""
+        """Check the committed action window before building the fixed rule input."""
         row = row if row is not None else self._pinned_row(session_id, package)
         self._verify_dnd_binding(package, row)
+        schema_version = {
+            "engine-snapshot/20": "engine-availability/18",
+            "engine-snapshot/19": "engine-availability/15",
+            "engine-snapshot/18": "engine-availability/14",
+        }.get(row["mechanical_schema_version"], "engine-availability/13")
+        binding = self.session_binding(row)
+        if self.records.turn_progress(session_id) is not None:
+            return ActionAvailabilityResult(
+                schema_version=schema_version,
+                session_id=session_id,
+                actor_id=actor_id,
+                operation_kind="combat.intent",
+                snapshot_world_version=row["world_version"],
+                ruleset_binding=binding,
+                status="unavailable",
+                reason=RuleError(
+                    code="combat_phase_pending", reason="Wait for the current combat phase."
+                ),
+                hit_preview=AttackHitPreview(status="unknown"),
+            )
         attack_actors = (
             (actor_id, payload.target_id, getattr(payload, "target_cell", None))
             if payload.intent_type == "attack"
@@ -2598,21 +2618,13 @@ class RulesAdapter:
         ).fetchone()[0]
         try:
             request = ActionAvailabilityRequest(
-                schema_version=(
-                    "engine-availability/18"
-                    if snapshot.snapshot_schema_version == "engine-snapshot/20"
-                    else "engine-availability/15"
-                    if snapshot.snapshot_schema_version == "engine-snapshot/19"
-                    else "engine-availability/14"
-                    if snapshot.snapshot_schema_version == "engine-snapshot/18"
-                    else "engine-availability/13"
-                ),
+                schema_version=schema_version,
                 session_id=session_id,
                 operation_kind="combat.intent",
                 actor_id=actor_id,
                 payload=copy.deepcopy(payload),
                 state_snapshot=snapshot,
-                ruleset_binding=self.session_binding(row),
+                ruleset_binding=binding,
                 include_hit_preview=can_preview_attack_mechanics,
             )
             capability = (

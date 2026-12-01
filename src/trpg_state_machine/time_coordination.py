@@ -270,9 +270,20 @@ class SessionTime:
         integer(target, "target_tick", minimum=current, code="invalid_operation")
         pending = self.progress(sid)
         if pending and pending["reason"] == "wait_interrupt":
-            raise StateMachineError(
-                "time_advance_interrupted", "Abandon the interrupted target first"
-            )
+            # The domain keeps its interrupted outcome. A closed combat Round
+            # can continue its elapsed time only through its saved origin key.
+            saved_round = None
+            if source == pending["source"] == "combat" and pending["target_tick"] == target:
+                saved_round = self.db.execute(
+                    "SELECT 1 FROM combat_turn_progress WHERE session_id=? "
+                    "AND command_id=? AND phase='round_time' "
+                    "AND execution_version=? AND time_target=?",
+                    (sid, command_id, row["world_version"], target),
+                ).fetchone()
+            if saved_round is None:
+                raise StateMachineError(
+                    "time_advance_interrupted", "Abandon the interrupted target first"
+                )
         if (
             pending
             and pending["status"] != "completed"

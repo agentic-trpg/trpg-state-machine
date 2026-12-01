@@ -283,27 +283,26 @@ def test_controlled_npc_can_attack_empty_position_without_disclosing_target(
         assert sm.read_rng_context(sid, package, context=context) == rng_before
         receipt = sm.submit_command(empty, package, context=context)
         assert receipt.status == "committed", receipt
-        (roll,) = sm.get_command_rolls(sid, empty.command_id, package, context=context)["rolls"]
-        assert roll["type"] == "attack_missed_position"
-        assert roll["target_cell"] == "1,0"
-        assert "target_id" not in roll
+        assert sm.get_command_rolls(sid, empty.command_id, package, context=context)["rolls"] == []
         events = [
             event.payload["engine_event"]
             for event in sm.read_events(sid, package, context=context)
             if event.source_command_id == empty.command_id and "engine_event" in event.payload
         ]
-        assert any(event["type"] == "attack_missed_position" for event in events)
+        (miss,) = [event for event in events if event["type"] == "attack_missed_position"]
+        assert miss["target_cell"] == "1,0" and "target_id" not in miss
         assert not any(event["type"] == "damage_applied" for event in events)
         after = sm.read_combat_snapshot(sid, package, context=context)
         npc_before = next(actor for actor in before.character_states if actor.entity_id == NPC)
         npc_after = next(actor for actor in after.character_states if actor.entity_id == NPC)
         assert npc_before.action_available and not npc_after.action_available
-        assert npc_after.attack_rolls_made_this_turn == npc_before.attack_rolls_made_this_turn + 1
+        assert npc_after.action_taken_this_turn
+        assert npc_after.attack_rolls_made_this_turn == npc_before.attack_rolls_made_this_turn
         assert next(
             actor.hp_current for actor in after.character_states if actor.entity_id != NPC
         ) == next(actor.hp_current for actor in before.character_states if actor.entity_id != NPC)
         assert sm.submit_command(empty, package, context=context) == receipt
-        assert sm.read_rng_context(sid, package, context=context) != rng_before
+        assert sm.read_rng_context(sid, package, context=context) == rng_before
     with StateMachine(tmp_path / "dnd.db", dnd_loader=assets) as reopened:
         assert reopened.submit_command(empty, package, context=context) == receipt
 
@@ -410,6 +409,17 @@ def test_public_frightened_attack_uses_exact_source_sight(
     tmp_path, package_data, context, monkeypatch, visible, remote_count
 ):
     """The public attack reads a distinct fear source and rejects missing sight."""
+    import test_dnd_runtime
+    from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
+
+    bundled = BundledAssetLoader()
+    base = test_dnd_runtime.loader()
+    assets = MemoryAssetLoader(
+        items=list(base._items.values()),
+        monsters=list(base._monsters.values()),
+        conditions=[bundled.get_condition(slug) for slug in ("frightened", "invisible")],
+    )
+    monkeypatch.setattr(test_dnd_runtime, "loader", lambda: assets)
     data = spatial_data(package_data)
     data["scenes"][0]["objects"] = [
         obj

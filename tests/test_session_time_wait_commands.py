@@ -4,6 +4,7 @@ Replies execute actual SetSceneFlag or pinned RE checks through submit_command;
 only this adapter decides and persists its own choice/reward state.
 """
 
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 
 import pytest
@@ -187,7 +188,7 @@ def resume(s, target=60, source="activity"):
     return submit(s, AdvanceSessionTime(target, source), "continue." + str(target))
 
 
-@pytest.mark.parametrize("outcome", ["cancel", "waiting"])
+@pytest.mark.parametrize("outcome", ["cancel", "waiting", "interrupt"])
 def test_terminal_round_reply_preserves_elapsed_time_and_origin_receipt(
     tmp_path, package_data, context, outcome
 ):
@@ -201,7 +202,10 @@ def test_terminal_round_reply_preserves_elapsed_time_and_origin_receipt(
     data = modern_data(package_data, assets, npc_hp=1)
     data["time_binding"] = asdict(TimeBinding())
     package = _validate(data)
-    with StateMachine(tmp_path / "terminal-round-wait.db", dnd_loader=assets) as sm:
+    context = replace(context, can_advance_time=True)
+    path = tmp_path / "terminal-round-wait.db"
+    with ExitStack() as stack:
+        sm = stack.enter_context(StateMachine(path, dnd_loader=assets))
         sid = create(sm, package, context)
         clock = Clock()
         session = sm, sid, package, context, clock, Scheduler(clock)
@@ -273,12 +277,44 @@ def test_terminal_round_reply_preserves_elapsed_time_and_origin_receipt(
             assert second.status == "committed"
             reply_seqs.update(second.event_seqs)
         else:
-            assert domain.row(sid)["status"] == "cancelled"
+            assert (
+                domain.row(sid)["status"]
+                == {"cancel": "cancelled", "interrupt": "interrupted"}[outcome]
+            )
         released = sync(session)
         assert released.time_wait is None and released.pending_target_tick == 6
         assert released.committed_tick == 3
         assert not sm.read_combat_snapshot(sid, package, context=context).combat_state.ended
         assert sm.read_rng_context(sid, package, context=context) == rng
+
+        if outcome == "interrupt":
+            assert released.progress_status == "interrupted"
+            reply_events = [
+                event.payload
+                for event in sm.read_events(sid, package, context=context)
+                if event.event_seq in first.event_seqs
+                and event.event_type == "session.time_wait_replied"
+            ]
+            assert reply_events == [
+                {
+                    "wait_id": pending.time_wait.wait_id,
+                    "version": pending.time_wait.version + 1,
+                    "outcome": "interrupt",
+                    "game_tick": 3,
+                }
+            ]
+            sm.save_session(sid, package, context=context)
+            sm.close()
+            sm = stack.enter_context(StateMachine(path, dnd_loader=assets))
+            domain = ChoiceDomain(sm)
+            sm.resume_session(sid, package, context=context)
+            session = sm, sid, package, context, clock, Scheduler(clock)
+            assert sync(session) == released
+            assert send(session, answer) == first
+            with pytest.raises(StateMachineError) as cancellation:
+                submit(session, SetTimeRunning("cancel"), "cancel-interrupted-round")
+            assert cancellation.value.code == "combat_phase_pending"
+            assert sync(session) == released
 
         receipt = sm.submit_command(attack, package, context=context)
         assert receipt.status == "committed"
@@ -302,6 +338,10 @@ def test_terminal_round_reply_preserves_elapsed_time_and_origin_receipt(
         later = close_command(sm, sid, package, context, "close-again")
         assert sm.submit_command(later, package, context=context).error_code == "combat_ended"
         assert sync(session).committed_tick == 6 and sync(session).progress_status == "completed"
+        assert sum(event.event_type == "game.time_advanced" for event in own_events) == 2
+        if outcome == "interrupt":
+            assert domain.row(sid)["status"] == "interrupted"
+            assert send(session, answer) == first
 
 
 def test_public_command_resolves_wait_then_continues_without_early_reward(session):
