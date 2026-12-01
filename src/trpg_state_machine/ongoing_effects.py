@@ -31,10 +31,7 @@ from dnd5e_engine.evaluation_roll_bonus import (
     is_bound_roll_bonus_effect,
 )
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError
-from dnd5e_engine.evaluation_spell_termination import (
-    SpellApplicationFacts,
-    spell_preserves_observer_sight,
-)
+from dnd5e_engine.evaluation_spell_termination import SpellApplicationFacts
 from dnd5e_engine.evaluation_state import ConditionLink, LifecycleRecord
 from dnd5e_engine.evaluation_timed_spells import is_reviewed_longstrider_application
 from dnd5e_engine.types.conditions import ActiveCondition
@@ -1367,16 +1364,11 @@ class OngoingEffects:
         preserves = {
             "movement": region_conditions_preserve_movement,
             "visibility": region_conditions_preserve_visibility,
-            "observer_visibility": region_conditions_preserve_visibility,
         }.get(capability)
         for row in self._target_rows(sid, target_id):
             if row["conditions_json"] is None:
                 continue
             statuses = self.store.memory.json(row["conditions_json"])
-            if capability == "observer_visibility" and spell_preserves_observer_sight(
-                row["cast_spell_id"], row["effect_id"], statuses
-            ):
-                continue
             if statuses and (
                 preserves is None
                 or not _fixed_region_effect(row, statuses)

@@ -9,6 +9,8 @@ import yaml
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.monster_rules import monster_rule_facts
+from dnd5e_engine.types.conditions import ActiveCondition
+from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd_support import NPC, WEAPON, create, initialize, loader, pass_turn
 from dnd_support import package_data as real_data
 from modern_support import modern_loader
@@ -132,15 +134,27 @@ def test_enemy_moves_into_melee_then_attacks_and_passes(tmp_path, context):
 
 
 @pytest.mark.parametrize(
-    ("cover", "visible", "npc_cell"),
-    [({}, True, "2,0"), ({"10,9": "half"}, True, "1,0"), ({"1,0": "total"}, False, "2,0")],
-    ids=["clear", "off-ray-cover", "total-cover"],
+    ("cover", "visible", "npc_cell", "target_condition"),
+    [
+        ({}, True, "2,0", None),
+        ({"10,9": "half"}, True, "1,0", None),
+        ({"1,0": "total"}, False, "2,0", None),
+        ({}, True, "1,0", "exhaustion"),
+        ({}, False, "1,0", "invisible"),
+    ],
+    ids=["clear", "off-ray-cover", "total-cover", "exhausted-target", "invisible-target"],
 )
 def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(
-    tmp_path, context, cover, visible, npc_cell, monkeypatch
+    tmp_path, context, cover, visible, npc_cell, target_condition, monkeypatch
 ):
     """Complete an exploration/combat cycle with a canonical mobile enemy."""
     assets = modern_loader()
+    if target_condition is not None:
+        assets = MemoryAssetLoader(
+            items=list(assets._items.values()),
+            monsters=list(assets._monsters.values()),
+            conditions=[BundledAssetLoader().get_condition(target_condition)],
+        )
     data = opening_data(yaml.safe_load(SOURCE.read_text("utf-8")), assets)
     data.pop("time_binding")  # NPC evaluation and grants require the legacy clock.
     data["actors"][0]["initial_cell"] = npc_cell
@@ -181,6 +195,18 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(
         assert initial.phase == "exploration"
         pc = initial.pc_actor_id
         _adopt_goal(sm, sid, package, host, "engage")
+        if target_condition is not None:
+            with sm._transaction(write=True):
+                sm._characters.add_condition(
+                    sid,
+                    pc,
+                    ActiveCondition(
+                        condition=target_condition,
+                        source_entity_id=NPC,
+                        scope="session",
+                        exhaustion_level=2 if target_condition == "exhaustion" else 1,
+                    ),
+                )
         opening = start_command(sm, sid, package, host, fixture_order=())
 
         def both_attacks_hit(rng):
@@ -284,6 +310,8 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(
         assert sm.read_rng_context(sid, package, context=host) == rng
         assert sm.read_events(sid, package, context=host) == events
 
+        if target_condition is not None:
+            return
         strike = sm.submit_command(pc_attack(sm, sid, package, host), package, context=host)
         assert strike.status == "committed", strike
         assert NPC in sm.read_combat_snapshot(sid, package, context=host).combat_state.dead_ids

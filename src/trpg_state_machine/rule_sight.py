@@ -4,7 +4,7 @@ from .errors import StateMachineError
 from .grid import cell_in_bounds
 from .perception import sight_ray_occlusion_unresolved
 from .spatial import SpatialPosition
-from .visual_observer_state import CHECK_NEUTRAL_CONDITIONS, sight_conditions_unknown
+from .visual_observer_state import sight_conditions_unknown
 from .visual_target_state import target_is_invisible
 
 
@@ -36,17 +36,12 @@ def compute_creature_sight(world, sid, observer_id, source_ids, package):
     definition = world.facts.instances.actor(sid, observer_id)
     if (
         definition and (definition.senses is None or not dict(definition.senses)["visual"])
-    ) or _unknown_conditions(world, sid, observer_id, observer=True):
+    ) or sight_conditions_unknown(world, sid, observer_id, observer=True):
         return {}
     targets = {}
     for identity in source_ids:
         target = world.facts.carrier_position(sid, identity)
-        if (
-            target is not None
-            and target[0] == scene_id
-            and target[1] is not None
-            and not _unknown_conditions(world, sid, identity, observer=False)
-        ):
+        if target is not None and target[0] == scene_id and target[1] is not None:
             targets[identity] = target[1]
     if not targets:
         return {}
@@ -64,20 +59,12 @@ def compute_creature_sight(world, sid, observer_id, source_ids, package):
     for identity, cell in targets.items():
         if not cell_in_bounds(sight.topology, cell):
             continue
+        if sight_conditions_unknown(world, sid, identity, observer=False):
+            # A sight blocker can settle the direction without this target fact.
+            if not sight.can_see(cell):
+                known[identity] = False
+            continue
         visible = sight.can_see_creature(cell, invisible=target_is_invisible(world, sid, identity))
         if not visible or not sight_ray_occlusion_unresolved(world, sid, position, cell, package):
             known[identity] = visible
     return known
-
-
-def _unknown_conditions(world, sid, actor_id, *, observer):
-    """Keep observer awareness distinct from a target's visibility.
-
-    Prone does not change sight in either role. An Unconscious creature can be
-    seen, while its own awareness is not treated as a known directed sight fact.
-    Other unreviewed condition combinations remain unresolved.
-    """
-    neutral = CHECK_NEUTRAL_CONDITIONS
-    if not observer:
-        neutral = neutral | {"unconscious"}
-    return sight_conditions_unknown(world.characters, sid, actor_id, neutral_conditions=neutral)

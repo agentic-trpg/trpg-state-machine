@@ -6,13 +6,17 @@ import sys
 from dataclasses import asdict, replace
 
 import pytest
+from dnd5e_engine.evaluation_ruleset import get_default_ruleset, ruleset_binding
+from dnd5e_srd_data import MemoryAssetLoader
+from dnd5e_srd_data.schema.condition import ConditionEffect, ConditionEffectKind
 from dnd_support import create
-from lock_support import CRED, NPC, TWIN, A, B
+from lock_support import CRED, NPC, TWIN, A, B, lock_loader
 from test_migrations import stored_rows
 from test_npc_evaluation_tasks import evaluation_package as evaluation_package
 from test_npc_evaluation_tasks import prepare
 from test_npc_state import enter
 from test_object_spatial_service import OBSTACLE, oriented_data
+from test_ongoing_effect_storage import _effect
 from test_perception import perception_package as perception_package
 from test_perception import prepare as perception_prepare
 from test_perception import project_prefix
@@ -20,6 +24,7 @@ from test_world_lights import lighting_data
 from world_support import setup, submit
 
 from trpg_state_machine import SetLightEnabled, StateMachine, StateMachineError
+from trpg_state_machine.package import _validate
 from trpg_state_machine.perception import GameViewContext, NPCContext
 
 
@@ -168,6 +173,130 @@ def test_fine_scene_view_stays_unresolved_with_unsupported_dynamic_occlusion(tmp
         )
         view = sm.get_scene_view(sid, package, context=viewer(context, sid, "player"))
         assert view.status == "unresolved" and view.visible_actor_ids == view.visible_objects == ()
+
+
+@pytest.mark.parametrize(
+    ("subject", "condition", "linked", "status", "visible"),
+    [
+        ("observer", "poisoned", False, "resolved", True),
+        ("target", "unconscious", False, "resolved", True),
+        ("target", "restrained", True, "resolved", True),
+        ("observer", "unconscious", False, "unresolved", False),
+        ("target", "unbound-condition", False, "unresolved", False),
+    ],
+)
+def test_fine_scene_view_uses_role_specific_condition_facts(
+    tmp_path, context, subject, condition, linked, status, visible
+):
+    data = lighting_data()
+    data["actors"][0]["initial_cell"] = "2,0"
+    sm, sid, package, _ = setup(tmp_path, context, data)
+    with sm:
+        player = viewer(context, sid, "player")
+        receipt = submit(sm, sid, package, context, SetLightEnabled(A, CRED, "0,0", True), "on")
+        assert receipt.status == "committed", receipt
+        before = sm.get_scene_view(sid, package, context=player)
+        assert before.status == "resolved" and NPC in before.visible_actor_ids
+        actor = before.own_character.actor_id if subject == "observer" else NPC
+        with sm._transaction(write=True):
+            if linked:
+                sm._characters.effects.add_effect(
+                    sid,
+                    _effect(actor, "effect.fixture", status=condition),
+                    conditions=[condition],
+                )
+            else:
+                sm._characters.add_condition(
+                    sid,
+                    actor,
+                    {"condition": condition, "source_entity_id": NPC, "scope": "session"},
+                )
+        view = sm.get_scene_view(sid, package, context=player)
+        assert view.status == status
+        assert (NPC in view.visible_actor_ids) is visible
+        assert before.status == "resolved" and NPC in before.visible_actor_ids
+        with sm._transaction():
+            directions = sm._directed_creature_visibility(
+                sid, before.own_character.actor_id, (NPC,), package
+            )
+            assert directions == ({NPC: True} if visible else {})
+
+
+def test_fine_scene_view_settles_blocked_direction_before_unknown_target_condition(
+    tmp_path, context
+):
+    data = lighting_data()
+    data["actors"][0]["initial_cell"] = "2,0"
+    sm, sid, package, _ = setup(tmp_path, context, data)
+    with sm:
+        player = viewer(context, sid, "player")
+        pc = sm.read_session(sid, package, context=context).pc_actor_id
+        with sm._transaction(write=True):
+            sm._characters.add_condition(
+                sid,
+                NPC,
+                {"condition": "unbound-condition", "source_entity_id": NPC, "scope": "session"},
+            )
+        with sm._transaction():
+            assert sm._directed_creature_visibility(sid, pc, (NPC,), package) == {NPC: False}
+        dark = sm.get_scene_view(sid, package, context=player)
+        assert dark.status == "resolved" and NPC not in dark.visible_actor_ids
+        with sm._transaction():
+            assert sm._directed_creature_visibility(sid, pc, (NPC,), package) == {NPC: False}
+        receipt = submit(sm, sid, package, context, SetLightEnabled(A, CRED, "0,0", True), "on")
+        assert receipt.status == "committed", receipt
+        lit = sm.get_scene_view(sid, package, context=player)
+        assert lit.status == "unresolved" and NPC not in lit.visible_actor_ids
+        with sm._transaction():
+            assert sm._directed_creature_visibility(sid, pc, (NPC,), package) == {}
+
+
+@pytest.mark.parametrize(
+    ("condition", "extra", "status"),
+    [
+        ("poisoned", ConditionEffectKind.SPEED_ZERO, "resolved"),
+        ("poisoned", ConditionEffectKind.AUTO_FAIL_SIGHT_CHECKS, "unresolved"),
+        ("bound-condition", ConditionEffectKind.SPEED_ZERO, "resolved"),
+        ("bound-condition", ConditionEffectKind.AUTO_FAIL_SIGHT_CHECKS, "unresolved"),
+    ],
+)
+def test_fine_scene_view_checks_only_visual_clauses_of_bound_condition(
+    tmp_path, context, condition, extra, status
+):
+    base = lock_loader()
+    poisoned = get_default_ruleset().get_condition("poisoned")
+    assets = MemoryAssetLoader(
+        items=list(base._items.values()),
+        monsters=list(base._monsters.values()),
+        conditions=[
+            poisoned.model_copy(
+                update={
+                    "slug": condition,
+                    "effects": [*poisoned.effects, ConditionEffect(kind=extra)],
+                }
+            )
+        ],
+    )
+    data = lighting_data()
+    data["manifest"]["ruleset_binding"] = ruleset_binding(assets).model_dump(mode="json")
+    data["actors"][0]["initial_cell"] = "2,0"
+    package = _validate(data)
+    with StateMachine(tmp_path / "bound-sight.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, context)
+        player = viewer(context, sid, "player")
+        receipt = submit(sm, sid, package, context, SetLightEnabled(A, CRED, "0,0", True), "on")
+        assert receipt.status == "committed", receipt
+        before = sm.get_scene_view(sid, package, context=player)
+        assert before.status == "resolved" and NPC in before.visible_actor_ids
+        with sm._transaction(write=True):
+            sm._characters.add_condition(
+                sid,
+                before.own_character.actor_id,
+                {"condition": condition, "source_entity_id": NPC, "scope": "session"},
+            )
+        view = sm.get_scene_view(sid, package, context=player)
+        assert view.status == status
+        assert (NPC in view.visible_actor_ids) == (status == "resolved")
 
 
 @pytest.mark.parametrize("role", ["gm", "player", "narrator"])

@@ -262,12 +262,10 @@ class MechanismService:
         h, sid = self.h, row["session_id"]
         h._world_operation_capability(row, op)
         h._world_actor_ready(sid, actor, rule_check=type(op) is CheckMechanism)
-        position = h._public_scope(sid, actor, package, rule_check=type(op) is CheckMechanism)
+        position = h._public_scope(sid, actor, package)
         if (position.scene_id, position.cell) != (op.scene_id, op.expected_cell):
             raise StateMachineError("position_conflict", "Actor position changed")
-        h.objects.containers.reachable(
-            sid, actor, op.object_id, package, rule_check=type(op) is CheckMechanism
-        )
+        h.objects.containers.reachable(sid, actor, op.object_id, package)
         c = self.config(row["session_id"], op.object_id)
         if c is None:
             raise StateMachineError("unsupported_object_capability", "Object is not a mechanism")

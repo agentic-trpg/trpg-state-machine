@@ -38,13 +38,14 @@ from .models import TrustedContext
 from .package import AdventurePackage
 from .scoped_reads import scoped_read
 from .visual_observer_state import (
-    CHECK_NEUTRAL_CONDITIONS,
     can_see_invisible,
     observer_blinded,
     sight_conditions_unknown,
 )
 from .visual_target_state import target_is_invisible
 from .world_commands import WORLD_CAPABILITY_OPERATIONS, PutItem, TakeItem
+
+_MANUAL_CHECK_CONDITIONS = frozenset({"frightened", "poisoned", "prone"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,9 +247,9 @@ class WorldHandler:
         check_conditions_ready = False
         if rule_check and mechanical:
             check_conditions_ready = (
-                set(self.characters.condition_names(sid, actor_id)) <= CHECK_NEUTRAL_CONDITIONS
+                set(self.characters.condition_names(sid, actor_id)) <= _MANUAL_CHECK_CONDITIONS
                 and set(self.characters.effects.linked_condition_names(sid, actor_id))
-                <= CHECK_NEUTRAL_CONDITIONS
+                <= _MANUAL_CHECK_CONDITIONS
             )
         if (
             (core and (core[0] <= 0 or self.store.memory.json(core[1])))
@@ -283,11 +284,11 @@ class WorldHandler:
             )
 
     @scoped_read
-    def _public_scope(self, sid, actor_id, package, *, rule_check=False):
+    def _public_scope(self, sid, actor_id, package):
         """Validate public spatial eligibility in the actor's scene.
 
-        A rule check accepts reviewed sight-neutral conditions and still requires
-        proved object visibility and target authorization.
+        Target visibility still requires proved geometry and the caller's
+        applicable authorization and operation admission.
         """
         proof = self._conn.execute(
             "SELECT complete FROM scene_integrity WHERE session_id=? AND scene_id="
@@ -316,12 +317,7 @@ class WorldHandler:
             "SELECT actor_id FROM mechanical_actors WHERE session_id=? AND actor_id=?",
             (sid, actor_id),
         ).fetchone()
-        if mechanical and sight_conditions_unknown(
-            self.characters,
-            sid,
-            actor_id,
-            neutral_conditions=CHECK_NEUTRAL_CONDITIONS if rule_check else frozenset(),
-        ):
+        if mechanical and sight_conditions_unknown(self, sid, actor_id, observer=True):
             raise StateMachineError(
                 "unsupported_target_visibility",
                 "Condition-aware target authorization is unavailable",
@@ -625,15 +621,13 @@ class WorldHandler:
             self._world_actor_ready(
                 sid, actor_id, navigation_scope=navigation_scope, rule_check=rule_check
             )
-            self._public_scope(sid, actor_id, package, rule_check=rule_check)
+            self._public_scope(sid, actor_id, package)
         obj = self.facts.object(sid, operation.object_id)
         if obj is None:
             raise StateMachineError("invalid_target", "No authorized local object")
         target = (obj["scene_id"], obj["state"], obj["cell"])
         if obj["container_id"] is not None or obj["carrier_id"] is not None:
-            self.objects.containers.reachable(
-                sid, actor_id, operation.object_id, package, rule_check=rule_check
-            )
+            self.objects.containers.reachable(sid, actor_id, operation.object_id, package)
             return target, None
         ports = self._door_ports(position.scene_id, operation.object_id, package, sid=sid)
         if ports:
@@ -675,9 +669,7 @@ class WorldHandler:
     def _validate_switch_range(self, sid, actor_id, operation, package, *, rule_check=False):
         """Check readiness and contact, retaining check scope for an actual rule check."""
         self._world_actor_ready(sid, actor_id, rule_check=rule_check)
-        self.objects.spatial.contact_cell(
-            sid, actor_id, operation.object_id, package, rule_check=rule_check
-        )
+        self.objects.spatial.contact_cell(sid, actor_id, operation.object_id, package)
 
     def _validate_door_occupancy(self, sid, operation, package):
         """Check entity occupancy in the door threshold."""

@@ -670,13 +670,17 @@ def test_pursuit_opening_persists_distance_and_current_facts(tmp_path, package_d
         assert reopened.submit_command(command, package, context=host) == receipt
 
 
+@pytest.mark.parametrize("cover", [{}, {"8,8": "half"}], ids=["clear", "unrelated-cover"])
 def test_opening_leaves_live_daylight_and_checks_only_the_reached_move(
-    tmp_path, package_data, context
+    tmp_path, package_data, context, cover
 ):
     assets = modern_loader()
     data = opening_data(package_data, assets)
     data["time_binding"] = asdict(DAYLIGHT_TIME)
     data["scenes"][0]["daylight"] = "scene"
+    foundation = data["rule_bindings"]["noncombat_foundation"]
+    for grid in (data["scenes"][0]["grid"], foundation["snapshot"]["scene_state"]["grid"]):
+        grid["cover_cells"] = cover
     for actor in data["actors"]:
         actor.pop("npc_state", None)
     blocker = data["scenes"][0]["objects"][0]
@@ -721,6 +725,7 @@ def test_opening_leaves_live_daylight_and_checks_only_the_reached_move(
         assert sm.read_combat_snapshot(sid, package, context=host).combat_state.actor_zone[pc] == (
             "0,1"
         )
+        assert sm.read_rng_context(sid, package, context=host) == rng
 
 
 def test_start_requires_one_valid_withdrawal_configuration(tmp_path, package_data, context):

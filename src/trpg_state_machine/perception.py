@@ -26,11 +26,6 @@ from .visual_target_state import target_is_invisible
 from .world_lights import _corridor_cells
 
 
-def _sight_conditions_unknown(characters, sid, actor):
-    """Check the named actor for conditions outside the supported sight rules."""
-    return sight_conditions_unknown(characters, sid, actor)
-
-
 def _object_sight_unresolved(spatial, sid, target, package):
     """Check the object's live vision and total cover channels."""
     if spatial.config(sid, target) is None:
@@ -69,7 +64,7 @@ def visible_actor_in_range(world, sid, actor, target_id, target_cell, package, *
     sight = world._prepare_visibility(sid, actor, position, package, cells=(target_cell,))
     if not sight.can_see_creature(
         target_cell, invisible=target_is_invisible(world, sid, target_id)
-    ) or (actor != target_id and _sight_conditions_unknown(world.characters, sid, target_id)):
+    ) or (actor != target_id and sight_conditions_unknown(world, sid, target_id, observer=False)):
         return False
 
     return not sight_ray_occlusion_unresolved(world, sid, position, target_cell, package)
@@ -891,8 +886,6 @@ class PerceptionRuntime:
         Explicit object occlusion and total cover remain unresolved until dynamic
         sight composition is supported.
         """
-        if _sight_conditions_unknown(self._characters, sid, actor):
-            return _SceneDisclosure("unresolved")
         scene = position.scene_id
         actors = dict(
             tuple(row)
@@ -941,7 +934,9 @@ class PerceptionRuntime:
             if cell is None:
                 status = "unresolved"
             elif cell in visible:
-                if target != actor and _sight_conditions_unknown(self._characters, sid, target):
+                if target != actor and sight_conditions_unknown(
+                    self._world, sid, target, observer=False
+                ):
                     status = "unresolved"
                 elif target != actor and not sight.can_see_creature(
                     cell, invisible=target_is_invisible(self._world, sid, target)

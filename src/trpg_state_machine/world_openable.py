@@ -368,7 +368,7 @@ class OpenableService:
         h, sid = self.h, row["session_id"]
         h._world_operation_capability(row, op)
         h._world_actor_ready(sid, actor_id, rule_check=True)
-        position = h._public_scope(sid, actor_id, package, rule_check=True)
+        position = h._public_scope(sid, actor_id, package)
         self.manual_target(sid, actor_id, op, package)
         if position.cell != op.expected_cell:
             raise StateMachineError("position_conflict", "Interaction position changed")

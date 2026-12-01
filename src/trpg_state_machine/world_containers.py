@@ -93,14 +93,10 @@ class ContainerService:
         self.h = handler
         self.facts = handler.facts
 
-    def reachable(
-        self, sid, actor, oid, package, *, require_visible_contact=True, rule_check=False
-    ):
-        """Validate actual scene, carrier, ancestor access and spatial contact with the
-        target. Pass check-scoped observer readiness only for a rule check.
-        """
+    def reachable(self, sid, actor, oid, package, *, require_visible_contact=True):
+        """Validate actual scene, carrier, ancestor access and spatial contact with the target."""
         h = self.h
-        position = h._public_scope(sid, actor, package, rule_check=rule_check)
+        position = h._public_scope(sid, actor, package)
         obj = self.facts.object(sid, oid)
         if obj is None:
             raise StateMachineError("invalid_target", "No authorized local object")
@@ -121,7 +117,6 @@ class ContainerService:
                 root,
                 package,
                 require_visible=require_visible_contact,
-                rule_check=rule_check,
             )
         return obj
 
