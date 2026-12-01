@@ -106,7 +106,7 @@ def potion_world(
                 package,
                 active_context,
                 participant_ids=roster,
-                initiative_order=roster,
+                fixture_order=roster,
                 opening_cell="1,1",
                 opponent_profiles=(),
             )

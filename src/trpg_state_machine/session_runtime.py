@@ -28,7 +28,6 @@ from .package import canonical_json
 from .scoped_reads import scoped_read
 from .session_access import _binding
 from .spell_cast_activity import StartSpellCast
-from .time_binding import TimeBinding, deadline_after_seconds
 from .world_commands import ActivateMechanism, RepositionObject
 
 
@@ -86,6 +85,7 @@ class SessionRuntime:
         self.store = store
         self.access = access
         self.persistence = persistence
+        self.combat_writer = store.combat_writer
         self.time = None
         store._recovery_listeners.append(self._release_recovered_driver)
 
@@ -169,72 +169,22 @@ class SessionRuntime:
         if self.time is not None:
             return self.time.waits.authorize(row, package, command, context)
 
+    @staticmethod
+    def guard_combat_phase_key(command, progress, *, wait=None):
+        """Allow only the origin key or a reply for its own Round time wait."""
+        if progress is None or progress["command_id"] == command.command_id:
+            return
+        if (
+            progress["phase"] == "round_time"
+            and wait is not None
+            and wait["origin_command_id"] == progress["command_id"]
+        ):
+            return
+        raise StateMachineError("combat_phase_pending", "Continue the original combat command")
+
     def finish_time_wait_reply(self, row, package, command, events=()):
         """Delegate completion of a time-wait reply and return its events."""
         return [] if self.time is None else self.time.waits.finish(row, package, command, events)
-
-    def coordinate_combat_time(
-        self, row, package, command_id, combat_before, round_ends, event_offset=0
-    ):
-        """Adopt verified Round closures as clock work in the caller's write scope.
-
-        The fixed pre-state and staged encounter bind the ordered RoundEnded events.
-        A bounded advance can leave a durable target for the remaining clock work.
-        """
-        if self.time is None or not round_ends:
-            return []
-        sid = row["session_id"]
-        staged = self._conn.execute(
-            "SELECT json_extract(state_json, '$.round_number'), "
-            "json_extract(state_json, '$.ended') FROM combats "
-            "WHERE session_id=? AND combat_id=?",
-            (sid, combat_before.combat_id),
-        ).fetchone()
-        if staged is None or combat_before.ended:
-            raise StateMachineError("invalid_rule_result", "Round closure differs from Encounter")
-        current_round, ended = staged
-        if len(round_ends) != current_round + int(ended) - combat_before.round_number or any(
-            event.round_number != expected
-            for expected, event in enumerate(round_ends, combat_before.round_number)
-        ):
-            raise StateMachineError(
-                "invalid_rule_result", "Round closures differ from staged rounds"
-            )
-        binding, current = self.time.world.facts.time_state(sid)
-        # Legacy ticks retain their historical increment without a seconds conversion.
-        round_ticks = (
-            self.time.world.loader.round_duration_seconds if type(binding) is TimeBinding else 6
-        )
-        target = (
-            deadline_after_seconds(binding, current, round_ticks * len(round_ends))
-            if type(binding) is TimeBinding
-            else current + round_ticks * len(round_ends)
-        )
-        if len(round_ends) > 1 and any(
-            due <= target - round_ticks for _, due in self.time.boundaries(sid, package)
-        ):
-            raise StateMachineError(
-                "unsupported_time_consumer",
-                "A world-time consumer precedes a later evaluated Round",
-            )
-        staged_row = dict(row)
-        staged_row["event_seq"] += event_offset
-        events = []
-        for boundary in range(current + round_ticks, target + 1, round_ticks):
-            clock_events = self.time._advance(
-                staged_row, package, boundary, command_id, "combat", 8
-            )
-            events.extend(clock_events)
-            staged_row["event_seq"] += len(clock_events)
-            if boundary < target and self.time.progress(sid)["status"] != "completed":
-                raise StateMachineError(
-                    "unsupported_time_consumer",
-                    "A later Round needs an unavailable time continuation",
-                )
-        if ended:
-            self._restore_closed_round_clocks(sid, target, combat_before.combat_id)
-        self.time.invalidate(sid)
-        return events
 
     def _restore_closed_round_clocks(self, sid, target, combat_id=None):
         """Restore surviving clocks only from the completed combat-time target."""
@@ -434,7 +384,30 @@ class SessionRuntime:
         from .shield_window import guard_shield_window
 
         self.store.require_write()
+        progress = self._conn.execute(
+            "SELECT command_id,phase,execution_version FROM combat_turn_progress "
+            "WHERE session_id=?",
+            (command.session_id,),
+        ).fetchone()
+        if progress is not None and progress["command_id"] != command.command_id:
+            # An authorized reply must already have resolved its own wait inside this
+            # write scope. TimeWaits moves the origin's execution fence in that step.
+            wait = None
+            if command.time_wait is not None:
+                wait = self._conn.execute(
+                    "SELECT origin_command_id,domain_version FROM session_time_waits "
+                    "WHERE session_id=? AND wait_id=?",
+                    (command.session_id, command.time_wait.wait_id),
+                ).fetchone()
+            if (
+                wait is None
+                or wait["domain_version"] <= command.time_wait.version
+                or progress["execution_version"] != row["world_version"] + 1
+            ):
+                raise StateMachineError("combat_phase_pending", "Round time reply did not settle")
+            self.guard_combat_phase_key(command, progress, wait=wait)
         self.access._check_package_pin(row, package)
+        self.combat_writer.guard(command.session_id)
         self.guard_time_owner(command.session_id)
         guard_shield_window(self._conn, row)
         if self.version_conflict(row, command):
@@ -473,6 +446,7 @@ class SessionRuntime:
         *,
         pending_choice=None,
         pending_choices=None,
+        start_event_seq=None,
     ):
         """The receipt joins the same outer transaction as domain changes/events."""
         from .commands import CommandReceipt
@@ -486,9 +460,15 @@ class SessionRuntime:
             "WHERE session_id=? AND command_id=?",
             (command.session_id, command.command_id),
         ).fetchone()
-        start_seq = admission[0] if admission else row["event_seq"]
+        start_seq = (
+            start_event_seq
+            if start_event_seq is not None
+            else admission[0]
+            if admission
+            else row["event_seq"]
+        )
         own_seqs = tuple(range(start_seq + 1, end + 1))
-        if admission:
+        if admission or start_event_seq is not None:
             own_seqs = tuple(
                 r[0]
                 for r in self._conn.execute(

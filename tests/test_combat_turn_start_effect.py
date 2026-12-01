@@ -31,7 +31,9 @@ def turn_assets():
             bundled.get_item(ALCHEMISTS_FIRE),
         ],
         spells=[bundled.get_spell("haste")],
-        conditions=[bundled.get_condition("incapacitated")],
+        conditions=[
+            bundled.get_condition(slug) for slug in ("incapacitated", "prone", "unconscious")
+        ],
         monsters=[bundled.get_monster("bandit")],
     )
 
@@ -137,7 +139,7 @@ def _assert_start_damage(events, pc, rng_before, rng_after):
     return end
 
 
-def test_pass_start_damage_runs_turn_end_before_round_handoff_atomically(
+def test_pass_start_damage_persists_before_failed_final_handoff(
     tmp_path, package_data, context, monkeypatch
 ):
     """A skipped PC Turn still expires Lethargy before handing off at the wrap."""
@@ -160,7 +162,6 @@ def test_pass_start_damage_runs_turn_end_before_round_handoff_atomically(
         assert [c.condition for c in actor(before, pc).conditions] == ["incapacitated"]
         rng_before = sm.read_rng_context(sid, package, context=host)
         tick_before = sm.world_time.read(sid, package, context=host).game_tick
-        persisted = stored_state(db)
         command = pass_command(sid, before, "npc.pass.into.burning")
         evaluate = evaluation_turn.evaluate_turn_phase
         proposals = []
@@ -190,16 +191,19 @@ def test_pass_start_damage_runs_turn_end_before_round_handoff_atomically(
             ("turn_end", pc),
             ("turn_start", NPC),
         ]
-        assert stored_state(db) == persisted
-        assert sm.read_combat_snapshot(sid, package, context=host) == before
-        assert sm.read_rng_context(sid, package, context=host) == rng_before
-        assert sm.world_time.read(sid, package, context=host).game_tick == tick_before
+        pending = sm.read_combat_snapshot(sid, package, context=host)
+        assert _active_turn(pending) == (NPC, 3, 2)
+        assert actor(pending, pc).hp_current == 0
+        assert pending.effect_states == (burning,)
+        assert sm._combat_records.turn_progress(sid)["phase"] == "turn_start"
+        assert sm.read_rng_context(sid, package, context=host) != rng_before
+        assert sm.world_time.read(sid, package, context=host).game_tick == tick_before + 6
         assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
         sm._conn.execute("DROP TRIGGER fail_turn_receipt")
 
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
-        assert proposals == [*faulted, *faulted]
+        assert proposals == [*faulted, faulted[-1]]
         boundaries = {"intent_submitted", "round_ended", "round_started"}
         assert [
             e for e in events if e["type"] not in boundaries and e.get("phase") != "round_start"

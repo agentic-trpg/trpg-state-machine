@@ -1,4 +1,4 @@
-"""Real pinned evaluate(), closed delta validation and one SQLite commit boundary."""
+"""Prepare and adopt combat encounters through pinned rules and shared Store scopes."""
 
 import json
 from dataclasses import dataclass
@@ -17,6 +17,7 @@ from dnd5e_engine.evaluation_contracts import (
     ItemUsePayload,
     SavePayload,
 )
+from dnd5e_engine.events import RoundStarted, TurnPhase
 
 from .combat import (
     DistanceWithdrawal,
@@ -33,7 +34,6 @@ from .combat_effect_clocks import (
 )
 from .combat_regions import adopt_combat_region_turn_start
 from .combat_start_rules import prepare_start
-from .combat_turn_flow import adopt_turn_flow, close_turn_flow, evaluate_turn_flow
 from .combat_withdrawal import CombatWithdraw
 from .commands import validate_command
 from .errors import StateMachineError
@@ -52,17 +52,16 @@ class _OpeningFacts:
     binding: object
     rng: object
     clock_inputs: tuple
-    session_row: dict
 
 
 @dataclass(frozen=True, slots=True)
 class _OpeningPlan:
-    """New encounter foundation and verified proposals from its actual first Turn."""
+    """New encounter foundation, time conversions and verified initiative evidence."""
 
     facts: _OpeningFacts
     snapshot: object
     conversions: tuple
-    flow: object
+    initiative: object
 
 
 class CombatHandler:
@@ -204,6 +203,7 @@ class CombatHandler:
                 "version_conflict", "Component facts changed during preparation"
             )
         self.runtime.set_mechanical_schema(row["session_id"], snapshot.snapshot_schema_version)
+        self.runtime.combat_writer.claim(sid)
         self.records.initialize(sid, snapshot, process_id=process_id())
         combat = snapshot.combat_state
         if not combat.ended:
@@ -241,7 +241,7 @@ class CombatHandler:
         if self.records.active(sid):
             raise StateMachineError("combat_already_active", "An encounter is already active")
         self.rules._verify_dnd_binding(package, row)
-        snapshot = self.rules._noncombat_snapshot(row, actor_ids=payload.initiative_order)
+        snapshot = self.rules._noncombat_snapshot(row, actor_ids=tuple(sorted(participant_ids)))
         scene = self.facts.maps.scene(sid, scene_id)
         positions = self.rules._current_cells(sid, scene_id, participant_ids, scene.grid)
         combat_id = "combat." + uuid4().hex
@@ -260,39 +260,35 @@ class CombatHandler:
             self.rules.session_binding(row),
             self.rules._rng_context(row),
             opening_clock_inputs(self.world, self.rules.loader, sid, participant_ids),
-            dict(row),
         )
 
     def evaluate_start(self, command, package, facts):
-        """Prepare conversions and verify RE's actual opening outside transaction scopes."""
-        candidate = prepare_start(
+        """Verify RE's initiative and prepare effect conversions outside write scopes."""
+        candidate, initiative = prepare_start(
             facts.snapshot,
-            command.payload,
-            command.actor_id,
+            command,
             facts.withdrawal.combat_id,
             facts.positions,
             facts.binding,
+            facts.rng,
             self.rules.loader,
         )
         conversions = propose_opening_effect_clocks(self.rules.loader, facts.clock_inputs)
         candidate = candidate.model_copy(
             update={"duration_clocks": tuple(clock for _, clock in conversions)}
         )
-        flow = evaluate_turn_flow(
-            candidate, facts.rng, facts.binding, self.rules.loader, opening=True
-        )
-        if flow.outcome is not None:
-            flow = close_turn_flow(self.rules, facts.session_row, package, command, flow)
-        return _OpeningPlan(facts, candidate, conversions, flow)
+        return _OpeningPlan(facts, candidate, conversions, initiative)
 
     def start(self, row, package, command, plan):
-        """Publish the verified first Turn and encounter together in the command savepoint."""
+        """Stage the encounter and first Round for the same commit as the TurnStart intent."""
         self.store.require_write()
         sid, scene_id = row["session_id"], row["current_scene_id"]
         fixed, candidate = plan.facts, plan.snapshot
         combat = candidate.combat_state
         if (
-            candidate.world_version != row["world_version"]
+            plan.initiative.command_id != command.command_id
+            or candidate.session_id != sid
+            or candidate.world_version != row["world_version"]
             or candidate.scene_state.scene_id != scene_id
             or self.rules.session_binding(row) != fixed.binding
             or self.rules._rng_context(row) != fixed.rng
@@ -300,6 +296,7 @@ class CombatHandler:
             != fixed.clock_inputs
         ):
             raise StateMachineError("version_conflict", "Opening dependencies changed")
+        self.runtime.combat_writer.claim(sid)
         self.records.initialize(
             sid,
             candidate,
@@ -310,13 +307,14 @@ class CombatHandler:
         actor_before = {actor.entity_id: actor for actor in fixed.snapshot.character_states}
         for changed in candidate.character_states:
             actor = actor_before[changed.entity_id]
+            self.characters.set_opening_initiative(sid, changed.entity_id, changed.initiative)
             for field in sorted(self.characters.RULE_FIELDS):
                 if getattr(actor, field) != getattr(changed, field):
                     self.characters.update_rule_metadata(
                         sid, actor.entity_id, field, getattr(changed, field)
                     )
         adopt_opening_effect_clocks(self.world, sid, combat, plan.conversions)
-        adopt_turn_flow(self.rules, row, command.command_id, plan.flow)
+        self.runtime.advance_rule_rng(sid, plan.initiative.rng_transition, fixed.rng)
         if self.runtime.time:
             self.runtime.time.invalidate(sid)
         events = [
@@ -328,6 +326,20 @@ class CombatHandler:
                 phase="combat.after_initialization",
             )
         ]
+        evidence = (
+            *(
+                {"type": "initiative_rolled", **roll.model_dump(mode="json")}
+                for roll in plan.initiative.rolls
+            ),
+            *(
+                {"type": "initiative_tie_resolved", **tie.model_dump(mode="json")}
+                for tie in plan.initiative.tie_groups
+            ),
+            RoundStarted(round_number=combat.round_number).model_dump(mode="json"),
+            TurnPhase(
+                actor_id=None, phase="round_start", round_number=combat.round_number
+            ).model_dump(mode="json"),
+        )
         events.extend(
             self.capture._capture_event(
                 sid,
@@ -336,25 +348,14 @@ class CombatHandler:
                 {
                     "combat_id": combat.combat_id,
                     "scene_id": scene_id,
-                    "engine_event": event.model_dump(mode="json"),
+                    "engine_event": event,
                 },
                 phase="engine.intermediate_phase_unavailable",
                 unresolved=True,
             )
-            for event in plan.flow.events
+            for event in evidence
         )
         return events
-
-    def coordinate_opening_time(self, row, package, command, plan, event_offset):
-        """Settle actual Round closes after the opening event cascade fixes its identities."""
-        return self.runtime.coordinate_combat_time(
-            row,
-            package,
-            command.command_id,
-            plan.snapshot.combat_state,
-            plan.flow.round_ends,
-            event_offset,
-        )
 
     def declare_opportunity(self, row, package, command):
         """Persist one PC-owned OA decision before the named NPC's movement."""
@@ -496,6 +497,12 @@ class CombatHandler:
             if not package.legacy_audit_only:
                 self.rules._verify_dnd_binding(package, row)
             return self.rules._combat_snapshot(row, for_walk=True)
+
+    def read_combat_turn_status(self, session_id, package, *, context):
+        """Authorize reading the committed cursor and workflow phase without a snapshot."""
+        with self.store.transaction():
+            row = self.sessions._session(session_id, package, context)
+            return self.records.turn_status(session_id, row["world_version"])
 
     def read_rng_context(self, session_id, package, *, context):
         """Authorize access and return the RNG context for the fixed ruleset binding."""

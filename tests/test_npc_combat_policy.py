@@ -13,7 +13,7 @@ from dnd_support import NPC, WEAPON, create, initialize, loader, pass_turn
 from dnd_support import package_data as real_data
 from modern_support import modern_loader
 from test_combat_closure import close_command, pc_attack
-from test_combat_start import opening_data, start_command
+from test_combat_start import opening_data, seed_initiative, start_command
 from test_dnd_runtime import attack
 from test_npc_evaluation_tasks import create_task
 from test_npc_state import SOURCE
@@ -172,7 +172,16 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
         assert initial.phase == "exploration"
         pc = initial.pc_actor_id
         _adopt_goal(sm, sid, package, host, "engage")
-        opening = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
+        opening = start_command(sm, sid, package, host, fixture_order=())
+
+        def both_attacks_hit(rng):
+            """Keep the NPC's ordinary hit and the PC's finishing hit reachable."""
+            npc_attack = rng.randint(1, 20)
+            rng.randint(1, 6)
+            pc_attack = rng.randint(1, 20)
+            return 10 <= npc_attack < 20 and pc_attack >= 10
+
+        seed_initiative(sm, opening, package, order=(pc, NPC), after=both_attacks_hit)
         opened = sm.submit_command(opening, package, context=host)
         assert opened.status == "committed", opened
         assert pass_turn(sm, sid, package, host).actor_id == pc
@@ -301,7 +310,7 @@ def test_terminal_enemy_attack_completes_policy_without_pass_and_replays(
         sid = create(sm, package, host)
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         _adopt_goal(sm, sid, package, host, "engage")
-        opening = start_command(sm, sid, package, host, initiative_order=(NPC, pc))
+        opening = start_command(sm, sid, package, host, fixture_order=(NPC, pc))
         assert sm.submit_command(opening, package, context=host).status == "committed"
         before = sm.read_combat_snapshot(sid, package, context=host).combat_state
         before_tick = sm.world_time.read(sid, package, context=host).game_tick

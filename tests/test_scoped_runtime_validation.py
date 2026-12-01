@@ -801,3 +801,56 @@ def test_schema40_object_lookup_addendum_preserves_facts_and_old_read_scope(tmp_
             assert reopened.read_session(sid, package, context=context) == before
         assert old.execute("SELECT * FROM objects ORDER BY object_id").fetchall() == fixed
         old.rollback()
+
+
+def test_public_handoff_work_stays_local_with_unrelated_scene_growth(
+    tmp_path, package_data, context, monkeypatch
+):
+    """Compare the actual two-phase handoff with the current encounter held fixed."""
+    from dnd5e_engine import evaluation_turn
+    from dnd_support import create
+    from modern_support import modern_loader
+    from test_combat_start import opening_data, start_command
+    from test_hold_effect_candidate import pass_command
+
+    from trpg_state_machine.package import _validate
+
+    assets = modern_loader()
+    host = replace(context, can_start_combat=True)
+
+    def handoff_cost(size):
+        """Count work for the same encounter with the given remote fixture growth."""
+        package = _validate(opening_data(package_data, assets, extra=size))
+        with StateMachine(tmp_path / f"handoff-scope-{size}.db", dnd_loader=assets) as sm:
+            sid = create(sm, package, host)
+            with sm._transaction(write=True):
+                sm.scene_lifecycle.ensure_scene(sid, "scene.workshop", package)
+            grow_scenes(sm, sid, size * 2)
+            opening = start_command(sm, sid, package, host)
+            assert sm.submit_command(opening, package, context=host).status == "committed"
+            before = sm.read_combat_snapshot(sid, package, context=host)
+            command = pass_command(sid, before, "scope.pass")
+            phase_inputs, component_reads = [], []
+            evaluate = evaluation_turn.evaluate_turn_phase
+            read_components = sm._characters._validated_rule_components
+
+            def read(sid, owner_ids, *, full_audit=False):
+                component_reads.append((len(owner_ids), full_audit))
+                return read_components(sid, owner_ids, full_audit=full_audit)
+
+            def evaluate_fixed_phase(snapshot, **arguments):
+                phase_inputs.append((arguments["phase"], len(snapshot.character_states)))
+                return evaluate(snapshot, **arguments)
+
+            with monkeypatch.context() as patch, measure(sm) as (work, _):
+                patch.setattr(sm._characters, "_validated_rule_components", read)
+                patch.setattr(evaluation_turn, "evaluate_turn_phase", evaluate_fixed_phase)
+                receipt = sm.submit_command(command, package, context=host)
+            assert receipt.status == "committed", receipt
+            assert phase_inputs == [("turn_end", 2), ("turn_start", 2)]
+            assert component_reads and all(
+                count <= 2 and not audit for count, audit in component_reads
+            )
+            return work["sql_selects"], work["sql_rows"], component_reads
+
+    assert handoff_cost(0) == handoff_cost(25)

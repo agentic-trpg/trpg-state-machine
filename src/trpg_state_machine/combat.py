@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass
+from typing import Literal
 from uuid import uuid4
 
 from dnd5e_engine.evaluation_preflight import snapshot_support_failure
@@ -38,14 +39,13 @@ class CombatOpponent:
 class StartCombat:
     """Start combat with a fixed defense area or a pursuit distance in feet.
 
-    Participants and their confirmed initiative order use actual Session actor
-    identities. Optional opponent profiles select actions from bound stat blocks.
+    The confirmed participants use actual Session actor identities. The bound
+    rules engine rolls initiative and reads any selected opponent stat blocks.
     The optional end condition names one policy installed by the trusted host;
     callers cannot submit its predicate or a claimed satisfaction result.
     """
 
     participant_ids: tuple[str, ...]
-    initiative_order: tuple[str, ...]
     opening_cell: str | None = None
     area_cells: tuple[str, ...] | None = None
     opponent_profiles: tuple[CombatOpponent, ...] = ()
@@ -71,24 +71,33 @@ class DistanceWithdrawal:
     distance_ft: int
 
 
+@dataclass(frozen=True, slots=True)
+class CombatTurnStatus:
+    """The committed encounter cursor and next workflow phase for a trusted reader."""
+
+    combat_id: str
+    world_version: int
+    round_number: int
+    turn_serial: int
+    actor_id: str | None
+    phase: Literal["turn_start", "turn_end", "round_time", "closure", "action", "ended"]
+
+
 def validate_start_combat(payload: StartCombat) -> None:
-    """Validate immutable command shape and exact agreement of the two rosters."""
+    """Validate the immutable roster, opponent profiles and encounter mode."""
 
     def valid_id(value):
         """Check an identity before set operations and canonical encoding."""
         return type(value) is str and bool(value.strip()) and len(value) <= 256
 
-    roster, order = payload.participant_ids, payload.initiative_order
+    roster = payload.participant_ids
     if (
         type(roster) is not tuple
-        or type(order) is not tuple
         or len(roster) < 2
-        or len(roster) != len(order)
-        or not all(valid_id(value) for values in (roster, order) for value in values)
-        or set(roster) != set(order)
-        or len(set(order)) != len(order)
+        or not all(valid_id(value) for value in roster)
+        or len(set(roster)) != len(roster)
     ):
-        raise StateMachineError("invalid_operation", "Provide a unique roster and its exact order")
+        raise StateMachineError("invalid_operation", "Provide a unique encounter roster")
     opening, area, distance = (
         payload.opening_cell,
         payload.area_cells,

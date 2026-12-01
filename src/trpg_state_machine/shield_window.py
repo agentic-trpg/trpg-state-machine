@@ -1,6 +1,6 @@
 """Transactionally bind one same-process NPC attack to its PC defender's answer."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 
@@ -8,6 +8,7 @@ from .choice_models import PendingChoice
 from .combat import process_id
 from .commands import TypedCommand, receipt_from_json
 from .errors import StateMachineError
+from .package import canonical_json
 
 
 def current_window(connection, session_id):
@@ -29,6 +30,50 @@ def guard_shield_window(connection, session):
         and pending["input_world_version"] == session["world_version"]
     ):
         raise StateMachineError("combat_choice_pending", "Resolve the current combat choice")
+
+
+def retire_recovered_window(store, session, previous_owner):
+    """Retire the old writer's unadopted attack and preserve its private prompt for audit."""
+    store.require_write()
+    connection = store.connection
+    sid = session["session_id"]
+    pending = current_window(connection, sid)
+    if pending is None:
+        return
+    key = pending["source_command_id"]
+    saved = connection.execute(
+        "SELECT receipt_json FROM command_receipts WHERE session_id=? AND command_id=?",
+        (sid, key),
+    ).fetchone()
+    receipt = receipt_from_json(saved[0]) if saved is not None else None
+    prompt = receipt.pending_choice if receipt is not None else None
+    if (
+        pending["process_id"] != previous_owner
+        or receipt is None
+        or receipt.status != "pending_choice"
+        or receipt.session_id != sid
+        or receipt.command_id != key
+        or receipt.actor_id != pending["attacker_id"]
+        or receipt.world_version != pending["input_world_version"]
+        or receipt.world_version > session["world_version"]
+        or prompt is None
+        or prompt.choice_kind != "combat.shield_reaction"
+        or prompt.pending_operation_id != key
+        or prompt.authorized_responder != pending["defender_id"]
+    ):
+        raise StateMachineError("storage_error", "Shield checkpoint differs from its receipt")
+    historical = replace(
+        receipt,
+        status="rejected",
+        error_code="choice_closed",
+        pending_choice=None,
+        historical_choice=prompt,
+    )
+    connection.execute(
+        "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",
+        (canonical_json(asdict(historical)), sid, key),
+    )
+    connection.execute("DELETE FROM pending_shield_windows WHERE session_id=?", (sid,))
 
 
 class ShieldWindows:
@@ -77,7 +122,8 @@ class ShieldWindows:
         ).fetchone()
         if receipt is None:
             return None
-        prompt = receipt_from_json(receipt[0]).pending_choice
+        saved = receipt_from_json(receipt[0])
+        prompt = saved.pending_choice or saved.historical_choice
         return prompt if prompt and prompt.choice_kind == "combat.shield_reaction" else None
 
     def check(self, response, fingerprint, session, context, prompt):
@@ -124,6 +170,51 @@ class ShieldWindows:
                 raise
             return False
         return True
+
+    def adopt_source(self, original, response, session, version):
+        """Finalize the suspended attack with the answer's atomically adopted events."""
+        self.store.require_write()
+        receipt = self.runtime.receipt(original.session_id, original.command_id)
+        prompt = receipt.pending_choice if receipt is not None else None
+        if (
+            receipt is None
+            or receipt.status != "pending_choice"
+            or receipt.actor_id != original.actor_id
+            or prompt is None
+            or prompt.choice_kind != "combat.shield_reaction"
+            or prompt.pending_operation_id != original.command_id
+            or prompt.authorized_responder != response.actor_id
+        ):
+            raise StateMachineError(
+                "storage_error", "Shield source receipt differs from its answer"
+            )
+        connection = self.store.connection
+        adopted = tuple(
+            record[0]
+            for record in connection.execute(
+                "SELECT event_seq FROM event_records WHERE session_id=? "
+                "AND event_seq>? AND source_command_id=? ORDER BY event_seq",
+                (original.session_id, session["event_seq"], response.command_id),
+            )
+        )
+        completed = replace(
+            receipt,
+            status="committed",
+            world_version=version,
+            event_seqs=receipt.event_seqs + adopted,
+            error_code=None,
+            pending_choice=None,
+            historical_choice=prompt,
+            resolution_command_id=response.command_id,
+        )
+        connection.execute(
+            "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",
+            (canonical_json(asdict(completed)), original.session_id, original.command_id),
+        )
+
+    def abandon_source(self, session):
+        """Retire a locally invalidated checkpoint and its provisional source receipt."""
+        retire_recovered_window(self.store, session, process_id())
 
     def close(self, response):
         """Consume the pending metadata together with the committed answer and attack."""

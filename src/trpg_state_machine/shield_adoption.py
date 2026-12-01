@@ -8,7 +8,6 @@ from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_shield import shield_graph, shield_source_id
 from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
 from dnd5e_engine.reaction_effect_rules import retained_reaction_response, shield_effect
-from dnd5e_engine.turn_rules import next_turn_index
 
 from .errors import StateMachineError
 
@@ -22,10 +21,6 @@ SHIELD_OPS = (
 
 class UnsupportedShieldTerminal(Exception):
     """A dead owner could never reach the retained effect's expiry boundary."""
-
-
-class UnsupportedShieldKnockout(Exception):
-    """The retained effect would leave a dying owner outside supported Pass admission."""
 
 
 def is_retained_shield(effect):
@@ -92,49 +87,8 @@ def _owner_died(owner, operations, events):
     return True
 
 
-def _verify_owner_turn_start(
-    request, operations, events, start, turn_handoff, *, verified_followup_handoff=False
-):
-    """Require the owner's entry, deferring a multi-entry handoff to its caller."""
-    combat = request.state_snapshot.combat_state
-    turns = [op for op in operations if type(op) is delta.TurnUpdate]
-    if len(turns) != 1:
-        _invalid("Shield expiry requires the owner's actual turn transition")
-    ended = next((index for index, event in enumerate(events) if event.type == "turn_ended"), None)
-    if ended is None:
-        _invalid("Shield expiry requires the previous turn's end")
-    dead_before_handoff = {
-        event.target_id for event in events[:ended] if event.type == "death"
-    } - combat.dead_ids
-    newly_recorded = {
-        target
-        for op in operations
-        if type(op) is delta.DeathLedgerUpdate
-        for target in op.dead_ids - op.expected_dead_ids
-    }
-    if not dead_before_handoff <= newly_recorded:
-        _invalid("Shield expiry uses an unrecorded death in initiative")
-    handoff_input = combat.model_copy(update={"dead_ids": combat.dead_ids | dead_before_handoff})
-    incoming = next_turn_index(
-        handoff_input.initiative_ids,
-        handoff_input.dead_ids,
-        handoff_input.current_turn_index + 1,
-    )
-    if not verified_followup_handoff and (
-        incoming is None or handoff_input.initiative_ids[incoming[0]] != start.actor_id
-    ):
-        _invalid("Shield expiry must match the verified incoming turn")
-    if (
-        not verified_followup_handoff
-        and turn_handoff(handoff_input, request.actor_id, turns[0], events) != start.actor_id
-    ):
-        _invalid("Shield expiry must match the verified incoming turn")
-
-
-def shield_changes(
-    request, result, turn_handoff, *, preceding_start_events=(), verified_followup_handoff=False
-):
-    """Guard Shield's graph and its exact position after reviewed start events."""
+def shield_changes(request, result):
+    """Guard Shield payment, retained state and any death-triggered expiry."""
     snapshot = request.state_snapshot
     combat = snapshot.combat_state
     old = shield_graph(snapshot)
@@ -150,11 +104,6 @@ def shield_changes(
     casts = [event for event in events if event.type == "spell_cast"]
     applied = [event for event in events if event.type == "effect_applied"]
     expired = [event for event in events if event.type == "effect_expired"]
-    starts = {
-        event.actor_id
-        for event in events
-        if event.type == "turn_phase" and event.phase == "turn_start"
-    }
     adopted = []
     if declaration:
         owner = declaration.owner_id
@@ -222,7 +171,7 @@ def shield_changes(
         owner, identity = old.expiry_owner_id, old.expiry_identity
         removed = len(graphs) == 1 and graphs[0].value is None
         died = _owner_died(owner, operations, events)
-        if removed != (owner in starts or died):
+        if removed != died:
             _invalid("Shield removal lacks its actual expiry boundary")
     if len(graphs) > 1:
         _invalid("Shield result has more than one effect graph transition")
@@ -232,37 +181,8 @@ def shield_changes(
             or (expired[0].target_id, expired[0].effect_id, expired[0].origin) != identity
         ):
             _invalid("Shield death expiry names another effect")
-    elif expired:
-        if (
-            len(expired) != 1
-            or owner not in starts
-            or (expired[0].target_id, expired[0].effect_id, expired[0].origin) != identity
-            or expired[0].reason != "duration"
-        ):
-            _invalid("Shield expiry does not belong to the expected turn start")
-        start = next(
-            event
-            for event in events
-            if event.type == "turn_phase"
-            and event.phase == "turn_start"
-            and event.actor_id == owner
-        )
-        start_index, expiry_index = events.index(start), events.index(expired[0])
-        if expiry_index != start_index + 1 + len(preceding_start_events) or tuple(
-            events[start_index + 1 : expiry_index]
-        ) != tuple(preceding_start_events):
-            _invalid("Shield expiry differs from the verified preceding TurnStart effects")
-        _verify_owner_turn_start(
-            request,
-            operations,
-            events,
-            start,
-            turn_handoff,
-            verified_followup_handoff=verified_followup_handoff,
-        )
-    elif owner in starts or died:
-        _invalid("Shield removal lacks the effect's expiry evidence")
-    successor = old
+    elif expired or died:
+        _invalid("Shield Attack can expire an effect only on its owner's death")
     if graphs:
         graph = graphs[0]
         if (
@@ -283,5 +203,4 @@ def shield_changes(
         if graph.value is not None and graph.value.owner_dead:
             raise UnsupportedShieldTerminal
         adopted.append(("shield_graph", owner, "update", graph))
-        successor = graph.value
-    return tuple(adopted), successor.expiry_owner_id if successor is not None else None
+    return tuple(adopted)

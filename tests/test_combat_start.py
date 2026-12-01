@@ -2,9 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from random import Random
 
 import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_initiative import CombatInitiativeRequest, evaluate_combat_initiative
+from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
+from dnd5e_engine.evaluation_state import NPCStatBlockBinding
+from dnd5e_engine.types.conditions import ActiveCondition
+from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd_support import NPC, create
 from modern_support import modern_data, modern_loader
 from test_dnd_npc_availability import npc_command
@@ -20,7 +26,9 @@ from trpg_state_machine import (
     StepActor,
     TimeBinding,
     TypedCommand,
+    combat_start_rules,
 )
+from trpg_state_machine.combat import validate_start_combat
 from trpg_state_machine.package import _validate
 
 SCENE = "scene.platform"
@@ -74,19 +82,78 @@ def opening_data(base, assets, *, extra=0, obstacle=False):
     return data
 
 
-def start_command(sm, sid, package, context, command_id="open", **options):
+def seed_initiative(sm, command, package, *, order, after=None):
+    """Prepare real fixture RNG for existing scenarios that depend on a chosen turn order."""
+    with sm._transaction():
+        row = sm._rules._pinned_row(command.session_id, package)
+        if sm._rules.records.active(command.session_id):
+            return None
+        try:
+            validate_start_combat(command.payload)
+            facts = sm._combat.prepare_start(row, package, command)
+        except StateMachineError:
+            return None
+    profiles = tuple(
+        NPCStatBlockBinding(
+            actor_id=profile.actor_id,
+            monster_slug=profile.monster_slug,
+            data_revision=facts.binding.data_revision,
+        )
+        for profile in command.payload.opponent_profiles
+    )
+    rng = facts.rng.state.restore()
+    for _ in range(256):
+        supplied = facts.rng.model_copy(update={"state": RNGState.capture(rng)})
+        request = CombatInitiativeRequest(
+            schema_version="engine-evaluation/30",
+            session_id=command.session_id,
+            command_id=command.command_id,
+            state_snapshot=facts.snapshot,
+            npc_stat_blocks=profiles,
+            ruleset_binding=facts.binding,
+            rng_context=supplied,
+        )
+        result = evaluate_combat_initiative(request, loader=sm._rules.loader)
+        if result.initiative_ids == order and (
+            after is None or after(result.rng_transition.next_state.restore())
+        ):
+            if supplied != facts.rng:
+                with sm._transaction(write=True):
+                    sm._session_runtime.advance_rule_rng(
+                        command.session_id, RNGTransition.between(facts.rng, rng), facts.rng
+                    )
+            return result.rng_transition.next_state
+        rng.getrandbits(32)
+    raise AssertionError(f"Fixture stream could not establish initiative order {order}")
+
+
+def start_command(
+    sm,
+    sid,
+    package,
+    context,
+    command_id="open",
+    *,
+    fixture_order=None,
+    **options,
+):
     session = sm.read_session(sid, package, context=context)
     pc = session.pc_actor_id
     params = {
         "participant_ids": (pc, NPC),
-        "initiative_order": (NPC, pc),
         "opening_cell": "0,0",
         "opponent_profiles": (CombatOpponent(NPC, "bandit"),),
         **options,
     }
-    return TypedCommand(
+    command = TypedCommand(
         sid, command_id, pc, "combat.start", StartCombat(**params), session.world_version
     )
+    # Existing scenarios choose a reproducible fixture order through the saved RNG.
+    # Empty fixture_order uses the original random state, including in rejection tests.
+    order = (NPC, pc) if fixture_order is None else fixture_order
+    if order and set(order) == set(command.payload.participant_ids):
+        seed_initiative(sm, command, package, order=order)
+    return command
 
 
 def test_open_from_exploration_with_clipped_region_and_real_actors(tmp_path, package_data, context):
@@ -101,13 +168,13 @@ def test_open_from_exploration_with_clipped_region_and_real_actors(tmp_path, pac
         motion = sm.submit_command(move, package, context=host)
         assert motion.status == "committed", motion
         before = sm.read_noncombat_snapshot(sid, package, context=host)
-        rng = sm.read_rng_context(sid, package, context=host)
         assert sm.read_combat_region(sid, package, context=host) is None
         clock = Clock()
         runtime = (sm, sid, package, host, clock, Scheduler(clock))
         start(runtime)
         clock.advance(10)
         command = start_command(sm, sid, package, host)
+        rng = sm.read_rng_context(sid, package, context=host)
         receipt = sm.submit_command(command, package, context=host)
         assert receipt.status == "committed", receipt
         assert sync(runtime).state == "combat" and sync(runtime).committed_tick == 10
@@ -128,7 +195,7 @@ def test_open_from_exploration_with_clipped_region_and_real_actors(tmp_path, pac
         intent = npc_command(sm, sid, package, host)
         npc_action = sm.query_action_availability(sid, NPC, intent.payload, package, context=host)
         assert npc_action.status == "available", npc_action
-        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.read_rng_context(sid, package, context=host).version == rng.version + 1
         assert sm.submit_command(command, package, context=host) == receipt
         assert sm.read_combat_snapshot(sid, package, context=host) == current
         assert (
@@ -171,9 +238,11 @@ def test_exact_region_refuses_bad_requests_and_rolls_back_late_fault(
         before = sm.read_session(sid, package, context=host)
         with pytest.raises(StateMachineError, match="Trusted encounter-start grant"):
             sm.submit_command(good, package, context=context)
-        with pytest.raises(StateMachineError, match="unique roster"):
-            bad_order = replace(good.payload, initiative_order=(NPC, NPC))
-            sm.submit_command(replace(good, payload=bad_order), package, context=host)
+        with pytest.raises(StateMachineError, match="unique encounter roster"):
+            duplicate = replace(good.payload, participant_ids=(NPC, NPC))
+            sm.submit_command(replace(good, payload=duplicate), package, context=host)
+        with pytest.raises(TypeError, match="initiative_order"):
+            StartCombat(good.payload.participant_ids, initiative_order=(NPC, good.actor_id))
         for cells in (("0,0",), ("0,0", "1,0", "4,4"), ("0,0", "1,0", "99,99")):
             rejected = replace(
                 good, command_id=str(cells), payload=replace(good.payload, area_cells=cells)
@@ -192,7 +261,7 @@ def test_exact_region_refuses_bad_requests_and_rolls_back_late_fault(
         assert sm.read_combat_region(sid, package, context=host) is None
 
         sm._conn.execute(
-            "CREATE TEMP TRIGGER fail_open_receipt BEFORE INSERT ON command_receipts "
+            "CREATE TEMP TRIGGER fail_open_init BEFORE INSERT ON combats "
             "BEGIN SELECT RAISE(ABORT,'fault'); END"
         )
         with pytest.raises(StateMachineError) as fault:
@@ -201,11 +270,200 @@ def test_exact_region_refuses_bad_requests_and_rolls_back_late_fault(
         assert sm.read_session(sid, package, context=host) == before
         assert sm.read_combat_region(sid, package, context=host) is None
         assert sm.get_command_receipt(sid, good.command_id, package, context=host) is None
-        sm._conn.execute("DROP TRIGGER fail_open_receipt")
+        sm._conn.execute("DROP TRIGGER fail_open_init")
         assert sm.submit_command(good, package, context=host).status == "committed"
         assert sm.read_combat_region(sid, package, context=host).cells == frozenset(
             good.payload.area_cells
         )
+
+
+@pytest.mark.parametrize(
+    "forgery",
+    ["missing_actor", "wrong_command", "stale_world", "wrong_binding", "wrong_rng", "modifier"],
+)
+def test_combat_start_rejects_inconsistent_initiative(
+    tmp_path, package_data, context, monkeypatch, forgery
+):
+    assets = modern_loader()
+    package = _validate(opening_data(package_data, assets))
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "initiative.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        command = start_command(sm, sid, package, host, fixture_order=())
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        evaluate = combat_start_rules.evaluate_combat_initiative
+
+        def forge(request, *, loader):
+            result = evaluate(request, loader=loader)
+            if forgery == "missing_actor":
+                return result.model_copy(update={"initiative_ids": result.initiative_ids[:1]})
+            if forgery == "wrong_command":
+                return result.model_copy(update={"command_id": "another.opening"})
+            if forgery == "stale_world":
+                return result.model_copy(update={"world_version": result.world_version + 1})
+            if forgery == "wrong_binding":
+                binding = result.ruleset_binding.model_copy(update={"data_revision": "forged"})
+                return result.model_copy(update={"ruleset_binding": binding})
+            if forgery == "wrong_rng":
+                transition = result.rng_transition.model_copy(update={"stream_id": "wrong-stream"})
+                return result.model_copy(update={"rng_transition": transition})
+            roll, *other = result.rolls
+            unowned = "monster:unknown" if roll.modifier_source == "dexterity" else "dexterity"
+            return result.model_copy(
+                update={"rolls": (roll.model_copy(update={"modifier_source": unowned}), *other)}
+            )
+
+        monkeypatch.setattr(combat_start_rules, "evaluate_combat_initiative", forge)
+        with pytest.raises(StateMachineError) as invalid:
+            sm.submit_command(command, package, context=host)
+        assert invalid.value.code == "invalid_rule_result"
+        assert sm.read_combat_withdrawal(sid, package, context=host) is None
+        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.get_command_rolls(sid, command.command_id, package, context=host) is None
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_opening_adopts_and_projects_re_tie_order(tmp_path, package_data, context, first):
+    assets = modern_loader()
+    data = opening_data(package_data, assets)
+    for actor in data["rule_bindings"]["noncombat_foundation"]["snapshot"]["character_states"]:
+        actor["initiative"] = 99
+    package = _validate(data)
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "initiative-tie.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        command = start_command(sm, sid, package, host, fixture_order=(), opponent_profiles=())
+        actor_ids = sorted(command.payload.participant_ids)
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        modifiers = {
+            actor.entity_id: (actor.dexterity - 10) // 2
+            for actor in before.character_states
+            if actor.entity_id in actor_ids
+        }
+        for seed in range(500):
+            random = Random(seed)
+            faces = [random.randint(1, 20) for _ in actor_ids]
+            totals = [face + modifiers[actor] for face, actor in zip(faces, actor_ids, strict=True)]
+            if totals[0] == totals[1] and random.randrange(2) == first:
+                break
+        else:
+            raise AssertionError("Fixture RNG did not produce the required tie")
+        with sm._transaction(write=True):
+            rng = sm._session_runtime.rng_context({"session_id": sid})
+            sm._session_runtime.advance_rule_rng(sid, RNGTransition.between(rng, Random(seed)), rng)
+        receipt = sm.submit_command(command, package, context=host)
+        assert receipt.status == "committed", receipt
+        expected_order = [actor_ids[first], actor_ids[1 - first]]
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        assert combat.combat_state.initiative_ids == tuple(expected_order)
+        assert {actor.initiative for actor in combat.character_states} == {totals[0]}
+        query = sm.get_command_rolls(sid, command.command_id, package, context=host)
+        *dice, tie = query["rolls"]
+        assert query["status"] == "committed"
+        assert [roll["type"] for roll in dice] == ["initiative_rolled"] * len(actor_ids)
+        assert [roll["actor_id"] for roll in dice] == actor_ids
+        assert [roll["natural"] for roll in dice] == faces
+        assert [roll["modifier"] for roll in dice] == [modifiers[a] for a in actor_ids]
+        assert [roll["exhaustion_penalty"] for roll in dice] == [0, 0]
+        assert [roll["roll_total"] for roll in dice] == totals
+        assert tie == {
+            "event_seq": tie["event_seq"],
+            "type": "initiative_tie_resolved",
+            "total": totals[0],
+            "actor_ids": actor_ids,
+            "ordered_ids": expected_order,
+            "selection_indices": [first],
+        }
+        assert all(roll["event_seq"] in receipt.event_seqs for roll in query["rolls"])
+        assert sm.read_rng_context(sid, package, context=host).state == RNGState.capture(random)
+        assert sm.submit_command(command, package, context=host) == receipt
+        assert sm.get_command_rolls(sid, command.command_id, package, context=host) == query
+
+
+def test_opening_completes_with_canonical_exhaustion(tmp_path, package_data, context):
+    bundled = BundledAssetLoader()
+    assets = MemoryAssetLoader(
+        items=[
+            bundled.get_weapon(slug) for slug in ("rapier", "longsword", "dagger", "greatsword")
+        ],
+        monsters=[bundled.get_monster("bandit")],
+        conditions=[bundled.get_condition("exhaustion")],
+    )
+    package = _validate(opening_data(package_data, assets))
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "initiative-exhaustion.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        command = start_command(sm, sid, package, host, fixture_order=(), opponent_profiles=())
+        pc = command.actor_id
+        condition = ActiveCondition(
+            condition="exhaustion",
+            source_entity_id=NPC,
+            scope="session",
+            exhaustion_level=2,
+        )
+        with sm._transaction(write=True):
+            sm._characters.add_condition(sid, pc, condition)
+            rng = sm._session_runtime.rng_context({"session_id": sid})
+            sm._session_runtime.advance_rule_rng(sid, RNGTransition.between(rng, Random(1)), rng)
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        expected = Random(1)
+        expected.randint(1, 20)  # The stable draw order puts the NPC before the PC.
+        face = expected.randint(1, 20)
+        base_modifier = (
+            next(a.dexterity for a in before.character_states if a.entity_id == pc) - 10
+        ) // 2
+
+        receipt = sm.submit_command(command, package, context=host)
+        assert receipt.status == "committed", receipt
+        state = sm.read_combat_turn_status(sid, package, context=host)
+        assert state.actor_id == pc and state.phase == "action"
+        evidence = sm.get_command_rolls(sid, command.command_id, package, context=host)
+        (roll,) = [entry for entry in evidence["rolls"] if entry.get("actor_id") == pc]
+        assert (roll["natural"], roll["modifier"], roll["modifier_source"]) == (
+            face,
+            base_modifier,
+            "dexterity",
+        )
+        assert roll["exhaustion_penalty"] == -4
+        assert roll["roll_total"] == face + base_modifier - 4
+        adopted_rng = sm.read_rng_context(sid, package, context=host)
+        assert adopted_rng.state == RNGState.capture(expected)
+        assert sm.submit_command(command, package, context=host) == receipt
+        assert sm.get_command_rolls(sid, command.command_id, package, context=host) == evidence
+        assert sm.read_rng_context(sid, package, context=host) == adopted_rng
+        before_walk = sm.read_combat_snapshot(sid, package, context=host)
+        current_pc = next(actor for actor in before_walk.character_states if actor.entity_id == pc)
+        assert current_pc.movement_remaining == current_pc.base_speed - 10
+        walk = TypedCommand(
+            sid,
+            "walk-exhausted-turn",
+            pc,
+            "combat.intent",
+            CombatIntentPayload(intent_type="move", target_zone_id="0,1"),
+            before_walk.world_version,
+        )
+        moved = sm.submit_command(walk, package, context=host)
+        assert moved.status == "committed", moved
+        before_pass = sm.read_combat_snapshot(sid, package, context=host)
+        assert before_pass.combat_state.actor_zone[pc] == "0,1"
+        walked_pc = next(actor for actor in before_pass.character_states if actor.entity_id == pc)
+        assert walked_pc.movement_remaining == current_pc.movement_remaining - 5
+        passed = sm.submit_command(
+            TypedCommand(
+                sid,
+                "pass-exhausted-turn",
+                pc,
+                "combat.intent",
+                CombatIntentPayload(intent_type="pass"),
+                before_pass.world_version,
+            ),
+            package,
+            context=host,
+        )
+        assert passed.status == "committed", passed
+        assert sm.read_combat_turn_status(sid, package, context=host).actor_id == NPC
 
 
 def closed_door_opening_data(package_data, assets, npc_cell, door_count):
@@ -332,7 +590,6 @@ def test_pursuit_opening_persists_distance_and_current_facts(tmp_path, package_d
     with StateMachine(database, dnd_loader=assets) as sm:
         sid = create(sm, package, host)
         before = sm.read_noncombat_snapshot(sid, package, context=host)
-        original_rng = sm.read_rng_context(sid, package, context=host)
         clock = Clock()
         runtime = (sm, sid, package, host, clock, Scheduler(clock))
         start(runtime)
@@ -340,6 +597,7 @@ def test_pursuit_opening_persists_distance_and_current_facts(tmp_path, package_d
         command = start_command(
             sm, sid, package, host, opening_cell=None, withdrawal_distance_ft=75
         )
+        original_rng = sm.read_rng_context(sid, package, context=host)
         assert sm.read_combat_withdrawal(sid, package, context=host) is None
         receipt = sm.submit_command(command, package, context=host)
         assert receipt.status == "committed", receipt
@@ -357,7 +615,7 @@ def test_pursuit_opening_persists_distance_and_current_facts(tmp_path, package_d
             for a in before.character_states
             if a.entity_id in combat.combat_state.initiative_ids
         }
-        assert sm.read_rng_context(sid, package, context=host) == original_rng
+        assert sm.read_rng_context(sid, package, context=host).version == original_rng.version + 1
         clock.advance(50)
         assert sync(runtime).state == "combat"
         assert sync(runtime).committed_tick == sync(runtime).estimated_target_tick == 8

@@ -3,7 +3,6 @@
 from copy import deepcopy
 from dataclasses import replace
 from random import Random
-from types import SimpleNamespace
 
 import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
@@ -15,6 +14,7 @@ from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd_support import create, initialize
 from item_support import NPC, ROPE, item_data, item_loader
 from test_combat_start import start_command
+from test_combat_turn_start_effect import receipt_events
 from test_cure_wounds import actor, pool
 from test_dnd_runtime import authority
 from test_hold_effect_candidate import pass_command
@@ -22,7 +22,6 @@ from test_ordinary_spells import assert_committed_events, assert_npc_death, obse
 
 from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
 from trpg_state_machine.package import _validate
-from trpg_state_machine.rule_execution import RuleExecution
 
 SOURCE = "class:wizard"
 FIRE_BOLT = "fire-bolt"
@@ -190,7 +189,7 @@ def open_spell_combat(tmp_path, context):
                     package,
                     active_context,
                     participant_ids=roster,
-                    initiative_order=roster,
+                    fixture_order=roster,
                     opponent_profiles=(),
                 )
                 receipt = sm.submit_command(opening, package, context=active_context)
@@ -458,26 +457,17 @@ def test_invalid_spell_attack_is_atomic(
         assert sm.submit_command(command, package, context=context) == receipt
 
 
-def test_lethal_spell_attack_rolls_back_late_receipt_failure(
+def test_lethal_spell_attack_stays_committed_when_closing_receipt_fails(
     open_spell_combat, context, monkeypatch
 ):
-    """Fail after domain writes, then replay the same lethal result exactly once."""
+    """Retain the spell and its RNG when only the final closure step fails."""
     sm, sid, package, _, _ = open_spell_combat(seed=5, hp=1, temp_hp=0)
     with sm:
         command = cast_command(sm, sid, package, context, POISON_SPRAY)
         before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
-        stored = authority(sm, sid)
         observed = observe_evaluation(sm, monkeypatch)
-        flows = []
-        plan = RuleExecution._plan_turn
-
-        def observe_flow(execution, *args, **kwargs):
-            flow = plan(execution, *args, **kwargs)
-            flows.append(flow)
-            return flow
-
-        monkeypatch.setattr(RuleExecution, "_plan_turn", observe_flow)
+        original_tick = sm.world_time.read(sid, package, context=context).game_tick
         sm._conn.execute(
             f"""
             CREATE TEMP TRIGGER fail_spell_attack_receipt BEFORE INSERT ON command_receipts
@@ -501,36 +491,37 @@ def test_lethal_spell_attack_rolls_back_late_receipt_failure(
             sm.submit_command(command, package, context=context)
         assert str(failure.value.__cause__) == "injected after spell damage and events"
         (first,) = observed
-        (first_flow,) = flows
         assert first.status == "accepted"
-        assert authority(sm, sid) == stored
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == rng
+        pending = sm.read_combat_snapshot(sid, package, context=context)
+        assert_npc_death(before, pending, first, command.actor_id)
+        assert not pending.combat_state.ended
+        paid_rng = sm.read_rng_context(sid, package, context=context)
+        assert paid_rng.version == rng.version + 1
+        assert paid_rng.state == first.rng_transition.next_state
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
         sm._conn.execute("DROP TRIGGER fail_spell_attack_receipt")
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
-        assert observed == [first, first] and flows == [first_flow, first_flow]
+        assert observed == [first]
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert_npc_death(before, after, first, command.actor_id)
         assert actor(after, command.actor_id).attack_rolls_made_this_turn == 1
         assert after.resource_state == before.resource_state
-        assert (
-            sm.read_rng_context(sid, package, context=context).state
-            == first.rng_transition.next_state
-        )
-        assert_committed_events(
-            sm,
-            sid,
-            package,
-            context,
-            receipt,
-            first,
-            SimpleNamespace(proposed_events=first_flow.events),
-        )
+        assert after.combat_state.ended
+        assert sm.read_rng_context(sid, package, context=context) == paid_rng
+        assert sm.world_time.read(sid, package, context=context).game_tick == original_tick + 6
+        engine_events = receipt_events(sm, sid, package, context, receipt)
+        proposed = [event.model_dump(mode="json") for event in first.proposed_events]
+        assert engine_events[: len(proposed)] == proposed
+        assert [event["type"] for event in engine_events[len(proposed) :]] == [
+            "turn_phase",
+            "turn_ended",
+            "round_ended",
+            "combat_ended",
+        ]
         assert sm.submit_command(command, package, context=context) == receipt
-        assert observed == [first, first] and flows == [first_flow, first_flow]
+        assert observed == [first]
 
 
 @pytest.mark.parametrize("fault", ["natural", "modifier", "rng"])

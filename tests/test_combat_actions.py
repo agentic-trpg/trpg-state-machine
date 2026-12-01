@@ -467,9 +467,7 @@ def test_spent_opportunity_cannot_fire_on_second_exit(tmp_path, package_data, co
         assert sm.read_rng_context(sid, package, context=context) == rng
 
 
-def test_reactive_walk_receipt_failure_rolls_back_damage_and_retries(
-    tmp_path, package_data, context
-):
+def test_reactive_walk_stays_committed_when_closing_receipt_fails(tmp_path, package_data, context):
     package, assets = withdrawal_package(
         package_data, reviewed_reactions=True, reaction_split=True, npc_hp=1
     )
@@ -487,9 +485,8 @@ def test_reactive_walk_receipt_failure_rolls_back_damage_and_retries(
             CombatOpportunity(NPC, True),
         )
         assert sm.submit_command(decision, package, context=context).status == "committed"
-        before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
-        position = sm.read_actor_position(sid, NPC, package, context=context)
+        tick = sm.world_time.read(sid, package, context=context).game_tick
         move = walk(sm, sid, package, context, "reactive-rollback", "0,3", actor=NPC)
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_opportunity_receipt BEFORE INSERT ON command_receipts "
@@ -497,11 +494,15 @@ def test_reactive_walk_receipt_failure_rolls_back_damage_and_retries(
             "BEGIN SELECT RAISE(ABORT,'injected opportunity receipt failure'); END"
         )
         try:
-            with pytest.raises(StateMachineError):
+            with pytest.raises(StateMachineError) as failure:
                 sm.submit_command(move, package, context=context)
-            assert sm.read_combat_snapshot(sid, package, context=context) == before
-            assert sm.read_rng_context(sid, package, context=context) == rng
-            assert sm.read_actor_position(sid, NPC, package, context=context) == position
+            assert failure.value.code == "storage_error"
+            pending = sm.read_combat_snapshot(sid, package, context=context)
+            assert NPC in pending.combat_state.dead_ids and not pending.combat_state.ended
+            assert sm.read_actor_position(sid, NPC, package, context=context).cell == "0,2"
+            committed_rng = sm.read_rng_context(sid, package, context=context)
+            assert committed_rng.version == rng.version + 1
+            assert sm.get_command_receipt(sid, move.command_id, package, context=context) is None
         finally:
             sm._conn.execute("DROP TRIGGER fail_opportunity_receipt")
         receipt = sm.submit_command(move, package, context=context)
@@ -510,4 +511,13 @@ def test_reactive_walk_receipt_failure_rolls_back_damage_and_retries(
         assert next(a for a in after.character_states if a.entity_id == NPC).hp_current == 0
         assert after.combat_state.actor_zone[NPC] == "0,2"
         assert not after.combat_state.pending_reactions
+        assert after.combat_state.ended
+        assert sm.read_rng_context(sid, package, context=context) == committed_rng
+        mechanics = [
+            event.payload["engine_event"]["type"]
+            for event in command_events(sm, sid, package, context, receipt)
+            if event.event_type == "combat.engine_event"
+        ]
+        assert mechanics.count("attack_rolled") == mechanics.count("round_ended") == 1
+        assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
         assert sm.submit_command(move, package, context=context) == receipt

@@ -5,16 +5,22 @@ from dataclasses import replace
 import pytest
 from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
-from dnd5e_engine.evaluation_delta import HPDelta, StateDelta, TurnState, TurnUpdate
+from dnd5e_engine.evaluation_delta import (
+    ActionBudgetUpdate,
+    HPDelta,
+    StateDelta,
+    TurnState,
+    TurnUpdate,
+)
 from dnd5e_engine.evaluation_rng import RNGTransition
-from dnd5e_engine.events import RoundStarted, TurnEnded, TurnPhase, TurnStarted
+from dnd5e_engine.events import TurnEnded, TurnPhase, TurnStarted
 from dnd_support import NPC, create
 from test_combat_start import opening_data, start_command
 from test_combat_turn_start_effect import actor, turn_assets, turn_package
 from test_scoped_runtime_validation import grow_scenes, measure
 
 from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
-from trpg_state_machine.combat_turn_flow import current_actor, evaluate_turn_flow
+from trpg_state_machine.combat_turn_flow import _phase, _select, current_actor, mechanical_outcome
 from trpg_state_machine.package import _validate
 
 
@@ -33,7 +39,7 @@ def fixed_encounter(tmp_path, package_data, context):
         with sm._store.transaction():
             row = sm._sessions._session(sid, package, host)
             binding = sm._rules.session_binding(row)
-        yield snapshot, rng, binding, loader
+        yield sm, sid, package, host, snapshot, rng, binding, loader
 
 
 def proposal(
@@ -44,11 +50,9 @@ def proposal(
     schema_version,
     ruleset_binding,
     rng_context,
-    opening,
-    can_act,
-    outcome=None,
     progress=(),
     spend=False,
+    blocking=(),
     hp_after=None,
     bad_old=False,
     **_kwargs,
@@ -71,12 +75,6 @@ def proposal(
     operations = []
     if phase == "turn_start":
         events = (TurnStarted(actor_id=actor_id), phase_event)
-        if opening:
-            events = (
-                RoundStarted(round_number=combat.round_number),
-                TurnPhase(actor_id=None, phase="round_start", round_number=combat.round_number),
-                *events,
-            )
     else:
         events = (phase_event, TurnEnded(actor_id=actor_id))
         before = TurnState.model_validate(
@@ -128,21 +126,32 @@ def proposal(
         },
         candidate_state=after,
         boundary=boundary,
-        actor_can_act=can_act if phase == "turn_start" else None,
-        mechanical_outcome=outcome,
+        action_blocking_conditions=blocking if phase == "turn_start" else None,
         actor_is_alive=actor(after, actor_id).is_alive,
         progress=progress,
     )
 
 
-def test_sm_uses_post_phase_candidate_and_final_draw(fixed_encounter, monkeypatch):
-    snapshot, rng, binding, loader = fixed_encounter
+def pass_for(sid, snapshot, suffix):
+    """Construct a public Pass input bound to its exact encounter version."""
+    return TypedCommand(
+        sid,
+        f"pass.{suffix}",
+        current_actor(snapshot),
+        "combat.intent",
+        CombatIntentPayload(intent_type="pass"),
+        snapshot.world_version,
+    )
+
+
+def test_sm_uses_each_committed_phase_and_rng_successor(fixed_encounter, monkeypatch):
+    sm, sid, package, host, snapshot, rng, _, _ = fixed_encounter
     pc = next(iter(snapshot.combat_state.party_ids))
     calls = []
     initial_hp = actor(snapshot, NPC).hp_current
 
     def evaluate(state, **kw):
-        """Make a positive-HP actor ineligible and draw from two actual phases."""
+        """Enter the PC at positive HP, then adopt an immediate zero-HP result."""
         calls.append(
             (kw["phase"], kw["actor_id"], state, kw["rng_context"], kw["started_turn_serial"])
         )
@@ -153,14 +162,14 @@ def test_sm_uses_post_phase_candidate_and_final_draw(fixed_encounter, monkeypatc
         return proposal(
             state,
             **kw,
-            can_act=kw["actor_id"] == NPC,
             spend=len(calls) in (1, 4),
-            hp_after=initial_hp - 1 if len(calls) == 1 else None,
+            hp_after={1: initial_hp - 1, 2: 0}.get(len(calls)),
             progress=(len(calls),),
         )
 
     monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", evaluate)
-    flow = evaluate_turn_flow(snapshot, rng, binding, loader, emit_pass=True)
+    receipt = sm.submit_command(pass_for(sid, snapshot, "successors"), package, context=host)
+    assert receipt.status == "committed"
     assert [(phase, owner, serial) for phase, owner, _, _, serial in calls] == [
         ("turn_end", NPC, 1),
         ("turn_start", pc, 1),
@@ -173,14 +182,20 @@ def test_sm_uses_post_phase_candidate_and_final_draw(fixed_encounter, monkeypatc
     expected = rng.state.restore()
     expected.randint(1, 20)
     expected.randint(1, 20)
-    assert flow.rng.state == RNGTransition.between(rng, expected).next_state
-    assert current_actor(flow.candidate) == NPC
-    assert [(event.type, event.round_number) for event in flow.round_ends] == [("round_ended", 1)]
+    assert (
+        sm.read_rng_context(sid, package, context=host).state
+        == RNGTransition.between(rng, expected).next_state
+    )
+    assert [call[2].world_version for call in calls] == sorted(
+        {call[2].world_version for call in calls}
+    )
+    after = sm.read_combat_snapshot(sid, package, context=host)
+    assert current_actor(after) == NPC and after.combat_state.round_number == 2
 
 
 @pytest.mark.parametrize("bad", ["origin", "old", "rng"])
 def test_unrelated_boundary_or_pre_value_leaves_the_fixed_input(fixed_encounter, monkeypatch, bad):
-    snapshot, rng, binding, loader = fixed_encounter
+    _, _, _, _, snapshot, rng, binding, loader = fixed_encounter
     before = snapshot.model_dump()
 
     def corrupted(state, **kw):
@@ -188,7 +203,6 @@ def test_unrelated_boundary_or_pre_value_leaves_the_fixed_input(fixed_encounter,
         result = proposal(
             state,
             **kw,
-            can_act=False,
             hp_after=actor(state, NPC).hp_current - 1 if bad == "old" else None,
             bad_old=True,
         )
@@ -203,75 +217,195 @@ def test_unrelated_boundary_or_pre_value_leaves_the_fixed_input(fixed_encounter,
 
     monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", corrupted)
     with pytest.raises(StateMachineError) as exc:
-        evaluate_turn_flow(snapshot, rng, binding, loader)
+        _phase(
+            snapshot,
+            NPC,
+            "turn_end",
+            snapshot.combat_state.turn_serial,
+            rng,
+            binding,
+            loader,
+            opening=False,
+        )
     assert exc.value.code == "invalid_rule_result"
     assert snapshot.model_dump() == before
 
 
-def test_start_terminal_priority_still_consumes_actual_end(fixed_encounter, monkeypatch):
-    snapshot, rng, binding, loader = fixed_encounter
-    outcomes = iter((None, "victory", "defeat_tpk"))
-    calls = []
-
-    def evaluate(state, **kw):
-        """Supply reachable results independently from actual ability mechanics."""
-        calls.append(kw["phase"])
-        return proposal(state, **kw, can_act=True, outcome=next(outcomes))
-
-    monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", evaluate)
-    result = evaluate_turn_flow(snapshot, rng, binding, loader)
-    assert calls == ["turn_end", "turn_start", "turn_end"]
-    assert result.outcome == "defeat_tpk"
-
-
-def test_no_progress_is_bounded_without_a_round_limit(fixed_encounter, monkeypatch):
-    snapshot, rng, binding, loader = fixed_encounter
-    calls = []
-
-    def evaluate(state, **kw):
-        """Keep all real turn dependencies fixed while the cursor keeps changing."""
-        calls.append((kw["phase"], kw["actor_id"]))
-        return proposal(state, **kw, can_act=False, progress=("unchanged",))
-
-    monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", evaluate)
-    with pytest.raises(StateMachineError) as exc:
-        evaluate_turn_flow(snapshot, rng, binding, loader)
-    assert exc.value.code == "turn.no_progress"
-    assert len(calls) == 5
-
-
-@pytest.mark.parametrize("ineligible", ["dead", "departed"])
-def test_ineligible_initiative_position_has_no_actual_phase(
-    fixed_encounter, monkeypatch, ineligible
-):
-    snapshot, rng, binding, loader = fixed_encounter
-    pc = next(iter(snapshot.combat_state.party_ids))
+def test_victory_has_priority_if_both_sides_are_confirmed_dead(fixed_encounter):
+    *_, snapshot, _, _, _ = fixed_encounter
     combat = snapshot.combat_state
-    if ineligible == "dead":
-        combat = combat.model_copy(update={"dead_ids": {pc}})
-        snapshot = snapshot.model_copy(
-            update={
-                "character_states": tuple(
-                    a.model_copy(update={"hp_current": 0, "is_alive": False})
-                    if a.entity_id == pc
-                    else a
-                    for a in snapshot.character_states
-                )
-            }
-        )
-    else:
-        combat = combat.model_copy(update={"departed_actor_id": pc})
-    snapshot = snapshot.model_copy(update={"combat_state": combat})
-    calls = []
+    dead = snapshot.model_copy(
+        update={
+            "combat_state": combat.model_copy(
+                update={"dead_ids": combat.party_ids | combat.encounter_ids}
+            )
+        }
+    )
+    assert mechanical_outcome(snapshot) is None
+    assert mechanical_outcome(dead) == "victory"
 
-    def evaluate(state, **kwargs):
-        calls.append((kwargs["actor_id"], kwargs["phase"], state.combat_state.round_number))
-        return proposal(state, **kwargs, can_act=True)
+
+def test_no_progress_survives_retry_without_additional_commits(fixed_encounter, monkeypatch):
+    sm, sid, package, host, snapshot, _, _, _ = fixed_encounter
+    with sm._transaction(write=True):
+        for actor in snapshot.character_states:
+            sm._characters.update_rule_metadata(
+                sid,
+                actor.entity_id,
+                "conditions",
+                [
+                    {
+                        "condition": "incapacitated",
+                        "source_entity_id": "implied:event",
+                        "scope": "combat",
+                        "duration_rounds": None,
+                        "save_dc": None,
+                        "applied_round": 1,
+                        "exhaustion_level": 1,
+                        "source_effect_id": None,
+                    }
+                ],
+            )
+
+    def evaluate(state, **kw):
+        """Keep all mechanical progress facts fixed while the cursor moves."""
+        return proposal(state, **kw, progress=("unchanged",), blocking=("incapacitated",))
 
     monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", evaluate)
-    flow = evaluate_turn_flow(snapshot, rng, binding, loader)
-    assert calls == [(NPC, "turn_end", 1), (NPC, "turn_start", 2)]
-    assert flow.candidate.combat_state.turn_serial == combat.turn_serial + 1
+    command = pass_for(sid, snapshot, "bounded")
+    with pytest.raises(StateMachineError) as stopped:
+        sm.submit_command(command, package, context=host)
+    assert stopped.value.code == "turn.no_progress"
+    frozen = sm.read_combat_snapshot(sid, package, context=host)
+    events = sm.read_events(sid, package, context=host)
+    time = sm.world_time.read(sid, package, context=host).game_tick
+    with pytest.raises(StateMachineError) as retry:
+        sm.submit_command(command, package, context=host)
+    assert retry.value.code == "turn.no_progress"
+    assert sm.read_combat_snapshot(sid, package, context=host) == frozen
+    assert sm.read_events(sid, package, context=host) == events
+    assert sm.world_time.read(sid, package, context=host).game_tick == time
+
+
+@pytest.mark.parametrize("ineligible", ["dead_ids", "departed_actor_id"])
+def test_ineligible_initiative_position_is_never_selected(fixed_encounter, ineligible):
+    *_, snapshot, _, _, _ = fixed_encounter
+    combat = snapshot.combat_state
+    pc = next(iter(combat.party_ids))
+    blocked = {pc} if ineligible == "dead_ids" else pc
+    snapshot = snapshot.model_copy(
+        update={"combat_state": combat.model_copy(update={ineligible: blocked})}
+    )
+    assert _select(snapshot, combat.current_turn_index) == (combat.current_turn_index, True)
+
+
+def test_public_pass_resets_the_outgoing_actors_per_turn_flag(fixed_encounter, monkeypatch):
+    """A verified new Turn clears the prior actor's real budget mark once."""
+    sm, sid, package, host, snapshot, _, _, _ = fixed_encounter
+    with sm._transaction(write=True):
+        sm._characters.update_rule_metadata(sid, NPC, "sneak_attack_spent_this_turn", True)
+    before = sm.read_combat_snapshot(sid, package, context=host)
+    assert actor(before, NPC).sneak_attack_spent_this_turn
+    command = pass_for(sid, snapshot, "reset-budget")
+    evaluate = evaluation_turn.evaluate_turn_phase
+
+    def change_owner(state, **kwargs):
+        """Move a real cross-actor reset outside the encounter."""
+        result = evaluate(state, **kwargs)
+        if kwargs["phase"] != "turn_start":
+            return result
+        evaluation = result.evaluation
+        delta = evaluation["state_delta"]
+        changed = []
+        for op in delta.operations:
+            if type(op) is ActionBudgetUpdate and op.actor_id == NPC:
+                assert op.expected.sneak_attack_spent_this_turn
+                assert not op.value.sneak_attack_spent_this_turn
+                op = op.model_copy(update={"actor_id": "npc.absent"})
+            changed.append(op)
+        return replace(
+            result,
+            evaluation={
+                **evaluation,
+                "state_delta": delta.model_copy(update={"operations": tuple(changed)}),
+            },
+        )
+
+    with monkeypatch.context() as corrupt:
+        corrupt.setattr(evaluation_turn, "evaluate_turn_phase", change_owner)
+        with pytest.raises(StateMachineError) as fault:
+            sm.submit_command(command, package, context=host)
+        assert fault.value.code == "invalid_rule_result"
+
+    pending = sm.read_combat_snapshot(sid, package, context=host)
+    assert actor(pending, NPC).sneak_attack_spent_this_turn
+    assert sm._combat_records.turn_progress(sid)["phase"] == "turn_start"
+    receipt = sm.submit_command(command, package, context=host)
+    assert receipt.status == "committed"
+    after = sm.read_combat_snapshot(sid, package, context=host)
+    assert not actor(after, NPC).sneak_attack_spent_this_turn
+    assert sm.submit_command(command, package, context=host) == receipt
+
+
+def test_only_original_round_command_can_resume_its_saved_time(fixed_encounter, monkeypatch):
+    sm, sid, package, host, snapshot, _, _, _ = fixed_encounter
+    first = pass_for(sid, snapshot, "first")
+    assert sm.submit_command(first, package, context=host).status == "committed"
+    before = sm.read_combat_snapshot(sid, package, context=host)
+    clock = sm._session_runtime.time
+    original = clock._advance
+    command = pass_for(sid, before, "round-advance")
+
+    def fail(*args, **kwargs):
+        """Fault the clock step after RoundEnded has committed."""
+        raise StateMachineError("storage_error", "Clock injected failure")
+
+    monkeypatch.setattr(clock, "_advance", fail)
+    with pytest.raises(StateMachineError) as failure:
+        sm.submit_command(command, package, context=host)
+    assert failure.value.code == "storage_error"
+    progress = sm._combat_records.turn_progress(sid)
+    assert progress["phase"] == "round_time" and progress["time_target"] == 6
+    assert sm.world_time.read(sid, package, context=host).game_tick == 0
+    assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+    with pytest.raises(StateMachineError) as other:
+        sm.submit_command(replace(command, command_id="unrelated"), package, context=host)
+    assert other.value.code == "combat_phase_pending"
+    changed = replace(command, expected_world_version=before.world_version + 1)
+    with pytest.raises(StateMachineError) as mismatch:
+        sm.submit_command(changed, package, context=host)
+    assert mismatch.value.code == "idempotency_conflict"
+
+    def wait_at_same_tick(_row, _package, target, _command_id, source, _budget):
+        """Leave the fixed target waiting on undeclared simultaneous ordering."""
+        clock.db.execute(
+            "INSERT OR IGNORE INTO session_time_progress VALUES (?,?,?,?,?)",
+            (sid, target, source, "waiting", "simultaneous_time_choice"),
+        )
+        return []
+
+    monkeypatch.setattr(clock, "_advance", wait_at_same_tick)
+    with pytest.raises(StateMachineError) as waiting:
+        sm.submit_command(command, package, context=host)
+    assert waiting.value.code == "time_advance_pending"
+    frozen = sm.read_combat_snapshot(sid, package, context=host)
+    with pytest.raises(StateMachineError) as polled:
+        sm.submit_command(command, package, context=host)
+    assert polled.value.code == "time_advance_pending"
+    assert sm.read_combat_snapshot(sid, package, context=host) == frozen
+    assert sm.world_time.read(sid, package, context=host).game_tick == 0
+
+    monkeypatch.setattr(clock, "_advance", original)
+    receipt = sm.submit_command(command, package, context=host)
+    engine_events = [
+        event.payload["engine_event"]["type"]
+        for event in sm.read_events(sid, package, context=host)
+        if event.event_seq in receipt.event_seqs and event.event_type == "combat.engine_event"
+    ]
+    assert engine_events.count("round_ended") == engine_events.count("round_started") == 1
+    assert engine_events.index("round_ended") < engine_events.index("round_started")
+    assert sm.world_time.read(sid, package, context=host).game_tick == 6
+    assert sm.submit_command(command, package, context=host) == receipt
 
 
 def test_public_pass_scope_is_independent_of_unrelated_growth(

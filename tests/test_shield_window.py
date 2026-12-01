@@ -117,6 +117,10 @@ def _prepare(
         attack_after_walk=True,
         hit_rider="ray-of-frost",
         additional_spells=("shield",),
+        additional_conditions=tuple(
+            BundledAssetLoader().get_condition(condition)
+            for condition in ("unconscious", "incapacitated", "prone")
+        ),
         configure=adjacent,
         **options,
     )
@@ -431,11 +435,22 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
 
         receipt = sm.submit_command(command, package, context=context)
         events = receipt_events(sm, sid, package, context, receipt)
-        assert proposals == [*prior_proposals, *prior_proposals]
-        assert requests == [*prior_requests, *prior_requests]
-        assert [event for event in events if event["type"] != "intent_submitted"] == [
+        assert len(prior_proposals) == len(prior_requests) == 1
+        assert proposals[1] == prior_proposals[0]
+        assert requests[1] == prior_requests[0]
+        assert [request[1]["phase"] for request in requests[1:]] == (
+            ["turn_end", "turn_start", "turn_end", "turn_start"]
+            if starting_hp == 1
+            else ["turn_end", "turn_start"]
+        )
+        assert [
+            event
+            for event in events
+            if event["type"] not in ("intent_submitted", "round_ended", "round_started")
+            and event.get("phase") != "round_start"
+        ] == [
             event.model_dump(mode="json")
-            for proposal in prior_proposals
+            for proposal in proposals[1:]
             for event in proposal.evaluation["proposed_events"]
         ]
         start = next(
@@ -484,7 +499,7 @@ def test_public_pass_settles_shield_and_burning_in_persisted_order(
         if starting_hp == 80 and burning_first:
             (snapshot, facts), proposal = next(
                 (request, proposal)
-                for request, proposal in zip(prior_requests, prior_proposals, strict=True)
+                for request, proposal in zip(requests[1:], proposals[1:], strict=True)
                 if request[1]["phase"] == "turn_start" and request[1]["actor_id"] == owner
             )
             events = list(proposal.evaluation["proposed_events"])
@@ -839,9 +854,21 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(handoff, package, context=context)
             assert error.value.code == "invalid_rule_result"
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        waiting = sm.read_combat_snapshot(sid, package, context=context)
+        assert waiting.character_states == before.character_states
+        assert waiting.effect_states == before.effect_states
+        assert sm._combat_records.turn_progress(sid)["phase"] == "turn_start"
         assert sm.read_rng_context(sid, package, context=context) == rng
-        assert sm.read_events(sid, package, context=context) == events
+        current_events = sm.read_events(sid, package, context=context)
+        assert current_events[: len(events)] == events
+        assert any(
+            event.payload.get("engine_event", {}).get("type") == "turn_ended"
+            for event in current_events[len(events) :]
+        )
+        assert not any(
+            event.payload.get("engine_event", {}).get("type") == "effect_expired"
+            for event in current_events[len(events) :]
+        )
         assert sm.submit_command(handoff, package, context=context).status == "committed"
 
 
@@ -894,8 +921,8 @@ def _record_prior_npc_death(session, victim, killer):
         )
 
 
-def test_shield_knockout_with_prior_npc_death_keeps_decline_available(timed_spell_world):
-    """A prior terminal NPC record still restricts the existing dying Pass profile."""
+def test_shield_accept_applies_knockout_with_prior_npc_death(timed_spell_world):
+    """Adopt the paid reaction and legal knockout while preserving prior death facts."""
     session = _prepare(timed_spell_world, seed=5, hp=(1, 100), extra_before_owner=True)
     sm, sid, package, context = session
     with sm:
@@ -908,23 +935,28 @@ def test_shield_knockout_with_prior_npc_death_keeps_decline_available(timed_spel
         rng = sm.read_rng_context(sid, package, context=context)
         cast = cast_command(session)
         accept = _shield_answer(attack, pending)
-        receipt = sm.submit_command(accept, package, context=context)
-        assert (receipt.status, receipt.error_code) == (
-            "rejected",
-            "combat.shield_knockout_unsupported",
-        )
+        wrong_actor = replace(accept, actor_id=attack.actor_id, command_id="wrong-shield-answer")
+        with pytest.raises(StateMachineError) as denied:
+            sm.submit_command(wrong_actor, package, context=context)
+        assert denied.value.code == "unauthorized"
         assert sm.read_combat_snapshot(sid, package, context=context) == before
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert first_level_balance(sm, cast) == 4
-        decline = replace(_shield_answer(attack, pending, "decline"), command_id="shield-decline")
-        assert sm.submit_command(decline, package, context=context).status == "committed"
+        receipt = sm.submit_command(accept, package, context=context)
+        assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, package, context=context)
         owner = next(a for a in after.character_states if a.entity_id == attack.payload.target_id)
-        assert owner.hp_current == 0 and owner.is_alive and not after.effect_states
+        assert owner.hp_current == 0 and owner.is_alive and after.effect_states
+        assert LATER_NPC in after.combat_state.dead_ids
+        assert after.combat_state.turn_serial == before.combat_state.turn_serial
+        assert first_level_balance(sm, cast) == 3
+        assert sm.read_rng_context(sid, package, context=context) != rng
+        assert sm.submit_command(accept, package, context=context) == receipt
+        assert first_level_balance(sm, cast) == 3
 
 
-def test_active_shield_rejects_later_knockout_with_prior_npc_death(timed_spell_world):
-    """A later ordinary hit must not strand the living Shield owner at zero HP."""
+def test_active_shield_allows_later_knockout_with_prior_npc_death(timed_spell_world):
+    """A later attack can knock a Shield owner to zero before actual expiry."""
     session = _prepare(timed_spell_world, seed=3, hp=(1, 100), consecutive_ogres=True)
     sm, sid, package, context = session
     with sm:
@@ -951,18 +983,26 @@ def test_active_shield_rejects_later_knockout_with_prior_npc_death(timed_spell_w
             actor_id=OTHER_ENEMY,
             expected_world_version=before.world_version,
         )
-        refused = sm.submit_command(later, package, context=context)
-        assert (refused.status, refused.error_code) == (
-            "rejected",
-            "combat.shield_knockout_unsupported",
+        receipt = sm.submit_command(later, package, context=context)
+        assert receipt.status == "committed", receipt
+        assert sm.submit_command(later, package, context=context) == receipt
+        reduced = sm.read_combat_snapshot(sid, package, context=context)
+        defender = next(
+            actor
+            for actor in reduced.character_states
+            if actor.entity_id == attack.payload.target_id
         )
-        assert sm.submit_command(later, package, context=context) == refused
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == rng
-        assert sm.read_events(sid, package, context=context) == events
+        assert defender.hp_current == 0 and defender.is_alive and reduced.effect_states
+        assert FALLEN_NPC in reduced.combat_state.dead_ids
+        assert reduced.combat_state.turn_serial == before.combat_state.turn_serial
+        assert sm.read_rng_context(sid, package, context=context) != rng
+        assert sm.read_events(sid, package, context=context)[: len(events)] == events
         assert first_level_balance(sm, cast_command(session)) == 3
         handoff = replace(
-            later, command_id="second-npc-pass", payload=CombatIntentPayload(intent_type="pass")
+            later,
+            command_id="second-npc-pass",
+            payload=CombatIntentPayload(intent_type="pass"),
+            expected_world_version=reduced.world_version,
         )
         turn = sm.submit_command(handoff, package, context=context)
         assert turn.status == "committed", turn

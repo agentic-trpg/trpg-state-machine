@@ -187,8 +187,9 @@ def resume(s, target=60, source="activity"):
     return submit(s, AdvanceSessionTime(target, source), "continue." + str(target))
 
 
-def test_cancelling_a_terminal_round_domain_wait_preserves_elapsed_time(
-    tmp_path, package_data, context
+@pytest.mark.parametrize("outcome", ["cancel", "waiting"])
+def test_terminal_round_reply_preserves_elapsed_time_and_origin_receipt(
+    tmp_path, package_data, context, outcome
 ):
     from dnd_support import create, initialize
     from modern_support import modern_data, modern_loader
@@ -205,23 +206,99 @@ def test_cancelling_a_terminal_round_domain_wait_preserves_elapsed_time(
         clock = Clock()
         session = sm, sid, package, context, clock, Scheduler(clock)
         domain = ChoiceDomain(sm)
-        domain.put(sid, tick=3, outcome="cancel")
+        domain.put(sid, tick=3, outcome=outcome)
         assert initialize(sm, sid, package, context).status == "committed"
-        assert (
-            sm.submit_command(pc_attack(sm, sid, package, context), package, context=context).status
-            == "committed"
-        )
-        close = close_command(sm, sid, package, context)
-        receipt = sm.submit_command(close, package, context=context)
-        assert receipt.status == "committed"
+        attack = pc_attack(sm, sid, package, context)
+        with pytest.raises(StateMachineError) as waiting:
+            sm.submit_command(attack, package, context=context)
+        assert waiting.value.code == "time_advance_pending"
         pending = sync(session)
-        assert pending.state == "suspended"
+        assert (pending.state, pending.progress_status) == ("combat", "waiting")
         assert pending.committed_tick == 3 and pending.pending_target_tick == 6
         assert pending.time_wait is not None
-        assert send(session, reply(session)).status == "committed"
-        assert domain.row(sid)["status"] == "cancelled"
-        assert sync(session).time_wait is None and sync(session).pending_target_tick == 6
-        assert sm.submit_command(close, package, context=context) == receipt
+        snapshot = sm.read_combat_snapshot(sid, package, context=context)
+        assert snapshot.combat_state.dead_ids and not snapshot.combat_state.ended
+        assert sm.get_command_receipt(sid, attack.command_id, package, context=context) is None
+        original = sm._combat_records.turn_progress(sid)
+        assert original["phase"] == "round_time" and original["command_id"] == attack.command_id
+        rng = sm.read_rng_context(sid, package, context=context)
+
+        answer = reply(session)
+        with pytest.raises(StateMachineError) as ungranted:
+            send(session, answer, context=replace(context, can_adjudicate_checks=False))
+        assert ungranted.value.code == "unauthorized"
+        with pytest.raises(StateMachineError) as unrelated:
+            send(session, replace(answer, time_wait=None))
+        assert unrelated.value.code == "combat_phase_pending"
+        wrong_reply = replace(answer, payload=replace(answer.payload, flag_id="flag.other"))
+        with pytest.raises(StateMachineError) as wrong:
+            send(session, wrong_reply)
+        assert wrong.value.code == "unauthorized_time_wait_command"
+        assert sm._combat_records.turn_progress(sid) == original
+        assert domain.row(sid)["status"] == "waiting"
+
+        sm._conn.execute(
+            "CREATE TEMP TRIGGER fail_round_time_reply BEFORE INSERT ON command_receipts "
+            "WHEN NEW.command_id='reply' BEGIN SELECT RAISE(ABORT,'time reply fault'); END"
+        )
+        try:
+            with pytest.raises(StateMachineError) as write:
+                send(session, answer)
+            assert write.value.code == "storage_error"
+            assert sm._combat_records.turn_progress(sid) == original
+            assert sync(session) == pending
+            assert domain.row(sid)["status"] == "waiting"
+            assert sm.get_command_receipt(sid, answer.command_id, package, context=context) is None
+        finally:
+            sm._conn.execute("DROP TRIGGER fail_round_time_reply")
+
+        first = send(session, answer)
+        assert first.status == "committed"
+        assert send(session, answer) == first
+        adopted = sm._combat_records.turn_progress(sid)
+        assert adopted["original_version"] == original["original_version"]
+        assert adopted["time_target"] == original["time_target"]
+        assert (
+            adopted["execution_version"] == first.world_version == original["execution_version"] + 1
+        )
+        stale = reply(session, "stale", ref=pending.time_wait)
+        with pytest.raises(StateMachineError) as stale_reply:
+            send(session, stale)
+        assert stale_reply.value.code == "stale_time_wait"
+        reply_seqs = set(first.event_seqs)
+        if outcome == "waiting":
+            assert domain.row(sid)["status"] == "waiting"
+            assert sync(session).time_wait.version == pending.time_wait.version + 1
+            second = send(session, reply(session, "second-reply"))
+            assert second.status == "committed"
+            reply_seqs.update(second.event_seqs)
+        else:
+            assert domain.row(sid)["status"] == "cancelled"
+        released = sync(session)
+        assert released.time_wait is None and released.pending_target_tick == 6
+        assert released.committed_tick == 3
+        assert not sm.read_combat_snapshot(sid, package, context=context).combat_state.ended
+        assert sm.read_rng_context(sid, package, context=context) == rng
+
+        receipt = sm.submit_command(attack, package, context=context)
+        assert receipt.status == "committed"
+        assert sm.submit_command(attack, package, context=context) == receipt
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        assert not reply_seqs.intersection(receipt.event_seqs)
+        own_events = [
+            event
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs
+        ]
+        mechanical = [
+            event.payload["engine_event"]["type"]
+            for event in own_events
+            if event.event_type == "combat.engine_event"
+        ]
+        for kind in ("attack_rolled", "round_ended", "combat_ended"):
+            assert mechanical.count(kind) == 1
+        assert not any(event.event_type == "session.time_wait_replied" for event in own_events)
+        assert sm.read_combat_snapshot(sid, package, context=context).combat_state.ended
         later = close_command(sm, sid, package, context, "close-again")
         assert sm.submit_command(later, package, context=context).error_code == "combat_ended"
         assert sync(session).committed_tick == 6 and sync(session).progress_status == "completed"

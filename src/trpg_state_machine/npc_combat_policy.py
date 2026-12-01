@@ -10,6 +10,7 @@ from hashlib import sha256
 
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 
+from .choice_models import ChoiceRespondOperationPayload
 from .commands import TypedCommand
 from .errors import StateMachineError
 from .models import TrustedContext
@@ -38,9 +39,15 @@ class NPCCombatPolicyRuntime:
             for receipt in receipts:
                 if receipt.status != "committed":
                     continue
-                for seq in receipt.event_seqs:
+                source_id = receipt.resolution_command_id or receipt.command_id
+                event_seqs = receipt.event_seqs
+                if receipt.resolution_command_id is not None:
+                    response = self._session_runtime.receipt(session_id, source_id)
+                    if response is not None and response.status == "committed":
+                        event_seqs = response.event_seqs
+                for seq in event_seqs:
                     event = self._read_event(session_id, seq)
-                    if event.source_command_id != receipt.command_id:
+                    if event.source_command_id not in (receipt.command_id, source_id):
                         raise StateMachineError(
                             "invalid_event", "Policy receipt event has another command source"
                         )
@@ -110,6 +117,7 @@ class NPCCombatPolicyRuntime:
         policy = self._enemy_policy(session_id, npc_id, package, context)
         stage_prefix = f"npc-policy:{expected_combat_id}:{expected_turn_serial}:"
         with self._transaction():
+            progress = self._combat_records.turn_progress(session_id)
             keys = tuple(
                 row[0]
                 for row in self._conn.execute(
@@ -118,6 +126,25 @@ class NPCCombatPolicyRuntime:
                     (session_id, stage_prefix, stage_prefix + "\U0010ffff"),
                 )
             )
+        if progress is not None and progress["command_id"].startswith(stage_prefix):
+            if (
+                progress["combat_id"] != expected_combat_id
+                or progress["actor_id"] != npc_id
+                or progress["payload_json"] is None
+                or progress["command_id"].rsplit(":", 2)[-2]
+                != sha256(attack_id.encode("utf-8")).hexdigest()[:16]
+            ):
+                raise StateMachineError("invalid_command", "NPC policy has different saved work")
+            pending = TypedCommand(
+                session_id,
+                progress["command_id"],
+                npc_id,
+                "combat.intent",
+                CombatIntentPayload.model_validate_json(progress["payload_json"]),
+                progress["original_version"],
+            )
+            self.submit_command(pending, package, context=context)
+            keys = (*keys, pending.command_id)
         prefixes = {key.rsplit(":", 1)[0] for key in keys}
         if len(prefixes) > 1:
             raise StateMachineError("policy_changed", "Multiple policies used one enemy Turn")
@@ -139,13 +166,63 @@ class NPCCombatPolicyRuntime:
             prefix = f"{stage_prefix}{meta_version}:{mode}:{attack_hash}"
         else:
             return EnemyTurnResult("no_policy", (), expected_turn_serial, None)
+        attempts = (
+            int(key.rsplit(":attack-", 1)[-1])
+            for key in keys
+            if key.startswith(f"{prefix}:attack-")
+        )
+        attempt = max(attempts, default=0)
+        attack_step = f"attack-{attempt}" if attempt else "attack"
+        stage_keys = {step: f"{prefix}:{step}" for step in ("move", "pass")}
+        stage_keys["attack"] = f"{prefix}:{attack_step}"
         prior = {
-            step: self.get_command_receipt(session_id, f"{prefix}:{step}", package, context=context)
-            for step in ("move", "attack", "pass")
+            step: self.get_command_receipt(session_id, key, package, context=context)
+            for step, key in stage_keys.items()
         }
+        abandoned = prior["attack"]
+        if (
+            abandoned is not None
+            and abandoned.status == "rejected"
+            and abandoned.error_code == "choice_closed"
+            and abandoned.historical_choice is not None
+            and abandoned.historical_choice.choice_kind == "combat.shield_reaction"
+        ):
+            prior["attack"] = None
+            stage_keys["attack"] = f"{prefix}:attack-{attempt + 1}"
         receipts = [prior[step] for step in ("move", "attack", "pass") if prior[step] is not None]
         if any(receipt.actor_id != npc_id for receipt in receipts):
             raise StateMachineError("unauthorized", "Policy receipt belongs to another NPC")
+        attack = prior["attack"]
+        if (
+            progress is not None
+            and attack is not None
+            and attack.resolution_command_id == progress["command_id"]
+        ):
+            # The defender's answer already committed the attack. Complete only
+            # its saved shared phase, including any handoff past this NPC Turn.
+            prompt = attack.historical_choice
+            if (
+                prompt is None
+                or progress["combat_id"] != expected_combat_id
+                or progress["actor_id"] != prompt.authorized_responder
+                or progress["payload_json"] is None
+            ):
+                raise StateMachineError("invalid_command", "Saved Shield answer differs")
+            payload = ChoiceRespondOperationPayload(**json.loads(progress["payload_json"]))
+            if payload.pending_operation_id != attack.command_id:
+                raise StateMachineError("invalid_command", "Saved Shield answer differs")
+            self.submit_command(
+                TypedCommand(
+                    session_id,
+                    progress["command_id"],
+                    progress["actor_id"],
+                    "choice.respond",
+                    payload,
+                    progress["original_version"],
+                ),
+                package,
+                context=context,
+            )
         if prior["pass"] is not None:
             return EnemyTurnResult(
                 "completed"
@@ -195,7 +272,7 @@ class NPCCombatPolicyRuntime:
                 or combat.initiative_ids[combat.current_turn_index] != npc_id
             ):
                 return EnemyTurnResult("turn_changed", tuple(receipts), serial, meta_version)
-            key = f"{prefix}:{step}"
+            key = stage_keys[step]
             if self._enemy_policy(session_id, npc_id, package, context) != (
                 prefix.rsplit(":", 2)[-2],
                 meta_version,

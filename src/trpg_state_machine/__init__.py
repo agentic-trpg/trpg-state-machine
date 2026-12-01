@@ -23,6 +23,7 @@ from .choice_models import (
 )
 from .combat import (
     CombatOpponent,
+    CombatTurnStatus,
     DistanceWithdrawal,
     EncounterRegion,
     InitializeCombat,
@@ -199,6 +200,7 @@ __all__ = [
     "CombatWithdraw",
     "CombatOpportunity",
     "CombatOpponent",
+    "CombatTurnStatus",
     "EncounterRegion",
     "DistanceWithdrawal",
     "CommandReceipt",

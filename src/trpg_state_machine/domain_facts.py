@@ -7,6 +7,7 @@ Rules metadata edits have a closed field set matching the pinned adapter.
 
 import json
 from collections import defaultdict, deque
+from dataclasses import asdict
 from uuid import uuid4
 
 from dnd5e_engine.activities.passive_stats import CombatantSenses, interpret_passive_stats
@@ -30,7 +31,7 @@ from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 from pydantic import TypeAdapter
 
-from .combat import DistanceWithdrawal, EncounterRegion
+from .combat import CombatTurnStatus, DistanceWithdrawal, EncounterRegion
 from .errors import StateMachineError
 from .item_recharge import next_item_dawn
 from .item_units import core_item_id, item_unit_from_row, valid_item_unit
@@ -418,6 +419,17 @@ class CharacterFacts:
             "WHERE session_id=? AND actor_id=?",
             ("$." + field, canonical_json(value), sid, actor_id),
         )
+
+    def set_opening_initiative(self, sid, actor_id, total):
+        """Store one verified initiative total during encounter initialization."""
+        self.store.require_write()
+        changed = self._conn.execute(
+            "UPDATE mechanical_actors SET state_json=json_set(state_json,'$.initiative',json(?)) "
+            "WHERE session_id=? AND actor_id=?",
+            (canonical_json(total), sid, actor_id),
+        )
+        if changed.rowcount != 1:
+            raise StateMachineError("invalid_mechanical_state", "Participant facts are missing")
 
     def set_held_weapon(self, sid, actor_id, instance_id, grip):
         """Persist one approved hand-binding transition in the command's write scope.
@@ -3571,6 +3583,24 @@ class CombatRecords:
         """Return the combat-records connection."""
         return self.store.connection
 
+    def turn_status(self, sid, world_version):
+        """Read the committed cursor and phase for this Session's authorized caller."""
+        row = self._conn.execute(
+            "SELECT c.combat_id, json_extract(c.state_json,'$.round_number'),"
+            " json_extract(c.state_json,'$.turn_serial'),"
+            " json_extract(c.state_json,'$.initiative_ids[' ||"
+            " json_extract(c.state_json,'$.current_turn_index') || ']'),"
+            " CASE WHEN json_extract(c.state_json,'$.ended') = 1 THEN 'ended'"
+            " ELSE coalesce(p.phase,'action') END"
+            " FROM combats AS c LEFT JOIN combat_turn_progress AS p USING(session_id,combat_id)"
+            " WHERE c.session_id=?",
+            (sid,),
+        ).fetchone()
+        if row is None:
+            return None
+        combat_id, round_number, serial, actor_id, phase = row
+        return CombatTurnStatus(combat_id, world_version, round_number, serial, actor_id, phase)
+
     def initialize(self, sid, snapshot, *, process_id, withdrawal=None, end_condition_id=None):
         """Store mechanics and fixed encounter policies, replacing only an ended encounter."""
         self.store.require_write()
@@ -3624,6 +3654,137 @@ class CombatRecords:
         if changed.rowcount != 1:
             raise StateMachineError("combat_already_active", "An encounter is already active")
 
+    def turn_progress(self, sid):
+        """Read the sole unfinished combat command by Session identity."""
+        saved = self._conn.execute(
+            "SELECT * FROM combat_turn_progress WHERE session_id=?", (sid,)
+        ).fetchone()
+        return dict(saved) if saved is not None else None
+
+    def validate_turn_progress(self, row, combat):
+        """Bind saved work to the current encounter, version and actual phase."""
+        progress = self.turn_progress(row["session_id"])
+        if progress is None:
+            return None
+        phase = progress["phase"]
+        actor = combat.initiative_ids[combat.current_turn_index]
+        ended_current = combat.last_ended_turn == (combat.round_number, actor)
+        if (
+            combat.ended
+            or progress["combat_id"] != combat.combat_id
+            or progress["execution_version"] != row["world_version"]
+            or progress["start_event_seq"] > row["event_seq"]
+            or (phase in ("turn_start", "turn_end") and ended_current)
+            or (
+                phase in ("round_time", "closure")
+                and (
+                    combat.last_ended_turn is None
+                    or combat.last_ended_turn[0] != combat.round_number
+                )
+            )
+            or phase == "turn_start"
+            and (
+                actor in combat.dead_ids
+                or actor == combat.departed_actor_id
+                or (progress["opening"] and (combat.turn_serial != 1 or combat.last_ended_turn))
+                or (not progress["opening"] and combat.last_ended_turn is None)
+            )
+        ):
+            raise StateMachineError("invalid_mechanical_state", "Saved combat phase differs")
+        return progress
+
+    def begin_turn_progress(
+        self,
+        command,
+        fingerprint,
+        *,
+        original_version,
+        combat_id,
+        phase,
+        start_event_seq,
+        execution_version,
+        opening=False,
+        reason=None,
+        condition_id=None,
+        withdrawal=None,
+    ):
+        """Bind the original command in the same write scope as its accepting step."""
+        self.store.require_write()
+        if self.active_id(command.session_id) != combat_id or self.turn_progress(
+            command.session_id
+        ):
+            raise StateMachineError("version_conflict", "Combat flow already changed")
+        payload = None
+        if command.command_type == "combat.intent":
+            payload = command.payload.model_dump_json()
+        elif command.command_type == "choice.respond":
+            payload = canonical_json(asdict(command.payload))
+        self._conn.execute(
+            "INSERT INTO combat_turn_progress "
+            "(session_id,combat_id,command_id,actor_id,fingerprint,original_version,"
+            "execution_version,start_event_seq,phase,opening,reason,condition_id,"
+            "withdrawal_json,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                command.session_id,
+                combat_id,
+                command.command_id,
+                command.actor_id,
+                fingerprint,
+                original_version,
+                execution_version,
+                start_event_seq,
+                phase,
+                int(opening),
+                reason,
+                condition_id,
+                canonical_json(withdrawal) if withdrawal is not None else None,
+                payload,
+            ),
+        )
+
+    def continue_turn_progress(
+        self,
+        progress,
+        execution_version,
+        phase,
+        *,
+        time_target=None,
+        reason=None,
+        seen=(),
+        withdrawal=None,
+    ):
+        """Advance one saved operation after its world state has been staged."""
+        self.store.require_write()
+        applied = self._conn.execute(
+            "UPDATE combat_turn_progress SET execution_version=?,phase=?,opening=0,"
+            "time_target=?,reason=?,withdrawal_json=?,seen_json=? "
+            "WHERE session_id=? AND command_id=? AND execution_version=?",
+            (
+                execution_version,
+                phase,
+                time_target,
+                reason,
+                canonical_json(withdrawal) if withdrawal is not None else None,
+                canonical_json(seen),
+                progress["session_id"],
+                progress["command_id"],
+                progress["execution_version"],
+            ),
+        )
+        if applied.rowcount != 1:
+            raise StateMachineError("version_conflict", "Combat flow advanced concurrently")
+
+    def finish_turn_progress(self, progress):
+        """Consume pending work when its final receipt joins the write scope."""
+        self.store.require_write()
+        applied = self._conn.execute(
+            "DELETE FROM combat_turn_progress "
+            "WHERE session_id=? AND command_id=? AND execution_version=?",
+            (progress["session_id"], progress["command_id"], progress["execution_version"]),
+        )
+        if applied.rowcount != 1:
+            raise StateMachineError("version_conflict", "Combat flow advanced concurrently")
+
     def active_end_condition(self, sid):
         """Read the registered policy identity fixed for the active encounter."""
         row = self._conn.execute(
@@ -3666,7 +3827,7 @@ class CombatRecords:
         )
 
     def withdraw_participant(self, sid, combat_id, actor_id, next_actor):
-        """Remove an opponent from live mechanics after the bound evaluator's handoff."""
+        """Remove an opponent after its actual TurnEnd while retaining the next slot."""
         self.store.require_write()
         row = self._conn.execute(
             "SELECT state_json FROM combats WHERE session_id=? AND combat_id=?",
@@ -3692,7 +3853,6 @@ class CombatRecords:
                 identity for identity in state["encounter_ids"] if identity != actor_id
             ],
             "current_turn_index": remaining.index(next_actor),
-            "last_ended_turn": None,
         }
         for field in (
             "movement_ledgers",

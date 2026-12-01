@@ -91,8 +91,15 @@ class SessionAccess:
         """Return the shared authorization connection."""
         return self.store.connection
 
-    def _session(self, session_id: str, package: AdventurePackage, context: TrustedContext):
-        """Read the Session and verify ownership and Package pin."""
+    def _session(
+        self,
+        session_id: str,
+        package: AdventurePackage,
+        context: TrustedContext,
+        *,
+        require_combat_writer=True,
+    ):
+        """Read the authorized Session and fence active combat writes."""
         _trusted(context)
         if not isinstance(package, AdventurePackage):
             raise StateMachineError("invalid_request", "An approved package is required")
@@ -104,6 +111,8 @@ class SessionAccess:
         if (row["principal_id"], row["player_id"]) != (context.principal_id, context.player_id):
             raise StateMachineError("unauthorized", "Context does not control this session")
         self._check_package_pin(row, package)
+        if require_combat_writer:
+            self.store.combat_writer.guard(session_id)
         return row
 
     def _check_package_pin(self, row, package):
@@ -289,6 +298,12 @@ class SessionAccess:
                     ":", 5
                 )
                 combat_id = combat_key.removeprefix("npc-policy:")
+                retry = None
+                if step.startswith("attack-"):
+                    retry = int(step.removeprefix("attack-"))
+                    if retry < 1 or step != f"attack-{retry}":
+                        raise ValueError
+                    step = "attack"
                 if (
                     not combat_id
                     or mode not in ("engage", "hold")
@@ -313,12 +328,43 @@ class SessionAccess:
                 expected_serial, expected_version = int(serial), int(version)
             except ValueError as exc:
                 raise StateMachineError("invalid_command", "Invalid NPC policy command") from exc
-            state = self._conn.execute(
-                "SELECT npc_state_version FROM npc_states WHERE session_id=? AND npc_id=?",
-                (command.session_id, command.actor_id),
-            ).fetchone()
             grant = self._conn.execute(
                 "SELECT 1 FROM npc_access WHERE session_id=? AND observer_id=?",
+                (command.session_id, command.actor_id),
+            ).fetchone()
+            if grant is None:
+                raise StateMachineError("policy_changed", "NPC policy control was revoked")
+            final = self._conn.execute(
+                "SELECT 1 FROM command_receipts WHERE session_id=? AND command_id=? "
+                "AND json_extract(receipt_json,'$.actor_id')=? "
+                "AND json_extract(receipt_json,'$.status')='committed'",
+                (command.session_id, command.command_id, command.actor_id),
+            ).fetchone()
+            if final is not None:
+                return
+            continuing = self._conn.execute(
+                "SELECT 1 FROM combat_turn_progress WHERE session_id=? AND combat_id=? "
+                "AND command_id=? AND actor_id=?",
+                (command.session_id, combat_id, command.command_id, command.actor_id),
+            ).fetchone()
+            if continuing is not None:
+                return
+            if retry is not None:
+                prior_step = "attack" if retry == 1 else f"attack-{retry - 1}"
+                prior_key = command.command_id.rsplit(":", 1)[0] + ":" + prior_step
+                previous = self._conn.execute(
+                    "SELECT 1 FROM command_receipts WHERE session_id=? AND command_id=? "
+                    "AND json_extract(receipt_json,'$.actor_id')=? "
+                    "AND json_extract(receipt_json,'$.historical_choice.choice_kind')"
+                    "='combat.shield_reaction'",
+                    (command.session_id, prior_key, command.actor_id),
+                ).fetchone()
+                if previous is None:
+                    raise StateMachineError(
+                        "invalid_command", "NPC attack retry has no prior window"
+                    )
+            state = self._conn.execute(
+                "SELECT npc_state_version FROM npc_states WHERE session_id=? AND npc_id=?",
                 (command.session_id, command.actor_id),
             ).fetchone()
             goal = self._conn.execute(
@@ -333,8 +379,7 @@ class SessionAccess:
             ).fetchone()
             goal_data = json.loads(goal[0]) if goal is not None else None
             if (
-                grant is None
-                or state is None
+                state is None
                 or state[0] != expected_version
                 or goal_data is None
                 or goal_data.get("status") != "active"

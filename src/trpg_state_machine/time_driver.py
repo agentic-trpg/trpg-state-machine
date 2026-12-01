@@ -1,56 +1,29 @@
 """Small same-thread Runtime component; no thread, business rules or clock writes."""
 
 import asyncio
-import hashlib
-import os
-from contextlib import ExitStack
 from fractions import Fraction
-from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
 
 from .errors import StateMachineError
+from .session_file_lock import SessionFileLock
 from .time_binding import MAX_TICK, TimeBinding
 from .time_coordination import AdvanceSessionTime
 
 
-class _DriverLock:
+class _DriverLock(SessionFileLock):
     """Local OS ownership, released on process death. No persisted monotonic epoch."""
 
     @staticmethod
-    def path(database, sid):
+    def path(database, sid, namespace="time"):
         """Build the driver lock path from database and Session identity."""
-        key = hashlib.sha256(sid.encode()).hexdigest()[:32]
-        return Path(database).with_name(Path(database).name + f".time-{key}.lock")
+        return SessionFileLock.path(database, sid, namespace)
 
     def __init__(self, database, sid):
         """Acquire the process-shared driver lock and prepare resource cleanup."""
-        self.resources = ExitStack()
-        self.file = self.resources.enter_context(self.path(database, sid).open("a+b"))
-        self.file.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                self.file.seek(0, os.SEEK_END)
-                if self.file.tell() == 0:
-                    self.file.write(b"\0")
-                    self.file.flush()
-                self.file.seek(0)
-                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            self.resources.close()
-            raise StateMachineError(
-                "time_driver_owned", "Session already has a realtime driver"
-            ) from exc
-
-    def close(self):
-        """Release driver lock resources."""
-        self.resources.close()
+        super().__init__(
+            database, sid, "time", "time_driver_owned", "Session already has a realtime driver"
+        )
 
 
 class TimeDriver:
@@ -86,6 +59,7 @@ class TimeDriver:
             if sid in self.time.drivers:
                 raise StateMachineError("time_driver_owned", "Session already has a driver")
             with runtime.store.transaction(write=True):
+                runtime.combat_writer.guard(sid)
                 self.time.invalidate(sid, remainder=self.time.run(sid)["remainder"])
             self.time.drivers[sid] = self
             self.refresh()

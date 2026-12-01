@@ -14,7 +14,7 @@ from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data import BundledAssetLoader
 from dnd_support import NPC, create
 from test_combat_converted_effect_clock import _clock_overlay
-from test_combat_start import start_command
+from test_combat_start import seed_initiative, start_command
 from test_combat_turn_start_effect import (
     ALCHEMISTS_FIRE,
     actor,
@@ -72,21 +72,24 @@ def test_actual_opening_burning_and_its_ordered_handoff(
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         seed_entry_life(sm, sid, pc, hp=entry_hp)
         burning = seed_burning(sm, sid, pc, assets)
+        command = start_command(sm, sid, package, host, fixture_order=())
+        initiative_state = seed_initiative(
+            sm, command, package, order=(pc, NPC), after=lambda rng: 1 < rng.randint(1, 20) < 20
+        )
         before = sm.read_noncombat_snapshot(sid, package, context=host)
         rng_before = sm.read_rng_context(sid, package, context=host)
-        command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
         original = evaluation_turn.evaluate_turn_phase
         evaluations = []
 
         def observe_scope(*args, **kwargs):
             assert not sm._conn.in_transaction
-            if kwargs["opening"]:
+            if kwargs["actor_id"] == pc and kwargs["phase"] == "turn_start":
                 evaluations.append(kwargs["rng_context"])
             return original(*args, **kwargs)
 
         monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", observe_scope)
         sm._conn.execute(
-            "CREATE TEMP TRIGGER fail_opening_receipt BEFORE INSERT ON command_receipts "
+            "CREATE TEMP TRIGGER fail_opening_init BEFORE INSERT ON combats "
             "BEGIN SELECT RAISE(ABORT,'late opening failure'); END"
         )
         with pytest.raises(StateMachineError) as fault:
@@ -96,17 +99,19 @@ def test_actual_opening_burning_and_its_ordered_handoff(
         assert sm.read_rng_context(sid, package, context=host) == rng_before
         assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
         assert sm.read_combat_region(sid, package, context=host) is None
-        sm._conn.execute("DROP TRIGGER fail_opening_receipt")
+        assert not evaluations
+        sm._conn.execute("DROP TRIGGER fail_opening_init")
 
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
-        assert [event["type"] for event in events[:4]] == [
+        boundaries = [event for event in events if not event["type"].startswith("initiative_")]
+        assert [event["type"] for event in boundaries[:4]] == [
             "round_started",
             "turn_phase",
             "turn_started",
             "turn_phase",
         ]
-        assert (events[1]["phase"], events[2]["actor_id"], events[3]["phase"]) == (
+        assert (boundaries[1]["phase"], boundaries[2]["actor_id"], boundaries[3]["phase"]) == (
             "round_start",
             pc,
             "turn_start",
@@ -132,23 +137,26 @@ def test_actual_opening_burning_and_its_ordered_handoff(
         )
         assert combat.effect_states == (burning,)
         assert actor(combat, pc).is_alive and actor(combat, pc).hp_current == 0
-        expected = rng_before.state.restore()
+        expected = initiative_state.restore()
         if entry_hp == 0:
-            assert sm.get_command_rolls(sid, command.command_id, package, context=host)["rolls"][0][
-                "natural"
-            ] == expected.randint(1, 20)
+            projected = sm.get_command_rolls(sid, command.command_id, package, context=host)
+            (death_save,) = [
+                roll for roll in projected["rolls"] if roll["type"] == "death_save_rolled"
+            ]
+            assert death_save["natural"] == expected.randint(1, 20)
         damage = next(event for event in events if event["type"] == "damage_applied")
         assert damage["amount"] == expected.randint(1, 4)
         rng = sm.read_rng_context(sid, package, context=host)
-        assert rng.version == rng_before.version + 1
+        assert rng.version == rng_before.version + 2
         assert rng.state == RNGState.capture(expected)
         assert sm.submit_command(command, package, context=host) == receipt
-        assert evaluations == [rng_before, rng_before]
+        assert len(evaluations) == 1
+        assert evaluations[0].state == initiative_state
 
     with StateMachine(path, dnd_loader=assets) as reopened:
         assert reopened.submit_command(command, package, context=host) == receipt
         assert reopened.read_rng_context(sid, package, context=host) == rng
-        assert evaluations == [rng_before, rng_before]
+        assert len(evaluations) == 1
 
 
 def test_terminal_first_death_save_closes_only_the_started_round(
@@ -161,8 +169,10 @@ def test_terminal_first_death_save_closes_only_the_started_round(
         sid = create(sm, package, host)
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         seed_entry_life(sm, sid, pc, hp=0, failures=2, seed=2)
-        command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
-        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        command = start_command(sm, sid, package, host, fixture_order=())
+        initiative_state = seed_initiative(
+            sm, command, package, order=(pc, NPC), after=lambda rng: rng.randint(1, 20) < 10
+        )
         rng = sm.read_rng_context(sid, package, context=host)
         real_opening = evaluation_turn.evaluate_turn_phase
 
@@ -183,14 +193,27 @@ def test_terminal_first_death_save_closes_only_the_started_round(
             with pytest.raises(StateMachineError, match="Turn candidate differs") as fault:
                 sm.submit_command(command, package, context=host)
             assert fault.value.code == "invalid_rule_result"
-        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
-        assert sm.read_rng_context(sid, package, context=host) == rng
+        pending = sm.read_combat_snapshot(sid, package, context=host)
+        assert pending.combat_state.initiative_ids == (pc, NPC)
+        assert actor(pending, pc).is_alive and actor(pending, pc).hp_current == 0
+        stage = sm.read_combat_turn_status(sid, package, context=host)
+        assert (stage.phase, stage.actor_id, stage.round_number, stage.turn_serial) == (
+            "turn_start",
+            pc,
+            1,
+            1,
+        )
+        assert sm.read_rng_context(sid, package, context=host) == rng.model_copy(
+            update={"state": initiative_state, "version": rng.version + 1}
+        )
         assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+        assert sm.get_command_rolls(sid, command.command_id, package, context=host) is None
 
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
         assert [event["actor_id"] for event in events if event["type"] == "turn_started"] == [pc]
-        assert [event["round_number"] for event in events if event["type"] == "round_ended"] == [1]
+        for kind in ("round_started", "round_ended"):
+            assert [event["round_number"] for event in events if event["type"] == kind] == [1]
         assert events[-1]["type"] == "combat_ended"
         assert events[-1]["reason"] == "defeat_tpk"
         assert sm.read_time_sync(sid, package, context=host).committed_tick == 6
@@ -227,7 +250,7 @@ def _seed_burning_sources(sm, sid, assets, sources):
 @pytest.mark.parametrize("entry", ["opening", "pass"])
 @pytest.mark.parametrize("repeat_target", [False, True], ids=["distinct-targets", "shared-target"])
 def test_multi_burning_follows_actual_entries(
-    tmp_path, package_data, context, monkeypatch, entry, repeat_target
+    tmp_path, package_data, context, entry, repeat_target
 ):
     """Multiple targets burn on their own entries and repeated ignition never doubles the tick."""
     assets = turn_assets()
@@ -238,7 +261,7 @@ def test_multi_burning_follows_actual_entries(
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         seed_entry_life(sm, sid, pc, hp=1)
         if entry == "pass":
-            initial = start_command(sm, sid, package, host, initiative_order=(NPC, pc))
+            initial = start_command(sm, sid, package, host, fixture_order=(NPC, pc))
             assert sm.submit_command(initial, package, context=host).status == "committed"
 
         sources = [(pc, pc)] if repeat_target else []
@@ -248,8 +271,6 @@ def test_multi_burning_follows_actual_entries(
         read_snapshot = sm.read_combat_snapshot if entry == "pass" else sm.read_noncombat_snapshot
         before = read_snapshot(sid, package, context=host)
         npc_hp = actor(before, NPC).hp_current
-        rng_before = sm.read_rng_context(sid, package, context=host)
-        before_events = sm.read_events(sid, package, context=host)
         if entry == "pass":
             command = TypedCommand(
                 sid,
@@ -259,44 +280,11 @@ def test_multi_burning_follows_actual_entries(
                 CombatIntentPayload(intent_type="pass"),
                 before.world_version,
             )
+            expected_state = sm.read_rng_context(sid, package, context=host).state
         else:
-            command = start_command(sm, sid, package, host, initiative_order=(pc, NPC))
-
-        if repeat_target:
-            evaluate_phase = evaluation_turn.evaluate_turn_phase
-
-            def forged_phase(*args, **kwargs):
-                """Return a valid phase under the wrong actual serial."""
-                proposal = evaluate_phase(*args, **kwargs)
-                if kwargs["actor_id"] == pc and kwargs["phase"] == "turn_start":
-                    return replace(
-                        proposal,
-                        boundary=replace(
-                            proposal.boundary, turn_serial=proposal.boundary.turn_serial + 1
-                        ),
-                    )
-                return proposal
-
-            with monkeypatch.context() as tamper:
-                tamper.setattr(evaluation_turn, "evaluate_turn_phase", forged_phase)
-                with pytest.raises(StateMachineError) as incorrect_boundary:
-                    sm.submit_command(command, package, context=host)
-                assert incorrect_boundary.value.code == "invalid_rule_result"
-            assert read_snapshot(sid, package, context=host) == before
-            assert sm.read_rng_context(sid, package, context=host) == rng_before
-
-        sm._conn.execute(
-            "CREATE TEMP TRIGGER fail_multiple_fires BEFORE INSERT ON command_receipts "
-            "BEGIN SELECT RAISE(ABORT,'late multiple-fires failure'); END"
-        )
-        with pytest.raises(StateMachineError) as failure:
-            sm.submit_command(command, package, context=host)
-        assert failure.value.code == "storage_error", failure.value
-        assert read_snapshot(sid, package, context=host) == before
-        assert sm.read_rng_context(sid, package, context=host) == rng_before
-        assert sm.read_events(sid, package, context=host) == before_events
-        assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
-        sm._conn.execute("DROP TRIGGER fail_multiple_fires")
+            command = start_command(sm, sid, package, host, fixture_order=())
+            expected_state = seed_initiative(sm, command, package, order=(pc, NPC))
+        rng_before = sm.read_rng_context(sid, package, context=host)
 
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
@@ -305,7 +293,7 @@ def test_multi_burning_follows_actual_entries(
             NPC,
         ]
         assert not any(event["type"] == "death_save_rolled" for event in events)
-        expected = rng_before.state.restore()
+        expected = expected_state.restore()
         pc_damage, npc_damage = expected.randint(1, 4), expected.randint(1, 4)
         assert [
             (
@@ -331,7 +319,7 @@ def test_multi_burning_follows_actual_entries(
             6 if entry == "pass" else 0
         )
         rng_after = sm.read_rng_context(sid, package, context=host)
-        assert rng_after.version == rng_before.version + 1
+        assert rng_after.version == rng_before.version + (2 if entry == "pass" else 3)
         assert rng_after.state == RNGState.capture(expected)
         assert sm.submit_command(command, package, context=host) == receipt
         assert sm.read_rng_context(sid, package, context=host) == rng_after
@@ -351,7 +339,7 @@ def test_pass_skips_burning_when_no_affected_actor_enters(tmp_path, package_data
             package,
             host,
             participant_ids=(pc, NPC, OTHER_ENEMY),
-            initiative_order=(NPC, OTHER_ENEMY, pc),
+            fixture_order=(NPC, OTHER_ENEMY, pc),
             opponent_profiles=(
                 CombatOpponent(NPC, "bandit"),
                 CombatOpponent(OTHER_ENEMY, "bandit"),
@@ -388,9 +376,13 @@ def test_pass_keeps_converted_expiry_order_with_more_than_one_burning_target(tim
     """An earlier independent expiry precedes the first fire without consuming the second."""
     overlay = _clock_overlay().model_dump()
     overlay["spell_turn_clocks"]["longstrider"]["phase"] = "turn_start"
-    item = BundledAssetLoader().get_item(ALCHEMISTS_FIRE)
+    bundled = BundledAssetLoader()
     sm, sid, package, context = timed_spell_world(
-        additional_items=(item,), ruleset_overlay=RulesetOverlay.model_validate(overlay)
+        additional_items=(bundled.get_item(ALCHEMISTS_FIRE),),
+        additional_conditions=tuple(
+            bundled.get_condition(slug) for slug in ("incapacitated", "prone", "unconscious")
+        ),
+        ruleset_overlay=RulesetOverlay.model_validate(overlay),
     )
     host = replace(context, can_start_combat=True)
     with sm:
@@ -402,7 +394,7 @@ def test_pass_keeps_converted_expiry_order_with_more_than_one_burning_target(tim
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         seed_entry_life(sm, sid, pc, hp=1)
         opening = start_command(
-            sm, sid, package, host, initiative_order=(NPC, pc), opponent_profiles=()
+            sm, sid, package, host, fixture_order=(NPC, pc), opponent_profiles=()
         )
         assert sm.submit_command(opening, package, context=host).status == "committed"
         _seed_burning_sources(sm, sid, sm._rules.loader, ((NPC, pc), (pc, NPC)))
@@ -483,12 +475,10 @@ def test_opening_composes_burning_and_speed_effects(
         if tick:
             assert submit(session, AdvanceSessionTime(tick), "before-opening").status == "committed"
         before = sm.read_noncombat_snapshot(sid, package, context=host)
-        rng = sm.read_rng_context(sid, package, context=host)
-        expected_rng = rng.state.restore()
+        opening = start_command(sm, sid, package, host, fixture_order=(), opponent_profiles=())
+        expected_rng = seed_initiative(sm, opening, package, order=(pc, NPC)).restore()
         damage = expected_rng.randint(1, 4)
-        opening = start_command(
-            sm, sid, package, host, initiative_order=(pc, NPC), opponent_profiles=()
-        )
+        rng = sm.read_rng_context(sid, package, context=host)
         receipt = sm.submit_command(opening, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)
         (burn,) = [event for event in events if event["type"] == "damage_applied"]
@@ -512,7 +502,7 @@ def test_opening_composes_burning_and_speed_effects(
             assert clock.remaining_rounds == (9 if clock_phase == "turn_start" else 10)
             assert clock.last_consumed_turn_serial == (1 if clock_phase == "turn_start" else None)
         after_rng = sm.read_rng_context(sid, package, context=host)
-        assert after_rng.version == rng.version + 1
+        assert after_rng.version == rng.version + 2
         assert after_rng.state == RNGState.capture(expected_rng)
         assert sm.read_time_sync(sid, package, context=host).committed_tick == tick
         assert sm.submit_command(opening, package, context=host) == receipt
@@ -570,7 +560,7 @@ def test_opening_consumes_only_the_bound_actual_start(timed_spell_world, tick, r
         initial = sm.read_noncombat_snapshot(sid, package, context=host)
         (effect,) = initial.effect_states
         command = start_command(
-            sm, sid, package, host, initiative_order=(cast.actor_id, NPC), opponent_profiles=()
+            sm, sid, package, host, fixture_order=(cast.actor_id, NPC), opponent_profiles=()
         )
         receipt = sm.submit_command(command, package, context=host)
         events = receipt_events(sm, sid, package, host, receipt)

@@ -635,25 +635,36 @@ class StateMachine(
     def save_session(
         self, session_id: str, package: AdventurePackage, *, context: TrustedContext
     ) -> SessionSnapshot:
-        """All changes are already durable; verify/read the current committed save.
+        """Validate and read the current committed Session in its original database."""
+        return self._save_session(session_id, package, context=context)
 
-        No mutable snapshot is accepted and no checkpoint/event/Meta commit is made.
-        """
+    def _save_session(self, session_id, package, *, context, noncombat_only=False):
+        """Read the validated save, with the narrower rule for named checkpoints."""
         with self._transaction():
             row = self._session(session_id, package, context)
-            self._require_noncombat_save(row)
-            self.scene_lifecycle.validate_initialized(row, package)
-            self._world._assert_spatial_consistency(session_id, package)
-            if row["ruleset_id"] == "dnd-2024-srd-5.2.1" and not package.legacy_audit_only:
-                self._rules._verify_dnd_binding(package, row)
-                if row["mechanical_schema_version"] is not None:
-                    self._rules.validate_saved_mechanics(row)
-                    self._session_runtime.rng_context(row)
-            snapshot = self._snapshot(row, package)
-            self._session_runtime.prepare_scene_maps(
-                session_id, (row["current_scene_id"],), self._world_facts.maps
-            )
-            return snapshot
+            if noncombat_only:
+                self._require_noncombat_save(row)
+            encounter = self._store.combat_writer.encounter(session_id)
+            return self._read_committed_save(row, package, encounter)
+
+    def _read_committed_save(self, row, package, encounter):
+        """Validate persisted foundations and materialize a detached Session view."""
+        from .combat_recovery import validate_combat_save
+
+        sid = row["session_id"]
+        self.scene_lifecycle.validate_initialized(row, package)
+        self._world._assert_spatial_consistency(sid, package)
+        if row["ruleset_id"] == "dnd-2024-srd-5.2.1" and not package.legacy_audit_only:
+            self._rules._verify_dnd_binding(package, row)
+            if row["mechanical_schema_version"] is not None:
+                self._rules.validate_saved_mechanics(row)
+                self._session_runtime.rng_context(row)
+        validate_combat_save(self, row, package, encounter)
+        snapshot = self._snapshot(row, package)
+        self._session_runtime.prepare_scene_maps(
+            sid, (row["current_scene_id"],), self._world_facts.maps
+        )
+        return snapshot
 
     def create_checkpoint(
         self,
@@ -685,15 +696,32 @@ class StateMachine(
     def resume_session(
         self, session_id: str, package: AdventurePackage, *, context: TrustedContext
     ) -> SessionSnapshot:
-        """Resume the persisted noncombat foundation, without replaying templates."""
+        """Resume committed Session facts and adopt eligible active combat ownership."""
         if self._store.memory.paused or session_id in self._store.memory.paused_sessions:
             driver = self._session_runtime.time.drivers.get(session_id)
             if driver is not None:
                 driver.close()
             self.environment.release_session(session_id)
             with self._store.reconciliation(session_id):
-                return self.save_session(session_id, package, context=context)
-        return self.save_session(session_id, package, context=context)
+                return self._resume_committed_session(session_id, package, context)
+        return self._resume_committed_session(session_id, package, context)
+
+    def _resume_committed_session(self, sid, package, context):
+        """Adopt the writer and validate current facts in the same publication boundary."""
+        from .combat_recovery import adopt_combat_writer
+
+        with self._transaction():
+            row = self._session(sid, package, context)
+            encounter = self._store.combat_writer.encounter(sid)
+            if encounter is None or encounter["ended"] == 1:
+                return self._read_committed_save(row, package, encounter)
+        with self._transaction(write=True):
+            row = self._sessions._session(sid, package, context, require_combat_writer=False)
+            encounter = self._store.combat_writer.encounter(sid)
+            snapshot = self._read_committed_save(row, package, encounter)
+            if encounter is not None and encounter["ended"] == 0:
+                adopt_combat_writer(self, row, encounter)
+            return snapshot
 
     def query_world_action(self, session_id, actor_id, operation, package, *, context):
         """Delegate world action availability querying."""
@@ -860,6 +888,10 @@ class StateMachine(
     def read_combat_snapshot(self, session_id, package, *, context):
         """Delegate trusted combat snapshot reading."""
         return self._combat.read_combat_snapshot(session_id, package, context=context)
+
+    def read_combat_turn_status(self, session_id, package, *, context):
+        """Read the committed phase, including an unfinished command's boundary."""
+        return self._combat.read_combat_turn_status(session_id, package, context=context)
 
     def read_combat_region(self, session_id, package, *, context):
         """Read the active dynamic encounter area for an authorized Session owner."""

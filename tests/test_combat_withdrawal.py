@@ -10,6 +10,7 @@ from dnd5e_engine.evaluation_speed_effects import _bound_effect, _spell_speed_de
 from dnd_support import NPC, create, pass_turn
 from lock_support import lock_data, lock_loader
 from modern_support import modern_data, modern_loader
+from test_combat_start import seed_initiative
 from test_lockable_passages import lock_state
 from test_scoped_runtime_validation import grow_scenes, measure
 from test_session_time_coordination import Clock, Scheduler, start, sync
@@ -124,15 +125,14 @@ def start_encounter(
     roster = (pc, *enemies)
     payload = StartCombat(
         roster,
-        roster[::-1] if npc_first else roster,
         opening_cell="0,0" if area is None and distance is None else None,
         area_cells=area,
         opponent_profiles=profiles,
         withdrawal_distance_ft=distance,
     )
-    result = sm.submit_command(
-        command(sm, sid, package, context, key, "combat.start", payload), package, context=context
-    )
+    opening = command(sm, sid, package, context, key, "combat.start", payload)
+    seed_initiative(sm, opening, package, order=roster[::-1] if npc_first else roster)
+    result = sm.submit_command(opening, package, context=context)
     assert result.status == "committed", result
     return pc
 
@@ -209,10 +209,17 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
         try:
             with pytest.raises(StateMachineError):
                 sm.submit_command(exit_attempt, package, context=context)
-            assert sm.read_combat_snapshot(sid, package, context=context) == before
-            assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,1"
+            pending = sm.read_combat_snapshot(sid, package, context=context)
+            assert not pending.combat_state.ended
+            assert pending.combat_state.departed_actor_id == pc
+            assert pending.combat_state.movement_ledgers[pc].distance_ft == 10
+            assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,2"
             assert sync(timeline).state == "combat"
-            assert sync(timeline).committed_tick == 4
+            assert sync(timeline).committed_tick == 10
+            assert (
+                sm.get_command_receipt(sid, exit_attempt.command_id, package, context=context)
+                is None
+            )
         finally:
             sm._conn.execute("DROP TRIGGER fail_withdrawal")
 
@@ -232,8 +239,8 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
             "combat.engine_event",
             "combat.engine_event",
             "combat.engine_event",
-            "combat.withdrawn",
             "game.time_advanced",
+            "combat.withdrawn",
         ]
         assert events[0].payload["engine_event"]["path"] == ["0,1", "0,2"]
         assert [event.payload["engine_event"]["type"] for event in events[1:4]] == [
@@ -242,7 +249,7 @@ def test_explicit_local_exit_charges_one_step_and_allows_next_encounter(
             "round_ended",
         ]
         assert events[3].payload["engine_event"]["round_number"] == 1
-        assert events[4].payload["reason"] == "withdrawal"
+        assert events[-1].payload["reason"] == "withdrawal"
         assert sync(timeline).state == "running"
         assert sync(timeline).committed_tick == sync(timeline).estimated_target_tick == 10
         clock.advance(2)
@@ -293,9 +300,21 @@ def test_combat_passage_respects_world_door_and_commits_actual_landing(
             try:
                 with pytest.raises(StateMachineError):
                     sm.submit_command(attempt, package, context=context)
-                assert sm.read_combat_snapshot(sid, package, context=context) == baseline
-                assert sm.read_session(sid, package, context=context) == world_before
-                assert sm.read_events(sid, package, context=context) == events_before
+                pending = sm.read_combat_snapshot(sid, package, context=context)
+                assert not pending.combat_state.ended
+                assert pending.combat_state.departed_actor_id == pc
+                assert pending.combat_state.movement_ledgers[pc].distance_ft == 5
+                assert (
+                    sm.read_session(sid, package, context=context).current_scene_id
+                    == world_before.current_scene_id
+                )
+                assert sm.read_actor_position(sid, pc, package, context=context).cell == "0,1"
+                events = sm.read_events(sid, package, context=context)
+                assert events[: len(events_before)] == events_before
+                assert (
+                    sm.get_command_receipt(sid, attempt.command_id, package, context=context)
+                    is None
+                )
             finally:
                 sm._conn.execute("DROP TRIGGER fail_passage_exit")
         receipt = sm.submit_command(attempt, package, context=context)
@@ -319,12 +338,12 @@ def test_combat_passage_respects_world_door_and_commits_actual_landing(
             "combat.engine_event",
             "combat.engine_event",
             "combat.engine_event",
+            "game.time_advanced",
             "scene.exited",
             "scene.entered",
             "combat.withdrawn",
-            "game.time_advanced",
         ]
-        assert events[-2].payload["scene_id"] == B
+        assert events[-1].payload["scene_id"] == B
 
 
 def test_npc_cannot_enter_outside_cell_as_active_combatant(tmp_path, package_data, context):
@@ -446,7 +465,14 @@ def test_npc_exit_hands_off_then_last_enemy_closes_without_rewards(tmp_path, pac
         try:
             with pytest.raises(StateMachineError):
                 sm.submit_command(departure, package, context=context)
-            assert sm.read_combat_snapshot(sid, package, context=context) == before
+            pending = sm.read_combat_snapshot(sid, package, context=context).combat_state
+            assert pending.initiative_ids == (pc, OTHER)
+            assert pending.last_ended_turn == (before.combat_state.round_number, NPC)
+            assert sm.read_actor_position(sid, NPC, package, context=context).cell == "3,1"
+            assert sm.read_time_sync(sid, package, context=context).committed_tick == 6
+            assert (
+                sm.get_command_receipt(sid, departure.command_id, package, context=context) is None
+            )
         finally:
             sm._conn.execute("DROP TRIGGER fail_npc_exit")
         receipt = sm.submit_command(departure, package, context=context)
@@ -525,8 +551,6 @@ def test_fixed_withdrawal_respects_pc_opportunity_decision(
         assert len(before.combat_state.pending_reactions) == 1
 
         if third and not accept:
-            combat_query = "SELECT state_json FROM combats WHERE session_id=?"
-            persisted = sm._conn.execute(combat_query, (sid,)).fetchone()[0]
             sm._conn.execute(
                 "CREATE TEMP TRIGGER fail_withdrawal_receipt BEFORE INSERT ON command_receipts "
                 "WHEN NEW.command_id='npc-exits' "
@@ -537,10 +561,16 @@ def test_fixed_withdrawal_respects_pc_opportunity_decision(
                 with pytest.raises(StateMachineError, match="SQLite transaction failed") as exc:
                     sm.submit_command(attempt, package, context=context)
                 assert "injected withdrawal receipt failure" in str(exc.value.__cause__)
-                assert sm.read_combat_snapshot(sid, package, context=context) == before
+                pending = sm.read_combat_snapshot(sid, package, context=context).combat_state
+                assert pending.initiative_ids == (OTHER, pc)
+                assert not pending.pending_reactions
+                assert pending.last_ended_turn == (before.combat_state.round_number, NPC)
                 assert sm.read_rng_context(sid, package, context=context) == rng
-                assert sm.read_actor_position(sid, NPC, package, context=context) == position
-                assert sm._conn.execute(combat_query, (sid,)).fetchone()[0] == persisted
+                assert sm.read_actor_position(sid, NPC, package, context=context).cell == "2,0"
+                assert (
+                    sm.get_command_receipt(sid, attempt.command_id, package, context=context)
+                    is None
+                )
             finally:
                 sm._conn.execute("DROP TRIGGER fail_withdrawal_receipt")
 
@@ -625,8 +655,8 @@ def test_distance_withdrawal_requires_nearest_hostile_distance_and_spends_no_mov
             "combat.engine_event",
             "combat.engine_event",
             "combat.engine_event",
-            "combat.withdrawn",
             "game.time_advanced",
+            "combat.withdrawn",
         ]
         assert sm.read_time_sync(sid, package, context=context).committed_tick == 6
     with StateMachine(db, dnd_loader=assets) as sm:

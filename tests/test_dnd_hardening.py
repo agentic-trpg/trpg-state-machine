@@ -122,33 +122,45 @@ def test_real_vertical_pipeline_committed_observations_fresh_process_audit(
         assert (
             sm.read_observations(sid, package, context=NPCContext("agent:lantern", sid, NPC)) == ()
         )
-        with pytest.raises(StateMachineError) as caught:
-            sm.save_session(sid, package, context=context)
-        assert caught.value.code == "combat_unrestorable"
+        assert sm.save_session(sid, package, context=context).world_version == before.world_version
         cmd = asdict(npc)
         cmd["payload"] = npc.payload.model_dump(mode="json")
         command_path = tmp_path / "command.json"
         command_path.write_text(json.dumps(cmd), encoding="utf-8")
-    completed = subprocess.run(
-        [
+
+        args = [
             sys.executable,
             str(Path(__file__).with_name("_dnd_restart_worker.py")),
             str(tmp_path / "dnd.db"),
             str(path),
             str(command_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-    )
+        ]
+
+        def worker(mode):
+            return subprocess.run(
+                [*args, mode], capture_output=True, text=True, encoding="utf-8", timeout=30
+            )
+
+        live = worker("live")
+        assert live.returncode == 0, live.stderr
+        assert json.loads(live.stdout)["failures"] == [
+            "combat_writer_owned",
+            "combat_unrestorable",
+        ]
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng
+
+    crashed = worker("crash")
+    assert crashed.returncode == 0, crashed.stderr
+    assert crashed.stdout.strip() == "adopted"
+    completed = worker("continue")
     assert completed.returncode == 0, completed.stderr
     actual = json.loads(completed.stdout)
     assert CombatSnapshot.model_validate_json(json.dumps(actual["snapshot"])) == before
     assert actual["rng"] == json.loads(rng.model_dump_json())
     assert actual["receipt"] == npc.command_id
-    assert actual["failures"] == ["combat_unrestorable"] * 3
-    assert actual["observations"] == [] and not actual["new_receipt"]
+    assert not actual["failures"] and actual["continued"] == "committed"
+    assert actual["observations"] == []
     with sqlite3.connect(tmp_path / "dnd.db") as db:
         assert [
             [s["content"] for s in json.loads(r[0])]
@@ -160,7 +172,7 @@ def test_real_vertical_pipeline_committed_observations_fresh_process_audit(
             db.execute("SELECT world_version FROM sessions WHERE session_id=?", (sid,)).fetchone()[
                 0
             ]
-            == before.world_version
+            > before.world_version
         )
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 

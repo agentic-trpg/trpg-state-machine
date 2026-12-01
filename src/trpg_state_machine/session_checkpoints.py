@@ -70,7 +70,7 @@ def create_checkpoint(machine, session_id, package, destination, *, context):
     # Hold the existing in-process commit gate across validation and backup.
     # SQLite backup supplies a consistent image against other connections.
     with machine._store._coordinator.lock:
-        machine.save_session(session_id, package, context=context)
+        machine._save_session(session_id, package, context=context, noncombat_only=True)
         _single_session(machine, session_id)
         if machine._has_pending_action_choice(session_id):
             raise StateMachineError(
@@ -86,7 +86,7 @@ def create_checkpoint(machine, session_id, package, destination, *, context):
     checked = None
     try:
         checked = _runtime_like(machine, target)
-        snapshot = checked.save_session(session_id, package, context=context)
+        snapshot = checked._save_session(session_id, package, context=context, noncombat_only=True)
         _single_session(checked, session_id)
         checked.close()
         return snapshot
@@ -141,6 +141,11 @@ def _authorize_checkpoint_source(machine, saved, session_id, package, context):
             raise StateMachineError(
                 "unsupported_checkpoint_scope", "Checkpoint requires a single-Session database"
             )
+        if saved.execute(
+            "SELECT 1 FROM combats WHERE session_id=? AND json_extract(state_json,'$.ended')=0",
+            (session_id,),
+        ).fetchone():
+            raise StateMachineError("combat_unrestorable", "Active combat cannot be checkpointed")
     except sqlite3.Error as exc:
         raise StateMachineError("invalid_checkpoint", "Cannot inspect SQLite checkpoint") from exc
 
@@ -173,7 +178,7 @@ def load_checkpoint(machine, checkpoint, destination, session_id, package, *, co
     loaded = None
     try:
         loaded = _runtime_like(machine, target)
-        loaded.save_session(session_id, package, context=context)
+        loaded._save_session(session_id, package, context=context, noncombat_only=True)
         _single_session(loaded, session_id)
         row = loaded._store._conn.execute(
             "SELECT ruleset_id FROM sessions WHERE session_id=?", (session_id,)

@@ -49,24 +49,24 @@ SM `4d62c6e` 已包含 SPELL-01 的受限实现：材料绑定与法术同一行
 仍有效的效果链接及 CharacterFacts 的独立条件行投影条件。
 规则见 [Module Contracts C12](../../agentic-trpg/docs/MODULE_CONTRACTS.md#c12-effects-与规则角色世界)。
 RE 负责受支持机械规则，SM 负责输入准备、结果校验和采用，不能另算一套规则。
-受信任的 `combat.start` 从当前角色与场景事实建立单场遭遇，接收已确定的参战名单、
-出手顺序，以及固定防守区域或追击撤离距离。`read_combat_withdrawal` 返回本场采用的配置。
-普通武器攻击在战斗继续且当前角色仍存活时保留当前 Turn。开战与 `combat.intent` Pass 复用
-[回合编排](../src/trpg_state_machine/combat_turn_flow.py)。SM 沿先攻选择实际 Turn 并推进 Round，
-绑定 RE 结算指定 TurnStart／TurnEnd 后果并返回主动行动资格和机械终局。撤离和关闭沿同一
-实际 TurnEnd，在所属命令中一并提交变化、随机流、时钟和回执。
+受信任的 `combat.start` 接收已确定的参战名单，以及固定防守区域或追击撤离距离。
+绑定 RE 为每位参战者结算先攻，同分组使用本场随机流排序。SM 保存先攻、首轮及首位待开场。
+`read_combat_withdrawal` 返回本场采用的配置。Package 固定遭遇继续用独立的 `combat.initialize`。
+开战与 `combat.intent` Pass 复用[回合编排](../src/trpg_state_machine/combat_turn_flow.py)。绑定 RE
+计算指定阶段的效果和机械限制。SM 采用结果，决定行动窗口、交棒、机械胜负和 Round 推进。
+TurnStart、完整行动和 TurnEnd 分别提交。当前角色完成一次普通攻击后仍可按剩余额度行动。
+前一位收尾成功后，下一位开场从保存的进度开始。原键重试继续当前步骤，最终回执归集该命令
+已经提交的阶段证据。
 `run_enemy_turn` 在单 PC、单敌 NPC 的受限遭遇中，从该 NPC 已提交且带版本的
 `goal.combat.policy` 目标读取 `engage`／`hold`，以确定性策略提交至多一步移动、
 一次攻击和显式 Pass。策略只在现有明亮、无遮挡的目标准入成立后使用目标位置；
 每步仍走普通命令、RE 求值和持久回执，目标状态或回合变化时退出。
-SessionTime 按已验证的 Round 关闭推进共享时钟。正常轮转与战斗终局都关闭当前轮，
-即使后续先攻位置尚未取得 Turn。同轮交棒和开战保持共享时间；终局时间工作有待续时，
-先结算原目标再执行后续计时命令。
-自动交棒可以在一条命令中关闭多轮。若发现世界时间消费者在某个较早的轮关闭时或之前到期，
-该候选回滚，等待支持在相应时点结算消费者并重新准备后续 Turn。
+SessionTime 按每个已开始 Round 的唯一关轮时间目标推进共享时钟。同轮交棒和首次开场保持
+共享时间。跨轮或终局先完成原目标及适用时间后果，再按当前事实决定下一位或恢复探索。
 固定防守的普通步行留在区域内。`combat.withdraw` 在边界支付一个合法的离场步，或在追击中
-达到最近敌人的距离门槛后沿用当前位置。撤离、交棒、时间与回执共同提交。唯一 PC 或末名
-对手离场时恢复探索。自动触发先攻与突袭、多人场外回合调度仍待接入。
+达到最近敌人的距离门槛后沿用当前位置。SM 在交棒和终局检查中使用已采用的离场事实。
+唯一 PC 或末名对手离场时恢复探索。当前批次的原库普通续玩从最近成功保存的步骤恢复，
+尚未答复的同进程护盾提示随旧尝试失效。规则触发开战、突袭和多人场外调度分别跟踪。
 设计与时间边界见 [战斗生命周期](../../agentic-trpg/docs/STATE_MACHINE_ARCHITECTURE.md#7-战斗有状态-combat-handler-与跨领域提交)。
 `combat.item` 已通过既有 RuleExecution 接入所选 PC 自饮普通治疗药水的受限路径；
 WorldFacts 按实例删除并记录消费，CharacterFacts 写入 HP，详见

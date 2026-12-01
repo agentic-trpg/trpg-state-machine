@@ -66,7 +66,7 @@ def test_close_restores_only_the_remaining_countdown(timed_spell_world, turn, cl
             sid,
             package,
             host,
-            initiative_order=(cast.actor_id, NPC) if turn == "closing" else (NPC, cast.actor_id),
+            fixture_order=(cast.actor_id, NPC) if turn == "closing" else (NPC, cast.actor_id),
             opponent_profiles=(),
             end_condition_id=condition,
         )
@@ -120,7 +120,7 @@ def test_application_during_the_turn_uses_its_current_end_boundary(timed_spell_w
     with sm:
         pc = sm.read_session(sid, package, context=host).pc_actor_id
         opening = start_command(
-            sm, sid, package, host, initiative_order=(pc, NPC), opponent_profiles=()
+            sm, sid, package, host, fixture_order=(pc, NPC), opponent_profiles=()
         )
         opened = sm.submit_command(opening, package, context=host)
         assert opened.status == "committed", opened
@@ -165,7 +165,7 @@ def test_same_source_casts_expire_separately_at_real_turn_boundaries(timed_spell
         execute(cast_command(session, command_id="second-bound-cast"))
         assert submit(session, AdvanceSessionTime(54), "before-bound-combat").status == "committed"
         execute(
-            start_command(sm, sid, package, host, initiative_order=(pc, NPC), opponent_profiles=())
+            start_command(sm, sid, package, host, fixture_order=(pc, NPC), opponent_profiles=())
         )
 
         starting = read_combat()

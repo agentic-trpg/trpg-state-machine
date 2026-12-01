@@ -64,11 +64,20 @@ class _PhaseEdits:
             f"the fixed scope ({self.actor_id}, {self.phase})",
         )
         if expected != value:
-            _require(
-                # A boundary reprojects all movement ledgers in this mechanical closure.
-                identity in self.related or field == "movement_remaining",
-                f"Turn change to {identity}.{field} is outside the phase dependency closure",
-            )
+            if field == "sneak_attack_spent_this_turn":
+                _require(
+                    self.phase == "turn_start"
+                    and identity in (self.combat.party_ids | self.combat.encounter_ids)
+                    and expected is True
+                    and value is False,
+                    "Per-Turn Sneak Attack can only reset on a new actual Turn",
+                )
+            else:
+                _require(
+                    # A boundary also reprojects movement for the encounter's ledgers.
+                    identity in self.related or field == "movement_remaining",
+                    f"Turn change to {identity}.{field} is outside the phase dependency closure",
+                )
             self._record("actor", identity, field, json_value(value))
             self.actor_fields[identity][field] = list(value) if field == "conditions" else value
 

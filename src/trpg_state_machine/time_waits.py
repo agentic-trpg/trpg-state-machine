@@ -171,6 +171,19 @@ class TimeWaits:
         progress = self.time.progress(command.session_id)
         if progress is None or progress["status"] != "waiting":
             raise StateMachineError("stale_time_wait", "Waiting continuation changed")
+        combat = self.db.execute(
+            "SELECT command_id,phase,execution_version,time_target "
+            "FROM combat_turn_progress WHERE session_id=?",
+            (command.session_id,),
+        ).fetchone()
+        if combat is not None and (
+            combat["phase"] != "round_time"
+            or combat["command_id"] != wait["origin_command_id"]
+            or combat["execution_version"] != row["world_version"]
+            or progress["source"] != "combat"
+            or progress["target_tick"] != combat["time_target"]
+        ):
+            raise StateMachineError("stale_time_wait", "Wait is outside the pending combat Round")
         return wait
 
     def finish(self, row, package, command, events=()):
@@ -227,6 +240,21 @@ class TimeWaits:
                     row["world_version"],
                     progress["target_tick"],
                     progress["source"],
+                ),
+            )
+        if closes_round:
+            # The authorized business reply has its own receipt and events. Its
+            # commit advances the origin's execution fence, not its input version.
+            self.db.execute(
+                "UPDATE combat_turn_progress SET execution_version=? "
+                "WHERE session_id=? AND command_id=? AND phase='round_time' "
+                "AND execution_version=? AND time_target=?",
+                (
+                    row["world_version"] + 1,
+                    command.session_id,
+                    wait["origin_command_id"],
+                    row["world_version"],
+                    progress["target_tick"],
                 ),
             )
         if result.outcome != "waiting":

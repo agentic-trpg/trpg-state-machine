@@ -1,13 +1,17 @@
-"""Orchestrate actual combat turns on one detached command candidate."""
+"""Advance durable combat phases on successively committed encounter facts."""
 
+import hashlib
+import json
+from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 
 from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_closure import evaluate_closure
 from dnd5e_engine.evaluation_contracts import CombatClosePayload, ProposedEvents
-from dnd5e_engine.evaluation_delta import StateDelta, TurnState
+from dnd5e_engine.evaluation_delta import StateDelta
+from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_rng import RNGTransition
 from dnd5e_engine.events import (
     IntentSubmitted,
@@ -17,35 +21,22 @@ from dnd5e_engine.events import (
     TurnPhase,
     TurnStarted,
 )
+from dnd5e_engine.rules.conditions import active_condition_names, bound_action_blocking_conditions
 from pydantic import TypeAdapter, ValidationError
+from pydantic_core import to_jsonable_python
 
+from .combat import process_id
 from .combat_turn_adoption import phase_changes
+from .combat_withdrawal import commit_withdrawal, withdrawal_continues
+from .concentration_adoption import effect_identity
 from .dnd_closure import closure_changes
 from .errors import StateMachineError
+from .package import canonical_json
+from .shield_window import guard_shield_window
+from .spatial import SpatialPosition
+from .time_binding import TimeBinding, deadline_after_seconds
 
 _EVENTS = TypeAdapter(ProposedEvents)
-
-
-@dataclass(frozen=True, slots=True)
-class TurnStep:
-    """One verified owner update and the fixed facts used to prepare it."""
-
-    before: object
-    changes: tuple
-    rng: object
-    entered: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class TurnFlow:
-    """A sequence of verified writes and events prepared outside the write scope."""
-
-    candidate: object
-    rng: object
-    steps: tuple[TurnStep, ...]
-    events: tuple
-    outcome: str | None
-    round_ends: tuple[RoundEnded, ...]
 
 
 def current_actor(snapshot):
@@ -73,6 +64,82 @@ def _invalid(message):
     raise StateMachineError("invalid_rule_result", message)
 
 
+def _phase_audit(snapshot, after, actor_id, phase, events, rng):
+    """Bind event instance, death and roll evidence to this phase's guarded facts."""
+    before_effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
+    after_effects = {effect_identity(effect): effect for effect in after.effect_states}
+    expired = (
+        (event.target_id, event.effect_id, event.origin, event.effect_instance_id)
+        for event in events
+        if event.type == "effect_expired"
+    )
+    removed = (
+        before_effects[identity] for identity in before_effects.keys() - after_effects.keys()
+    )
+    if Counter(expired) != Counter(
+        (effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
+        for effect in removed
+    ):
+        _invalid("Phase expiry evidence differs from the exact removed instances")
+    applied = [effect_state(event.effect) for event in events if event.type == "effect_applied"]
+    new_effects = after_effects.keys() - before_effects.keys()
+    if (
+        len(applied) != len(new_effects)
+        or {effect_identity(effect) for effect in applied} != new_effects
+        or any(effect != after_effects[effect_identity(effect)] for effect in applied)
+    ):
+        _invalid("Phase application evidence differs from the exact added instances")
+    deaths_before = snapshot.combat_state.deaths_recorded
+    deaths = after.combat_state.deaths_recorded[len(deaths_before) :]
+    if Counter(
+        (event.target_id, event.reason) for event in events if event.type == "death"
+    ) != Counter((record.target_id, record.reason) for record in deaths):
+        _invalid("Phase death evidence differs from adopted life records")
+
+    rolls = [event for event in events if event.type == "death_save_rolled"]
+    starts = [event for event in events if event.type == "death_save_started"]
+    entrant = next(actor for actor in snapshot.character_states if actor.entity_id == actor_id)
+    counters = entrant.death_saves
+    eligible = (
+        phase == "turn_start"
+        and entrant.entity_type == "Character"
+        and entrant.is_alive
+        and entrant.hp_current == 0
+        and not (counters and counters.is_stable)
+    )
+    if len(rolls) != int(eligible):
+        _invalid("Death save evidence differs from the actual TurnStart's entry life")
+    if not eligible:
+        if starts:
+            _invalid("An ineligible phase cannot announce a death save")
+        return
+    first = not counters or not (counters.successes or counters.failures)
+    if (
+        len(starts) != int(first)
+        or (first and starts[0].target_id != actor_id)
+        or rolls[0].target_id != actor_id
+        or len(events) <= int(first)
+        or events[int(first)].type != "death_save_rolled"
+    ):
+        _invalid("Death save evidence must begin the eligible entrant's TurnStart")
+    roll = rolls[0]
+    detail = roll.roll_detail
+    d20 = detail.d20 if detail is not None and detail.status == "rolled" else None
+    if (
+        d20 is None
+        or d20.origin != "rng"
+        or not 0 <= d20.kept_index < len(d20.faces)
+        or roll.natural != d20.faces[d20.kept_index]
+        or roll.modifier is None
+        or roll.roll_total != roll.natural + roll.modifier
+        or roll.modifier != sum(item.value for item in detail.modifiers)
+    ):
+        _invalid("Death save evidence lacks its own roll and total")
+    stream = rng.state.restore()
+    if list(d20.faces) != [stream.randint(1, 20) for _ in d20.faces]:
+        _invalid("Death save faces differ from the original RNG input")
+
+
 def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening):
     """Evaluate one fixed boundary, checking its association and complete typed result."""
     combat = snapshot.combat_state
@@ -87,6 +154,7 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
         rng_context=rng,
         loader=loader,
         opening=opening,
+        flow_owner="sm",
     )
     result = SimpleNamespace(**proposal.evaluation)
     if result.status != "accepted":
@@ -132,9 +200,10 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
         or result.choice is not None
         or type(proposal.candidate_state) is not type(snapshot)
         or type(proposal.actor_is_alive) is not bool
-        or (phase == "turn_start" and type(proposal.actor_can_act) is not bool)
-        or (phase == "turn_end" and proposal.actor_can_act is not None)
-        or proposal.mechanical_outcome not in {None, "victory", "defeat_tpk"}
+        or proposal.actor_can_act is not None
+        or proposal.mechanical_outcome is not None
+        or (phase == "turn_start" and type(proposal.action_blocking_conditions) is not tuple)
+        or (phase == "turn_end" and proposal.action_blocking_conditions is not None)
         or proposal.progress is None
     ):
         _invalid("Turn result has incomplete phase facts")
@@ -147,12 +216,6 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
     phase_event = TurnPhase(actor_id=actor_id, phase=phase, round_number=combat.round_number)
     if phase == "turn_start":
         prefix = (TurnStarted(actor_id=actor_id), phase_event)
-        if opening:
-            prefix = (
-                RoundStarted(round_number=combat.round_number),
-                TurnPhase(actor_id=None, phase="round_start", round_number=combat.round_number),
-                *prefix,
-            )
         if events[: len(prefix)] != prefix:
             _invalid("TurnStart events differ from the actual boundary")
         within = events[len(prefix) :]
@@ -190,19 +253,24 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
     actor = next(a for a in after.character_states if a.entity_id == actor_id)
     if proposal.actor_is_alive != actor.is_alive or (proposal.actor_can_act and not actor.is_alive):
         _invalid("Turn result life references contradict the adopted candidate")
+    if phase == "turn_start":
+        blocking = proposal.action_blocking_conditions
+        if (
+            not all(type(condition) is str and condition for condition in blocking)
+            or len(set(blocking)) != len(blocking)
+            or not set(blocking) <= set(active_condition_names(actor.conditions))
+        ):
+            _invalid("Action restrictions differ from the phase's adopted conditions")
+    _phase_audit(snapshot, after, actor_id, phase, within, rng)
     successor = rng_successor(rng, transition)
-    step = TurnStep(snapshot, changes, rng, actor_id if phase == "turn_start" else None)
-    return after, successor, step, events, proposal
+    return after, successor, changes, events, proposal
 
 
-def _select(snapshot, after_index, excluded):
+def _select(snapshot, after_index):
     """Select by confirmed initiative and adopted membership and life facts."""
     combat = snapshot.combat_state
     eligible = (
-        (combat.party_ids | combat.encounter_ids)
-        - combat.dead_ids
-        - excluded
-        - {combat.departed_actor_id}
+        (combat.party_ids | combat.encounter_ids) - combat.dead_ids - {combat.departed_actor_id}
     )
     order = combat.initiative_ids
     for index in range(after_index + 1, len(order)):
@@ -214,164 +282,525 @@ def _select(snapshot, after_index, excluded):
     raise StateMachineError("turn.no_progress", "No living participant can enter a Turn")
 
 
-def evaluate_turn_flow(
-    snapshot,
-    rng,
-    binding,
-    loader,
-    *,
-    opening=False,
-    emit_pass=False,
-    finish_only=False,
-    excluded=(),
-):
-    """End or open an actual turn, then continue until action, closure or no progress.
+def mechanical_outcome(snapshot):
+    """Classify the current in-encounter sides using adopted life facts."""
+    combat = snapshot.combat_state
+    dead = combat.dead_ids
+    if combat.encounter_ids and combat.encounter_ids <= dead:
+        return "victory"
+    if combat.party_ids and combat.party_ids <= dead:
+        return "defeat_tpk"
+    return None
 
-    The flow holds one candidate per actual phase. Cursor updates are staged by
-    the SM between phases. The RE owns the phase mechanics and its stop facts.
-    """
-    steps, events, round_ends = [], [], []
-    excluded = set(excluded)
-    started = None if opening else snapshot.combat_state.turn_serial
-    start = opening
-    if opening:
-        index, _ = _select(snapshot, -1, excluded)
-        if index != snapshot.combat_state.current_turn_index:
-            _invalid("The opening foundation requires the first eligible initiative position")
-    seen = []
-    if emit_pass:
-        events.append(IntentSubmitted(actor_id=current_actor(snapshot), intent_type="pass"))
-    while True:
-        actor_id = current_actor(snapshot)
-        action = "turn_start" if start else "turn_end"
-        snapshot, rng, step, phase_events, result = _phase(
-            snapshot,
-            actor_id,
-            action,
-            started,
-            rng,
-            binding,
-            loader,
-            opening=opening and start,
+
+def action_window(snapshot, actor_id, loader, *, blocking=None):
+    """Open a window when the adopted actor can act under the bound rules."""
+    actor = next(a for a in snapshot.character_states if a.entity_id == actor_id)
+    if not actor.is_alive or actor.hp_current <= 0:
+        return False
+    if blocking is None:
+        try:
+            blocking = bound_action_blocking_conditions(
+                active_condition_names(actor.conditions), loader
+            )
+        except ValueError as exc:
+            raise StateMachineError("turn.condition", "Action condition is not bound") from exc
+    return not blocking
+
+
+def _round_start_events(round_number):
+    """Return the SM's audit for the newly opened actual Round."""
+    return (
+        RoundStarted(round_number=round_number),
+        TurnPhase(actor_id=None, phase="round_start", round_number=round_number),
+    )
+
+
+class DurableTurnFlow:
+    """Resume one original command through isolated, adopted combat boundaries."""
+
+    def __init__(self, owner):
+        """Share the command's Store, rule adapters and owned record writers."""
+        self.owner = owner
+        self.store = owner.store
+        self.rules = owner.rules
+        self.records = owner.rules.records
+        self.runtime = owner.runtime
+
+    def admit(self, command, package, context, fingerprint):
+        """Check authority and replay before admitting new or continuing combat work."""
+        row = self.owner.sessions._session(command.session_id, package, context)
+        self.runtime.guard_time_owner(command.session_id)
+        self.owner.sessions._authorize_command(row, command.actor_id, command.payload, context)
+        self.owner.sessions._npc_handoff_command_guard(command)
+        wait = self.runtime.authorize_time_wait_reply(row, package, command, context)
+        if replay := self.runtime._command_replay(command, fingerprint):
+            return row, None, replay
+        progress = self.records.turn_progress(command.session_id)
+        if progress is None:
+            return row, None, None
+        self.runtime.guard_combat_phase_key(command, progress, wait=wait)
+        if progress["command_id"] != command.command_id:
+            return row, None, None
+        if (
+            progress["fingerprint"] != fingerprint
+            or progress["original_version"] != command.expected_world_version
+            or progress["actor_id"] != command.actor_id
+        ):
+            raise StateMachineError(
+                "idempotency_conflict", "Combat command key has different content"
+            )
+        if row["world_version"] != progress["execution_version"]:
+            raise StateMachineError("version_conflict", "Saved combat command version changed")
+        return row, progress, None
+
+    def begin(self, command, fingerprint, row, version, combat_id, phase, **options):
+        """Record the continuation beside the world state already staged for this command."""
+        admission = self.store.connection.execute(
+            "SELECT start_event_seq FROM time_command_admissions "
+            "WHERE session_id=? AND command_id=?",
+            (command.session_id, command.command_id),
+        ).fetchone()
+        self.records.begin_turn_progress(
+            command,
+            fingerprint,
+            original_version=command.expected_world_version,
+            combat_id=combat_id,
+            phase=phase,
+            start_event_seq=admission[0] if admission else row["event_seq"],
+            execution_version=version,
+            **options,
         )
-        steps.append(step)
-        events.extend(phase_events)
-        combat = snapshot.combat_state
-        if start:
-            started = combat.turn_serial
-            opening = False
-            if result.mechanical_outcome is None and result.actor_can_act:
-                break
-            start = False
-            continue
-        if result.mechanical_outcome is not None or finish_only:
-            break
-        progress = (actor_id, result.progress)
-        if progress in seen:
-            raise StateMachineError("turn.no_progress", "The encounter cannot make turn progress")
-        seen.append(progress)
 
-        index, wrap = _select(snapshot, combat.current_turn_index, excluded)
-        fields = {
-            "current_turn_index": index,
-            "round_number": combat.round_number + int(wrap),
-            "turn_serial": combat.turn_serial + 1,
-        }
-        if wrap:
-            round_end = RoundEnded(round_number=combat.round_number)
-            round_ends.append(round_end)
-            events.extend(
-                (
-                    round_end,
-                    RoundStarted(round_number=fields["round_number"]),
-                    TurnPhase(
-                        actor_id=None, phase="round_start", round_number=fields["round_number"]
-                    ),
+    def _fixed(self, row):
+        """Read only the mechanical encounter and its fixed RNG input for one step."""
+        snapshot = self.rules._combat_snapshot(row, for_pass=True)
+        owner = self.store.connection.execute(
+            "SELECT process_id FROM combats WHERE session_id=? AND combat_id=?",
+            (row["session_id"], snapshot.combat_state.combat_id),
+        ).fetchone()
+        if not snapshot.combat_state.ended and (owner is None or owner[0] != process_id()):
+            raise StateMachineError("combat_unrestorable", "Combat writer is stale")
+        self.records.validate_turn_progress(row, snapshot.combat_state)
+        return snapshot, self.rules._rng_context(row)
+
+    def _events(self, row, package, snapshot, events):
+        """Capture rule and SM phase audit with the actual encounter identity."""
+        return [
+            self.owner.capture._capture_event(
+                row["session_id"],
+                package,
+                "combat.engine_event",
+                {
+                    "combat_id": snapshot.combat_state.combat_id,
+                    "scene_id": snapshot.scene_state.scene_id,
+                    "engine_event": event.model_dump(mode="json"),
+                },
+                phase="engine.intermediate_phase_unavailable",
+                unresolved=True,
+            )
+            for event in events
+        ]
+
+    def _closure(self, row, package, command, snapshot, rng, progress):
+        """Project only effects of the SM's established closure reason."""
+        if progress["reason"] == "withdrawal":
+            return None, ()
+        from dnd5e_engine.evaluation_contracts import ConfiguredCloseFact
+
+        reason = mechanical_outcome(snapshot) or progress["reason"]
+        if reason is None:
+            _invalid("Stopped combat has no authorized terminal outcome")
+        request = self.rules.request(
+            replace(
+                command,
+                actor_id=current_actor(snapshot),
+                command_type="combat.close",
+                payload=CombatClosePayload(kind="combat.close"),
+            ),
+            package,
+            snapshot,
+            rng,
+            row=row,
+        )
+        if reason == "forced":
+            if self.records.active_end_condition(command.session_id) != (
+                progress["combat_id"],
+                progress["condition_id"],
+            ):
+                raise StateMachineError("version_conflict", "Encounter condition changed")
+            request = type(request).model_validate(
+                request.model_copy(
+                    update={
+                        "configured_close": ConfiguredCloseFact(
+                            condition_id=progress["condition_id"],
+                            combat_id=progress["combat_id"],
+                            world_version=row["world_version"],
+                            satisfied=True,
+                        )
+                    }
                 )
             )
-        cursor = combat.model_copy(update=fields)
-        steps.append(
-            TurnStep(
-                snapshot,
-                tuple(
-                    ("combat", combat.combat_id, field, value)
-                    for field, value in fields.items()
-                    if field in TurnState.model_fields and getattr(combat, field) != value
-                ),
-                rng,
-            )
+        result = SimpleNamespace(
+            **evaluate_closure(deepcopy(request), self.rules.loader, resolved_reason=reason)
         )
-        snapshot = snapshot.model_copy(update={"combat_state": cursor})
-        start = True
-    return TurnFlow(
-        snapshot, rng, tuple(steps), tuple(events), result.mechanical_outcome, tuple(round_ends)
-    )
+        if result.status != "accepted":
+            raise StateMachineError(result.error.code, result.error.reason)
+        if (
+            type(result.state_delta) is not StateDelta
+            or result.state_delta.expected_world_version != row["world_version"]
+            or type(result.rng_transition) is not RNGTransition
+            or result.error is not None
+            or result.choice is not None
+        ):
+            _invalid("Closure result differs from the fixed request")
+        try:
+            result.state_delta = StateDelta.model_validate(result.state_delta)
+            result.rng_transition = RNGTransition.model_validate(result.rng_transition)
+            result.proposed_events = _EVENTS.validate_python(result.proposed_events)
+        except ValidationError as exc:
+            raise StateMachineError("invalid_rule_result", "Invalid typed closure result") from exc
+        if rng_successor(rng, result.rng_transition) != rng:
+            _invalid("Combat closure changed the original RNG")
+        return closure_changes(request, result, outcome=reason), result.proposed_events
 
+    def _set_cursor(self, sid, combat, index, *, new_round=False):
+        """Advance to the next actual slot while retaining the prior End evidence."""
+        self.records.update_rule_state(sid, "current_turn_index", index)
+        self.records.update_rule_state(sid, "turn_serial", combat.turn_serial + 1)
+        if new_round:
+            self.records.update_rule_state(sid, "round_number", combat.round_number + 1)
 
-def adopt_turn_flow(rules, row, command_id, flow, *, rng_before=None, write_unchanged_rng=False):
-    """Stage the verified phase edits in the caller's existing command savepoint."""
-    for step in flow.steps:
-        rules._apply_dnd_changes(
+    def _withdrawal(self, row, package, snapshot, withdrawal, next_actor):
+        """Adopt the authorized departure and its spatial consequences at the boundary."""
+        return commit_withdrawal(
+            self.owner.world,
+            self.records,
             row,
-            step.changes,
-            command_id=command_id,
-            snapshot=step.before,
-            turn_starts=(step.entered,) if step.entered is not None else (),
+            package,
+            snapshot,
+            withdrawal["actor_id"],
+            SpatialPosition(*withdrawal["origin"]),
+            next_actor,
+            landing=SpatialPosition(*withdrawal["landing"]) if withdrawal["landing"] else None,
         )
-    rng = rng_before if rng_before is not None else flow.steps[0].rng
-    changed = flow.rng.state != rng.state
-    if changed or write_unchanged_rng:
-        transition = RNGTransition(
-            stream_id=rng.stream_id,
-            input_version=rng.version,
-            input_state=rng.state,
-            next_state=flow.rng.state,
-            state_changed=changed,
-        )
-        rules.world.runtime.advance_rule_rng(row["session_id"], transition, rng)
 
-
-def close_turn_flow(rules, row, package, command, flow, *, configured=None):
-    """Project the final outcome after this flow consumed the actual TurnEnd."""
-    request = rules.request(
-        replace(
-            command, command_type="combat.close", payload=CombatClosePayload(kind="combat.close")
-        ),
-        package,
-        flow.candidate,
-        flow.rng,
-        row=row,
-    )
-    if configured is not None:
-        request = type(request).model_validate(
-            request.model_copy(update={"configured_close": configured})
+    def _after_end(self, row, package, snapshot, progress, events):
+        """Use newly adopted roster and life to save the next phase or close the Round."""
+        combat = snapshot.combat_state
+        sid = row["session_id"]
+        reason = progress["reason"]
+        withdrawal = (
+            json.loads(progress["withdrawal_json"]) if progress["withdrawal_json"] else None
         )
-    result = SimpleNamespace(**evaluate_closure(deepcopy(request), rules.loader))
-    if result.status != "accepted":
-        raise StateMachineError(result.error.code, result.error.reason)
-    if (
-        type(result.state_delta) is not StateDelta
-        or result.state_delta.expected_world_version != flow.candidate.world_version
-        or type(result.rng_transition) is not RNGTransition
-        or result.error is not None
-        or result.choice is not None
+        if withdrawal is not None and withdrawal["actor_id"] in combat.dead_ids:
+            withdrawal = None
+        wrap = True
+        if withdrawal is not None:
+            departing = withdrawal["actor_id"]
+            if not withdrawal_continues(snapshot, departing):
+                self.records.update_rule_state(sid, "departed_actor_id", departing)
+                reason = "withdrawal"
+            else:
+                next_position = combat.current_turn_index + 1
+                wrap = next_position == len(combat.initiative_ids)
+                index = 0 if wrap else next_position
+                # Keep a position in initiative while removing the departing actor.
+                # The next actual Turn is reserved only after departure hooks settle.
+                self.records.update_rule_state(sid, "current_turn_index", index)
+                departure = self._withdrawal(
+                    row, package, snapshot, withdrawal, combat.initiative_ids[index]
+                )
+                events.extend(
+                    self.owner.effects._expand_events(
+                        {**dict(row), "event_seq": row["event_seq"] + len(events)},
+                        package,
+                        departure,
+                        progress["command_id"],
+                    )
+                )
+                withdrawal = None
+                snapshot = self.rules._combat_snapshot(row, for_pass=True)
+                combat = snapshot.combat_state
+                if not wrap and mechanical_outcome(snapshot) is None:
+                    index, wrap = _select(snapshot, combat.current_turn_index - 1)
+                    if not wrap:
+                        self._set_cursor(sid, combat, index)
+                else:
+                    wrap = True
+        elif reason is None and mechanical_outcome(snapshot) is None:
+            index, wrap = _select(snapshot, combat.current_turn_index)
+            if not wrap:
+                self._set_cursor(sid, combat, index)
+        if wrap:
+            events.extend(
+                self._events(
+                    row, package, snapshot, (RoundEnded(round_number=combat.round_number),)
+                )
+            )
+            binding, tick = self.owner.world.facts.time_state(sid)
+            target = (
+                deadline_after_seconds(binding, tick, self.rules.loader.round_duration_seconds)
+                if type(binding) is TimeBinding
+                else tick + 6
+            )
+            return "round_time", target, reason, withdrawal
+        return "turn_start", None, reason, withdrawal
+
+    def _finish(self, command, context, fingerprint, row, version, progress):
+        """Write one final receipt aggregating this command's committed source events."""
+        receipt = self.runtime.finish(
+            command,
+            context,
+            fingerprint,
+            row,
+            "committed",
+            version,
+            None,
+            start_event_seq=progress["start_event_seq"],
+        )
+        self.records.finish_turn_progress(progress)
+        return receipt
+
+    def resume(
+        self, command, package, context, fingerprint, *, initial=None, execution_version=None
     ):
-        _invalid("Closure result differs from the fixed request")
-    try:
-        result.state_delta = StateDelta.model_validate(result.state_delta)
-        result.rng_transition = RNGTransition.model_validate(result.rng_transition)
-        result.proposed_events = _EVENTS.validate_python(result.proposed_events)
-    except ValidationError as exc:
-        raise StateMachineError("invalid_rule_result", "Invalid typed closure result") from exc
-    successor = rng_successor(flow.rng, result.rng_transition)
-    changes = closure_changes(request, result, outcome=flow.outcome)
-    step = TurnStep(flow.candidate, changes, flow.rng)
-    combat = flow.candidate.combat_state.model_copy(update={"ended": True})
-    return TurnFlow(
-        flow.candidate.model_copy(update={"combat_state": combat}),
-        successor,
-        (*flow.steps, step),
-        (*flow.events, *result.proposed_events),
-        flow.outcome,
-        (*flow.round_ends, result.proposed_events[-2]),
-    )
+        """Run ready work within independent transactions until receipt or bounded wait."""
+        for _ in range(32):
+            with self.store.transaction():
+                row, persisted, replay = self.admit(command, package, context, fingerprint)
+                if replay is not None:
+                    return replay
+                guard_shield_window(self.store.connection, row)
+                self.rules._verify_dnd_binding(package, row)
+                snapshot, rng = self._fixed(row)
+                if persisted is not None:
+                    progress = persisted
+                elif (
+                    initial is not None
+                    and execution_version == row["world_version"]
+                    and initial["combat_id"] == snapshot.combat_state.combat_id
+                    and not snapshot.combat_state.ended
+                ):
+                    progress = {"phase": "turn_end", "opening": 0}
+                else:
+                    raise StateMachineError("version_conflict", "Combat continuation disappeared")
+                phase = progress["phase"]
+            effective = replace(
+                command, expected_world_version=row["world_version"], time_wait=None
+            )
+            opening = bool(progress["opening"])
+            actor = current_actor(snapshot)
+            turn_serial = snapshot.combat_state.turn_serial
+            combat = snapshot.combat_state
+            consumed_end = (
+                persisted is None
+                and type(command.payload) is CombatClosePayload
+                and combat.last_ended_turn == (combat.round_number, actor)
+            )
+            if consumed_end:
+                next_rng, changes, phase_events, proposal = rng, (), (), None
+            elif phase in ("turn_start", "turn_end"):
+                evaluated, next_rng, changes, phase_events, proposal = _phase(
+                    snapshot,
+                    actor,
+                    phase,
+                    None if opening else turn_serial - int(phase == "turn_start"),
+                    rng,
+                    self.rules.session_binding(row),
+                    self.rules.loader,
+                    opening=opening,
+                )
+            elif phase == "closure":
+                changes, phase_events = self._closure(
+                    row, package, effective, snapshot, rng, progress
+                )
+            with self.store.transaction(write=True):
+                live, saved, replay = self.admit(command, package, context, fingerprint)
+                if replay is not None:
+                    return replay
+                if saved != persisted or self._fixed(live) != (snapshot, rng):
+                    raise StateMachineError("version_conflict", "Combat phase facts changed")
+                if persisted is None:
+                    self.begin(
+                        command,
+                        fingerprint,
+                        live,
+                        live["world_version"],
+                        initial["combat_id"],
+                        "turn_end",
+                        reason=initial.get("reason"),
+                        condition_id=initial.get("condition_id"),
+                        withdrawal=initial.get("withdrawal"),
+                    )
+                    progress = self.records.turn_progress(command.session_id)
+                    initial = None
+                phase_after, time_target, reason, withdrawal = None, None, progress["reason"], None
+                seen = json.loads(progress["seen_json"])
+                waiting = False
+                if phase == "round_time":
+                    time_target = progress["time_target"]
+                    prior_clock = self.runtime.time.progress(command.session_id)
+                    prior_tick = self.owner.world.facts.time_state(command.session_id)[1]
+                    events = self.runtime.time._advance(
+                        live, package, time_target, command.command_id, "combat", 8
+                    )
+                    self.runtime.time.invalidate(command.session_id)
+                    clock = self.runtime.time.progress(command.session_id)
+                    tick = self.owner.world.facts.time_state(command.session_id)[1]
+                    if (
+                        clock is None
+                        or clock["source"] != "combat"
+                        or clock["target_tick"] != time_target
+                        or tick > time_target
+                        or (clock["status"] == "completed" and tick != time_target)
+                    ):
+                        raise StateMachineError(
+                            "invalid_time_consumer", "Round time missed its target"
+                        )
+                    waiting = clock["status"] != "completed"
+                    if (
+                        waiting
+                        and not events
+                        and tick == prior_tick
+                        and prior_clock is not None
+                        and dict(clock) == dict(prior_clock)
+                    ):
+                        # Polling an unresolved clock choice is no world-state progress.
+                        raise StateMachineError(
+                            "time_advance_pending", "Round time is still waiting"
+                        )
+                    withdrawal = (
+                        json.loads(progress["withdrawal_json"])
+                        if progress["withdrawal_json"]
+                        else None
+                    )
+                    if waiting:
+                        phase_after = "round_time"
+                    else:
+                        current = self.rules._combat_snapshot(live, for_pass=True)
+                        combat = current.combat_state
+                        if reason is not None or mechanical_outcome(current) is not None:
+                            phase_after = "closure"
+                        else:
+                            index, _ = _select(current, -1)
+                            self._set_cursor(command.session_id, combat, index, new_round=True)
+                            phase_after, time_target = "turn_start", None
+                            events.extend(
+                                self._events(
+                                    live,
+                                    package,
+                                    current,
+                                    _round_start_events(combat.round_number + 1),
+                                )
+                            )
+                else:
+                    if changes is not None:
+                        self.rules._apply_dnd_changes(
+                            live,
+                            changes,
+                            command_id=command.command_id,
+                            snapshot=snapshot,
+                            turn_starts=(actor,) if phase == "turn_start" else (),
+                        )
+                    if phase in ("turn_start", "turn_end"):
+                        if next_rng != rng:
+                            transition = RNGTransition(
+                                stream_id=rng.stream_id,
+                                input_version=rng.version,
+                                input_state=rng.state,
+                                next_state=next_rng.state,
+                                state_changed=True,
+                            )
+                            self.runtime.advance_rule_rng(command.session_id, transition, rng)
+                        if (
+                            phase == "turn_end"
+                            and not seen
+                            and getattr(command.payload, "intent_type", None) == "pass"
+                        ):
+                            phase_events = (
+                                IntentSubmitted(actor_id=actor, intent_type="pass"),
+                                *phase_events,
+                            )
+                    events = self._events(live, package, snapshot, phase_events)
+                    if phase == "closure":
+                        if reason == "withdrawal":
+                            departure = json.loads(progress["withdrawal_json"])
+                            events.extend(
+                                self._withdrawal(live, package, snapshot, departure, None)
+                            )
+                        if not self.runtime._restore_closed_round_clocks(
+                            command.session_id, progress["time_target"], progress["combat_id"]
+                        ):
+                            clock = self.runtime.time.progress(command.session_id)
+                            if clock is None or clock["status"] != "completed":
+                                raise StateMachineError(
+                                    "invalid_time_consumer", "Round time is unfinished"
+                                )
+                    events = self.owner.effects._expand_events(
+                        live,
+                        package,
+                        events,
+                        command.command_id,
+                        pass_audit_count=len(phase_events),
+                    )
+                    if phase == "turn_start":
+                        current = self.rules._combat_snapshot(live, for_pass=True)
+                        conditions = next(
+                            a.conditions for a in current.character_states if a.entity_id == actor
+                        )
+                        evaluated_conditions = next(
+                            a.conditions for a in evaluated.character_states if a.entity_id == actor
+                        )
+                        blocking = (
+                            proposal.action_blocking_conditions
+                            if conditions == evaluated_conditions
+                            else None
+                        )
+                        if mechanical_outcome(current) is not None or not action_window(
+                            current, actor, self.rules.loader, blocking=blocking
+                        ):
+                            phase_after = "turn_end"
+                    if phase == "turn_end":
+                        current = self.rules._combat_snapshot(live, for_pass=True)
+                        phase_after, time_target, reason, withdrawal = self._after_end(
+                            live, package, current, progress, events
+                        )
+                        if proposal is not None and (
+                            phase_after != "round_time"
+                            or (reason is None and mechanical_outcome(current) is None)
+                        ):
+                            digest = hashlib.sha256(
+                                canonical_json(
+                                    [actor, to_jsonable_python(proposal.progress)]
+                                ).encode()
+                            ).hexdigest()
+                            if digest in seen:
+                                raise StateMachineError(
+                                    "turn.no_progress", "The encounter cannot make turn progress"
+                                )
+                            seen.append(digest)
+                version = self.runtime.stage_outcome(effective, live, package, events)
+                if phase_after is None:
+                    receipt = self._finish(command, context, fingerprint, live, version, progress)
+                else:
+                    self.records.continue_turn_progress(
+                        progress,
+                        version,
+                        phase_after,
+                        time_target=time_target,
+                        reason=reason,
+                        seen=seen,
+                        withdrawal=withdrawal,
+                    )
+                    receipt = None
+            self.runtime.refresh_time_drivers()
+            if receipt is not None:
+                return receipt
+            if waiting:
+                raise StateMachineError(
+                    "time_advance_pending", "Retry the original command to continue its Round"
+                )
+        raise StateMachineError(
+            "combat_phase_pending", "Retry the original command to continue its Turn"
+        )

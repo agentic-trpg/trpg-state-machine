@@ -241,7 +241,11 @@ class TypedCommand:
 
 @dataclass(frozen=True, slots=True)
 class CommandReceipt:
-    """Represent the durable command outcome used for idempotent retries."""
+    """Represent a durable outcome, including dated prompts and adopted answers.
+
+    A resolved Shield attack can reference its defender's exact answer as the
+    source of the adopted attack events. An invalidated prompt is audit evidence.
+    """
 
     session_id: str
     command_id: str
@@ -252,6 +256,8 @@ class CommandReceipt:
     error_code: str | None = None
     pending_choice: PendingChoice | None = None
     pending_choices: tuple[PendingChoice, ...] | None = None
+    historical_choice: PendingChoice | None = None
+    resolution_command_id: str | None = None
 
 
 def receipt_from_json(raw: str) -> CommandReceipt:
@@ -264,6 +270,8 @@ def receipt_from_json(raw: str) -> CommandReceipt:
         )
     if data.get("pending_choice") is not None:
         data["pending_choice"] = _pending_choice_from_json_fields(data["pending_choice"])
+    if data.get("historical_choice") is not None:
+        data["historical_choice"] = _pending_choice_from_json_fields(data["historical_choice"])
     return CommandReceipt(**data)
 
 
@@ -797,6 +805,18 @@ class CommandRuntime:
             self._session_runtime.guard_time_owner(command.session_id)
             self._session_runtime.admit(admitted)
             fingerprint = self._session_runtime.fingerprint(command, admitted, context)
+            if self._combat_records.turn_progress(command.session_id) is not None:
+                from .rule_execution import RuleExecution
+
+                flow = RuleExecution(self._combat).turn_flow
+                _, progress, replay = flow.admit(command, package, context, fingerprint)
+            else:
+                flow = progress = replay = None
+        if replay is not None:
+            return replay
+        if progress is not None:
+            return flow.resume(command, package, context, fingerprint)
+        original_command = command
         if _action_resume is None:
             pending = self._pending_action_choices.get(command.session_id)
             if pending is not None:
@@ -934,6 +954,7 @@ class CommandRuntime:
             context,
             fingerprint,
             mechanism_saves=mechanism_saves,
+            original_command=original_command,
             prepared=prepared,
             _action_resume=_action_resume,
         )
@@ -947,6 +968,7 @@ class CommandRuntime:
         *,
         mechanism_saves,
         prepared=None,
+        original_command=None,
         _action_resume=None,
         _step_probe=False,
         _choice_owner=None,
@@ -956,10 +978,11 @@ class CommandRuntime:
         A probe can never commit or record a receipt. Fixed gate results are
         matched, then adopted in order before the next gate yields its input.
         """
+        opening_flow = None
         with self._transaction(write=True):
             row = self._session(command.session_id, package, context)
             self._authorize_command(row, command.actor_id, command.payload, context)
-            self._session_runtime.authorize_time_wait_reply(row, package, command, context)
+            wait = self._session_runtime.authorize_time_wait_reply(row, package, command, context)
             self._npc_handoff_command_guard(command)
             replay = self._command_replay(command, fingerprint)
             if replay is not None:
@@ -977,6 +1000,9 @@ class CommandRuntime:
                     )
                     return answer_replay
                 return replay
+            self._session_runtime.guard_combat_phase_key(
+                command, self._combat_records.turn_progress(command.session_id), wait=wait
+            )
             self._guard_pending_action_owner(
                 command.session_id,
                 expected=_action_resume[0] if _action_resume is not None else _choice_owner,
@@ -1042,7 +1068,7 @@ class CommandRuntime:
                                     package,
                                     events,
                                     command.command_id,
-                                    pass_audit_count=len(prepared.flow.events),
+                                    pass_audit_count=len(events) - 1,
                                 )
                             else:
                                 events = self._expand_events(
@@ -1055,12 +1081,6 @@ class CommandRuntime:
                         finally:
                             self._objects.mechanisms._source_command.reset(source_token)
                             self._objects.mechanisms._prepared_saves.reset(token)
-                    if type(command.payload) is StartCombat:
-                        events.extend(
-                            self._combat.coordinate_opening_time(
-                                row, package, command, prepared, len(events)
-                            )
-                        )
                     if _step_probe:
                         raise _DiscardStepCandidate
                     if type(command.payload) not in (InitializeCombat, StartCombat):
@@ -1075,6 +1095,20 @@ class CommandRuntime:
                             )
                     if events:
                         version = self._session_runtime.stage_outcome(command, row, package, events)
+                    if type(command.payload) is StartCombat:
+                        from .rule_execution import RuleExecution
+
+                        flow = RuleExecution(self._combat).turn_flow
+                        flow.begin(
+                            original_command,
+                            fingerprint,
+                            row,
+                            version,
+                            self._combat_records.active_id(command.session_id),
+                            "turn_start",
+                            opening=True,
+                        )
+                        opening_flow = flow
                 except StateMachineError as exc:
                     if exc.code in {
                         "storage_error",
@@ -1101,29 +1135,32 @@ class CommandRuntime:
                     self._conn.execute("RELEASE command_effects")
             if _step_probe:
                 raise _DiscardStepCandidate
-            receipt = self._session_runtime.finish(
-                command, context, fingerprint, row, status, version, error
-            )
-            if _action_resume is not None:
-                pending, response, response_fingerprint, _ = _action_resume
-                for reply in pending.step_replies:
-                    self._authorize_command(
-                        row, reply.command.actor_id, reply.command.payload, context
-                    )
-                    self._session_runtime.finish(
-                        reply.command, context, reply.fingerprint, row, status, version, error
-                    )
-                self._authorize_command(row, response.actor_id, response.payload, context)
-                response_receipt = self._session_runtime.finish(
-                    response,
-                    context,
-                    response_fingerprint,
-                    row,
-                    status,
-                    version,
-                    error,
+            if opening_flow is None:
+                receipt = self._session_runtime.finish(
+                    command, context, fingerprint, row, status, version, error
                 )
+                if _action_resume is not None:
+                    pending, response, response_fingerprint, _ = _action_resume
+                    for reply in pending.step_replies:
+                        self._authorize_command(
+                            row, reply.command.actor_id, reply.command.payload, context
+                        )
+                        self._session_runtime.finish(
+                            reply.command, context, reply.fingerprint, row, status, version, error
+                        )
+                    self._authorize_command(row, response.actor_id, response.payload, context)
+                    response_receipt = self._session_runtime.finish(
+                        response,
+                        context,
+                        response_fingerprint,
+                        row,
+                        status,
+                        version,
+                        error,
+                    )
         self._session_runtime.refresh_time_drivers()
+        if opening_flow is not None:
+            return opening_flow.resume(original_command, package, context, fingerprint)
         if _action_resume is not None:
             self._discard_pending_action_choice(command.session_id, expected=_action_resume[0])
             return response_receipt
@@ -1176,7 +1213,8 @@ class CommandRuntime:
         """Project committed dice or authorized live action-choice dice evidence.
 
         Return None for an unknown command, otherwise a JSON-ready mapping with
-        receipt status and rolls, including attacks and death saves, in committed event order.
+        receipt status and rolls, including initiative, attacks and death saves, in committed
+        event order. Initiative ties use their own evidence records.
         Advantage and disadvantage sources are projected independently when present.
         A roll_detail of None
         means that the stored event lacks detailed dice evidence, whether from an
@@ -1263,7 +1301,7 @@ class CommandRuntime:
             rolls = []
             for seq in receipt.event_seqs:
                 event = self._read_event(session_id, seq)
-                if event.source_command_id != command_id:
+                if event.source_command_id not in (command_id, receipt.resolution_command_id):
                     raise StateMachineError(
                         "invalid_event", "Receipt event has another command source"
                     )
@@ -1279,9 +1317,44 @@ class CommandRuntime:
                     "attack_rolled",
                     "attack_missed_position",
                     "death_save_rolled",
+                    "initiative_rolled",
+                    "initiative_tie_resolved",
                     "rest_resolved",
                     "healing_applied",
                 ):
+                    continue
+                if engine["type"] == "initiative_rolled":
+                    rolls.append(
+                        {
+                            "event_seq": seq,
+                            "type": engine["type"],
+                            "actor_id": engine["actor_id"],
+                            "modifier": engine["modifier"],
+                            "modifier_source": engine["modifier_source"],
+                            "exhaustion_penalty": engine["exhaustion_penalty"],
+                            "natural": engine["faces"][engine["kept_index"]],
+                            "roll_total": engine["total"],
+                            "advantage": engine["mode"],
+                            "advantage_sources": engine["advantage_sources"],
+                            "disadvantage_sources": engine["disadvantage_sources"],
+                            "roll_detail": {
+                                "faces": engine["faces"],
+                                "kept_index": engine["kept_index"],
+                            },
+                        }
+                    )
+                    continue
+                if engine["type"] == "initiative_tie_resolved":
+                    rolls.append(
+                        {
+                            "event_seq": seq,
+                            "type": engine["type"],
+                            "total": engine["total"],
+                            "actor_ids": engine["actor_ids"],
+                            "ordered_ids": engine["ordered_ids"],
+                            "selection_indices": engine["selection_indices"],
+                        }
+                    )
                     continue
                 if engine["type"] == "attack_missed_position" and engine.get("roll_detail") is None:
                     # Current empty-cell attacks complete without a die. Older

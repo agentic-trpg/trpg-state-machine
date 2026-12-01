@@ -4,13 +4,10 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from dnd5e_engine.evaluation_delta import (
-    ActionBudgetUpdate,
-    MovementLedgerUpdate,
     PendingReactionUpdate,
 )
 from dnd5e_engine.evaluation_opportunity import opportunity_dependencies, step_reactors
 from dnd5e_engine.evaluation_reaction_state import OpportunityDeclineState
-from dnd5e_engine.events import RoundEnded
 from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 
@@ -242,39 +239,6 @@ def withdrawal_continues(snapshot, actor_id):
     )
 
 
-def pass_snapshot_after_walk(snapshot, move_result, position):
-    """Project the validated paid movement and decline clear into detached Pass input."""
-    budget = next(
-        op.value for op in move_result.state_delta.operations if type(op) is ActionBudgetUpdate
-    )
-    ledger = next(
-        op.value for op in move_result.state_delta.operations if type(op) is MovementLedgerUpdate
-    )
-    actor_id = position.actor_id
-    combat = snapshot.combat_state
-    return snapshot.model_copy(
-        update={
-            "character_states": tuple(
-                actor.model_copy(update=budget.model_dump())
-                if actor.entity_id == actor_id
-                else actor
-                for actor in snapshot.character_states
-            ),
-            "combat_state": combat.model_copy(
-                update={
-                    "actor_zone": {**combat.actor_zone, actor_id: position.value},
-                    "movement_ledgers": {**combat.movement_ledgers, actor_id: ledger},
-                    "pending_reactions": (
-                        []
-                        if _walk_consumes_decline(snapshot, move_result, position)
-                        else combat.pending_reactions
-                    ),
-                }
-            ),
-        }
-    )
-
-
 def commit_withdrawal(
     world,
     records,
@@ -286,9 +250,8 @@ def commit_withdrawal(
     next_actor,
     *,
     landing=None,
-    round_closed=False,
 ):
-    """Commit withdrawal, returning its events and any terminal Round closure."""
+    """Adopt authoritative membership, the authorized landing and withdrawal audit."""
     sid = row["session_id"]
     combat_id = snapshot.combat_state.combat_id
     if next_actor is None:
@@ -299,24 +262,6 @@ def commit_withdrawal(
     else:
         records.withdraw_participant(sid, combat_id, actor_id, next_actor)
     events = []
-    round_ends = ()
-    if next_actor is None and not round_closed:
-        round_end = RoundEnded(round_number=snapshot.combat_state.round_number)
-        round_ends = (round_end,)
-        events.append(
-            world._capture_event(
-                sid,
-                package,
-                "combat.engine_event",
-                {
-                    "combat_id": combat_id,
-                    "scene_id": origin.scene_id,
-                    "engine_event": round_end.model_dump(mode="json"),
-                },
-                phase="combat.after_withdrawal",
-                unresolved=True,
-            )
-        )
     if landing is not None:
         events.extend(
             world.scenes.move_admitted(
@@ -348,4 +293,4 @@ def commit_withdrawal(
             source_actor_id=actor_id,
         )
     )
-    return events, round_ends
+    return events

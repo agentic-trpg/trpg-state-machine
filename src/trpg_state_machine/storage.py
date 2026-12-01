@@ -15,7 +15,7 @@ from .storage_migrations import (
 )
 from .version_map import VersionMap
 
-CURRENT_SCHEMA_VERSION = 78
+CURRENT_SCHEMA_VERSION = 79
 
 
 class _Coordinator:
@@ -29,6 +29,7 @@ class _Coordinator:
         self.recovery_generation = 0
         self.commit_generation = 0
         self.pending_action_owners = {}
+        self.combat_writers = {}
 
 
 _coordinators = WeakValueDictionary()
@@ -130,6 +131,9 @@ class SqliteStore:
 
         self.memory = SessionMemory(self)
         self._runtime_connection = RuntimeConnection(self)
+        from .combat_writer import CombatWriter
+
+        self.combat_writer = CombatWriter(self)
         self._data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
 
     @staticmethod
@@ -308,6 +312,7 @@ class SqliteStore:
         if self._scope is not None:
             raise StateMachineError("invalid_transaction", "Cannot close an active transaction")
         self._conn.close()
+        self.combat_writer.close()
         if self._grid_maps is not None:
             self._grid_maps.clear()
         self.memory.clear()
@@ -354,6 +359,7 @@ class SqliteStore:
         scope = UnitOfWork(self, write)
         started = perf_counter_ns()
         committed = False
+        uncertain = False
         try:
             self.memory.guard()
             self.memory.sync_recovery()
@@ -387,6 +393,7 @@ class SqliteStore:
                             self.memory.stats["commit_ns"] += perf_counter_ns() - commit_started
                     except BaseException:
                         if write and not self._conn.in_transaction:
+                            uncertain = True
                             self.memory.pause(scope)
                             raise StateMachineError(
                                 "commit_outcome_unknown",
@@ -449,6 +456,7 @@ class SqliteStore:
                 scope.derived_pending.clear()
                 scope.active = False
                 self._scope = None
+                self.combat_writer.finish_scope(scope, committed=committed, uncertain=uncertain)
         except sqlite3.Error as exc:
             scope.active = False
             raise StateMachineError("storage_error", "SQLite transaction failed") from exc
@@ -558,6 +566,8 @@ class UnitOfWork:
         self.memory_sessions = set()
         self.persisting = False
         self.statement_failed = False
+        self.combat_claims = set()
+        self.combat_admitted = set()
 
     def check_usable(self):
         """Reject an SQL-failed scope until its failure has been recovered."""

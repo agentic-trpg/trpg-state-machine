@@ -63,6 +63,9 @@ def test_registered_end_condition_is_fixed_and_uses_committed_turn(tmp_path, pac
         close = _close(sm, sid, package, host, "condition.close")
         current = combat.combat_state.initiative_ids[1]
         assert current == close.actor_id
+        before = sm.read_combat_snapshot(sid, package, context=host).combat_state
+        before_tick = sm.read_time_sync(sid, package, context=host).committed_tick
+        rng = sm.read_rng_context(sid, package, context=host)
         xp_before = sm.read_session(sid, package, context=host).character.xp
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_condition_receipt BEFORE INSERT ON command_receipts "
@@ -71,13 +74,21 @@ def test_registered_end_condition_is_fixed_and_uses_committed_turn(tmp_path, pac
         with pytest.raises(StateMachineError) as error:
             sm.submit_command(close, package, context=host)
         assert error.value.code == "storage_error"
-        assert not sm.read_combat_snapshot(sid, package, context=host).combat_state.ended
+        pending = sm.read_combat_snapshot(sid, package, context=host).combat_state
+        assert not pending.ended and pending.last_ended_turn == (before.round_number, current)
+        assert pending.turn_serial == before.turn_serial
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == before_tick + 6
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.read_session(sid, package, context=host).character.xp == xp_before
         assert sm.get_command_receipt(sid, close.command_id, package, context=host) is None
+        assert seen == [(combat_id, 0), (combat_id, 1)]
         sm._conn.execute("DROP TRIGGER fail_condition_receipt")
         receipt = sm.submit_command(close, package, context=host)
         assert receipt.status == "committed"
         assert sm.read_session(sid, package, context=host).phase == "exploration"
         assert sm.read_session(sid, package, context=host).character.xp == xp_before
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == before_tick + 6
+        assert sm.read_rng_context(sid, package, context=host) == rng
         assert sm.submit_command(close, package, context=host) == receipt
         closure_events = [
             event.payload["engine_event"]
@@ -90,7 +101,7 @@ def test_registered_end_condition_is_fixed_and_uses_committed_turn(tmp_path, pac
             {"type": "round_ended", "round_number": 1},
             {"type": "combat_ended", "reason": "forced", "condition_id": "test.after_npc"},
         ]
-        assert seen == [(combat_id, 0), (combat_id, 1), (combat_id, 1)]
+        assert seen == [(combat_id, 0), (combat_id, 1)]
     with StateMachine(
         path, dnd_loader=assets, combat_end_conditions={"test.after_npc": after_npc_turn}
     ) as reopened:
@@ -132,7 +143,7 @@ def test_early_terminal_round_closes_without_entering_later_turns(tmp_path, pack
             package,
             host,
             participant_ids=roster,
-            initiative_order=roster,
+            fixture_order=roster,
             opponent_profiles=(CombatOpponent(NPC, "bandit"), CombatOpponent(other, "bandit")),
             end_condition_id=final_condition,
         )

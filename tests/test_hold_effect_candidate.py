@@ -52,7 +52,10 @@ def hold_world(
         features=[canonical.get_feature(name) for name in sorted(grants)]
         + ([canonical.get_feature("cunning-strike")] if poison_assets else []),
         spells=[spell],
-        conditions=[canonical.get_condition("paralyzed")]
+        conditions=[
+            canonical.get_condition(name)
+            for name in ("paralyzed", "incapacitated", "unconscious", "prone")
+        ]
         + ([canonical.get_condition("poisoned")] if poison_assets else []),
     )
     data = item_data()

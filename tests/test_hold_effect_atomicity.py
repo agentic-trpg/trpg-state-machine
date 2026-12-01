@@ -1,7 +1,6 @@
 """Transaction and old-reader checks through the public Hold Person command path."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from dnd5e_engine import evaluation_delta as delta
@@ -9,6 +8,7 @@ from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_state import DeathSaveRecord
 from dnd_support import NPC
 from test_combat_closure import close_command
+from test_combat_turn_start_effect import receipt_events
 from test_dnd_ledger_scope import stored_state
 from test_hold_effect_candidate import (
     SECOND_TARGET,
@@ -374,30 +374,40 @@ def test_hold_attack_knockout_ends_exact_group_atomically(
         )
 
 
-def _observe_turn_flows(monkeypatch):
-    """Record the real prepared command flow across rollback and replay."""
-    original = rule_execution.RuleExecution._plan_turn
-    flows = []
+def _observe_turn_phases(monkeypatch):
+    """Record each actual engine phase without replacing its result."""
+    original = evaluation_turn.evaluate_turn_phase
+    phases = []
 
-    def observe(execution, *args, **kwargs):
-        flow = original(execution, *args, **kwargs)
-        flows.append(flow)
-        return flow
+    def observe(snapshot, **kwargs):
+        result = original(snapshot, **kwargs)
+        phases.append(result.evaluation)
+        return result
 
-    monkeypatch.setattr(rule_execution.RuleExecution, "_plan_turn", observe)
-    return flows
+    monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", observe)
+    return phases
 
 
-def _assert_flow_committed(sm, sid, package, context, rng, receipt, flow):
-    """Match the ordered command event stream and aggregate random successor."""
-    result = SimpleNamespace(
-        proposed_events=flow.events,
-        rng_transition=SimpleNamespace(
-            next_state=flow.rng.state,
-            state_changed=flow.rng.state != rng.state,
-        ),
-    )
-    _assert_result_committed(sm, sid, package, context, rng, receipt, result)
+def _assert_phases_committed(sm, sid, package, context, rng, receipt, phases):
+    """Match the actual phase stream and each transition's adopted RNG input."""
+    actual = receipt_events(sm, sid, package, context, receipt)
+    flow_events = {"intent_submitted", "round_started", "round_ended", "combat_ended"}
+    assert [
+        event
+        for event in actual
+        if event["type"] not in flow_events and event.get("phase") != "round_start"
+    ] == [event.model_dump(mode="json") for phase in phases for event in phase["proposed_events"]]
+    for phase in phases:
+        assert phase["status"] == "accepted"
+        transition = phase["rng_transition"]
+        transition.verify_input(rng)
+        rng = rng.model_copy(
+            update={
+                "state": transition.next_state,
+                "version": rng.version + int(transition.state_changed),
+            }
+        )
+    assert sm.read_rng_context(sid, package, context=context) == rng
 
 
 @pytest.mark.parametrize(("seed", "revived"), [(11, False), (390, True)])
@@ -419,10 +429,9 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
         before_rng = sm.read_rng_context(sid, package, context=context)
         save = pass_command(sid, before_save, "hold.nonterminal.save")
 
-        flows = _observe_turn_flows(monkeypatch)
+        phases = _observe_turn_phases(monkeypatch)
         receipt = sm.submit_command(save, package, context=context)
-        (flow,) = flows
-        _assert_flow_committed(sm, sid, package, context, before_rng, receipt, flow)
+        _assert_phases_committed(sm, sid, package, context, before_rng, receipt, phases)
         after = sm.read_combat_snapshot(sid, package, context=context)
         pc = next(a for a in after.character_states if a.entity_id == cast.actor_id)
         assert (pc.hp_current, pc.is_alive) == (int(revived), True)
@@ -448,7 +457,7 @@ def test_hold_knockout_public_pass_adopts_nonterminal_saves(
             assert sm.read_rng_context(sid, package, context=context) == rng
 
 
-def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
+def test_hold_knockout_public_pass_retains_terminal_death_during_closure_retry(
     tmp_path, context, monkeypatch
 ):
     """A failed save auto-hands off and the next RE save adopts a unique death."""
@@ -471,14 +480,12 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
 
         save = pass_command(sid, dying, "hold.terminal.pass")
         assert save.actor_id == NPC
-        before_events = sm.read_events(sid, package, context=context)
-        persisted = stored_state(db)
-        flows = _observe_turn_flows(monkeypatch)
+        phases = _observe_turn_phases(monkeypatch)
         close_results = []
         evaluate_close = combat_turn_flow.evaluate_closure
 
-        def observe_close(request, loader):
-            result = evaluate_close(request, loader)
+        def observe_close(request, loader, **kwargs):
+            result = evaluate_close(request, loader, **kwargs)
             close_results.append(result)
             return result
 
@@ -492,19 +499,21 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
             f"WHERE session_id=NEW.session_id AND value='{caster}') "
             "BEGIN SELECT RAISE(ABORT,'injected dying save receipt failure'); END"
         )
-        with pytest.raises(StateMachineError):
+        with pytest.raises(StateMachineError) as failure:
             sm.submit_command(save, package, context=context)
-        assert len(flows) == len(close_results) == 1 and close_results[0]["status"] == "accepted"
-        assert sm.read_combat_snapshot(sid, package, context=context) == dying
-        assert sm.read_rng_context(sid, package, context=context) == dying_rng
-        assert sm.read_events(sid, package, context=context) == before_events
-        assert stored_state(db) == persisted
+        assert failure.value.code == "storage_error"
+        assert len(close_results) == 1 and close_results[0]["status"] == "accepted"
+        pending = sm.read_combat_snapshot(sid, package, context=context)
+        assert pending.combat_state.dead_ids == {caster} and not pending.combat_state.ended
+        assert sm.read_combat_turn_status(sid, package, context=context).phase == "closure"
+        assert sm.read_rng_context(sid, package, context=context).version == dying_rng.version + 1
+        committed_phases = tuple(phases)
         assert sm.get_command_receipt(sid, save.command_id, package, context=context) is None
 
         sm._conn.execute("DROP TRIGGER fail_save_receipt")
         receipt = sm.submit_command(save, package, context=context)
-        assert flows[0] == flows[1] and close_results[0] == close_results[1]
-        _assert_flow_committed(sm, sid, package, context, dying_rng, receipt, flows[1])
+        assert tuple(phases) == committed_phases and close_results[0] == close_results[1]
+        _assert_phases_committed(sm, sid, package, context, dying_rng, receipt, phases)
         after = sm.read_combat_snapshot(sid, package, context=context)
         actor = next(a for a in after.character_states if a.entity_id == caster)
         assert (actor.hp_current, actor.is_alive) == (0, False)
@@ -526,7 +535,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         )
         committed = stored_state(db)
         assert sm.submit_command(save, package, context=context) == receipt
-        assert len(flows) == 2 and stored_state(db) == committed
+        assert tuple(phases) == committed_phases and stored_state(db) == committed
 
         close = close_command(sm, sid, package, context, "hold.knockout.close")
         xp = sm.read_session(sid, package, context=context).character.xp
@@ -544,7 +553,7 @@ def test_hold_knockout_public_pass_reaches_terminal_death_atomically(
         assert sm.world_time.read(sid, package, context=context).game_tick == clock.game_tick
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.submit_command(close, package, context=context) == closure_receipt
-        assert len(flows) == len(close_results) == 2
+        assert tuple(phases) == committed_phases and len(close_results) == 2
 
 
 @pytest.mark.parametrize("mutation", ["cast_hp", "pass_damage", "pass_omits_turn", "plain_pass"])

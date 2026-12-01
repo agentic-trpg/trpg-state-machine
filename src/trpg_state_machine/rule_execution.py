@@ -2,7 +2,6 @@
 
 import copy
 from dataclasses import asdict, replace
-from types import SimpleNamespace
 
 from dnd5e_engine.evaluation import (
     PendingPreAttackChoice,
@@ -23,7 +22,6 @@ from dnd5e_engine.evaluation_contracts import (
     CheckPayload,
     CombatClosePayload,
     CombatIntentPayload,
-    ConfiguredCloseFact,
     ExplorationCastActivityPayload,
     ExplorationEnvironmentalSpellCastPayload,
     ExplorationItemAreaFacts,
@@ -41,8 +39,6 @@ from dnd5e_engine.evaluation_contracts import (
 )
 from dnd5e_engine.evaluation_delta import (
     ConditionsUpdate,
-    DeathLedgerUpdate,
-    StateDelta,
     WorldRestEffectEnd,
 )
 from dnd5e_engine.evaluation_environmental_contracts import (
@@ -68,7 +64,6 @@ from dnd5e_engine.evaluation_shield_window import (
 )
 from dnd5e_engine.evaluation_speed_effects import spell_attack_has_speed_effect
 from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd
-from dnd5e_engine.evaluation_turn import evaluate_combat_outcome
 from dnd5e_engine.evaluation_ward_spells import (
     evaluate_bound_bane_step,
     prepare_ward_spell,
@@ -91,28 +86,18 @@ from .choice_models import (
     PendingChoice,
 )
 from .combat import DistanceWithdrawal, EncounterRegion, process_id
-from .combat_turn_flow import (
-    TurnFlow,
-    adopt_turn_flow,
-    close_turn_flow,
-    current_actor,
-    evaluate_turn_flow,
-    rng_successor,
-)
+from .combat_turn_flow import DurableTurnFlow, action_window, current_actor, mechanical_outcome
 from .combat_withdrawal import (
     CombatWithdraw,
     boundary_blockers,
     check_withdrawal,
-    commit_withdrawal,
     confine_walk,
     crosses_boundary,
     distance_withdrawal_origin,
-    pass_snapshot_after_walk,
     prepare_withdrawal,
     require_no_unmasked_opportunity,
     require_walk_bystander_clearance,
     walking_position,
-    withdrawal_continues,
 )
 from .commands import CommandReceipt
 from .dnd_checks import world_effects_ready
@@ -133,8 +118,8 @@ from .rest_activity import (
     rest_snapshot_after_time,
 )
 from .rule_sight import read_creature_sight
-from .rules_adapter import UnsupportedEffectConsequence, closed_rounds, validate_dnd_result
-from .shield_adoption import UnsupportedShieldKnockout, UnsupportedShieldTerminal
+from .rules_adapter import UnsupportedEffectConsequence, validate_dnd_result
+from .shield_adoption import UnsupportedShieldTerminal
 from .shield_window import ShieldWindows, guard_shield_window
 from .spatial import SpatialPosition
 from .spell_adoption import UnsupportedSpellConsequence
@@ -170,6 +155,7 @@ class RuleExecution:
         )
         self.shield_windows = ShieldWindows(self.store, self.runtime, self.sessions)
         self.bardic_checks = PendingBardicChecks(self)
+        self.turn_flow = DurableTurnFlow(self)
         self.action_choices = getattr(owner, "action_choice_runtime", None)
 
     @property
@@ -263,238 +249,167 @@ class RuleExecution:
             else None
         )
 
-    def _plan_turn(self, row, package, command, snapshot, rng, **options):
-        """Prepare a shared turn sequence and mechanical closure without a write lock."""
-        flow = evaluate_turn_flow(
-            snapshot, rng, self.rules.session_binding(row), self.rules.loader, **options
-        )
-        if flow.outcome is not None:
-            flow = close_turn_flow(self.rules, row, package, command, flow)
-        return flow
-
-    def _plan_explicit_closure(self, row, package, command, request, end_condition_ref):
-        """Authorize mechanical or configured closure before settling the actual TurnEnd."""
-        snapshot = request.state_snapshot
-        binding, rng = request.ruleset_binding, request.rng_context
-        if snapshot.combat_state.ended:
-            raise StateMachineError("combat_ended", "The encounter has already ended")
-        outcome = evaluate_combat_outcome(
-            snapshot, ruleset_binding=binding, loader=self.rules.loader
-        )
-        configured = None
-        if outcome is None:
-            condition_id = end_condition_ref[1] if end_condition_ref is not None else None
-            if condition_id is not None:
-                provider = self.rules.records_end_conditions.get(condition_id)
-                if provider is None:
-                    raise StateMachineError(
-                        "unknown_end_condition", "Encounter end condition is unavailable"
-                    )
-                met = provider(copy.deepcopy(snapshot))
-                if type(met) is not bool:
-                    raise StateMachineError(
-                        "invalid_end_condition_result", "Condition must return a boolean"
-                    )
-                if met:
-                    configured = ConfiguredCloseFact(
-                        condition_id=condition_id,
-                        combat_id=end_condition_ref[0],
-                        world_version=snapshot.world_version,
-                        satisfied=True,
-                    )
-            if configured is None:
-                raise StateMachineError(
-                    "closure.nonterminal", "Combat is not mechanically terminal"
-                )
-        combat = snapshot.combat_state
-        if combat.last_ended_turn == (combat.round_number, current_actor(snapshot)):
-            flow = TurnFlow(snapshot, rng, (), (), outcome, ())
-        else:
-            flow = evaluate_turn_flow(snapshot, rng, binding, self.rules.loader, finish_only=True)
-        flow = close_turn_flow(self.rules, row, package, command, flow, configured=configured)
-        return flow, request.model_copy(update={"configured_close": configured})
-
-    async def _prepare_withdrawal_turn(
-        self, row, package, context, command, region, passage, request, result, changes
-    ):
-        """Prepare the real TurnEnd from the movement and random successor."""
-        position = walking_position(changes)
-        check_withdrawal(request.state_snapshot, region, position, passage, result)
-        with self.store.transaction():
-            current = self.sessions._session(command.session_id, package, context)
-            if current["world_version"] != row["world_version"]:
-                return None
-            pass_base = self.rules._combat_snapshot(current, for_pass=True)
-        turn_input = pass_snapshot_after_walk(pass_base, result, position)
-        rng = rng_successor(request.rng_context, result.rng_transition)
-        return self._evaluate_withdrawal_turn(row, package, command, turn_input, rng)
-
-    def _evaluate_withdrawal_turn(self, row, package, command, turn_input, rng):
-        """End the departing actor's actual turn and leave its next position ineligible."""
-        continues = withdrawal_continues(turn_input, command.actor_id)
-        if current_actor(turn_input) != command.actor_id:
-            return turn_input, None, None if not continues else current_actor(turn_input)
-        flow = self._plan_turn(
-            row,
-            package,
-            command,
-            turn_input,
-            rng,
-            finish_only=not continues,
-            excluded=(command.actor_id,),
-        )
-        next_actor = (
-            current_actor(flow.candidate)
-            if continues and not flow.candidate.combat_state.ended
-            else None
-        )
-        return turn_input, flow, next_actor
-
-    def _adopt_withdrawal_turn(self, row, package, command, turn, *, rng_before=None):
-        """Stage the shared phase sequence and capture its mechanical audit in order."""
-        if turn is None:
-            return None, [], ()
-        turn_input, flow, next_actor = turn
-        if flow is None:
-            return next_actor, [], ()
-        adopt_turn_flow(self.rules, row, command.command_id, flow, rng_before=rng_before)
-        events = [
-            self.capture._capture_event(
-                command.session_id,
-                package,
-                "combat.engine_event",
-                {
-                    "combat_id": turn_input.combat_state.combat_id,
-                    "scene_id": turn_input.scene_state.scene_id,
-                    "engine_event": event.model_dump(mode="json"),
-                },
-                phase="engine.intermediate_phase_unavailable",
-                unresolved=True,
+    def _configured_close(self, snapshot, sid):
+        """Recognize an authorized configured closure after mechanical judgment."""
+        ref = self.rules.records.active_end_condition(sid)
+        if ref is None or ref[1] is None:
+            return None
+        provider = self.rules.records_end_conditions.get(ref[1])
+        if provider is None:
+            raise StateMachineError("unknown_end_condition", "Encounter condition is unavailable")
+        met = provider(copy.deepcopy(snapshot))
+        if type(met) is not bool:
+            raise StateMachineError(
+                "invalid_end_condition_result", "Condition must return a boolean"
             )
-            for event in flow.events
-        ]
-        return next_actor, events, flow.round_ends
+        return ref[1] if met else None
 
-    async def _submit_distance_withdrawal(self, command, package, context, fingerprint):
-        """Commit a no-move exit, with an ordinary RE handoff only when combat continues."""
-        sid = command.session_id
-
-        def authorized_row():
-            """Share authorization and pending-command fences across both scopes."""
-            row = self.sessions._session(sid, package, context)
-            self.sessions._authorize_command(row, command.actor_id, command.payload, context)
-            self.sessions._npc_handoff_command_guard(command)
-            self.runtime.authorize_time_wait_reply(row, package, command, context)
-            if self.action_choices is not None:
-                self.action_choices._guard_pending_action_owner(sid)
-            return row
-
-        status, error = "committed", None
-        snapshot, policy, turn = None, None, None
-        with self.store.transaction():
-            row = authorized_row()
-            if replay := self.runtime._command_replay(command, fingerprint):
-                return replay
-            guard_shield_window(self._conn, row)
-            self.rules._verify_dnd_binding(package, row)
-            rng = self.rules._rng_context(row)
-            if self.runtime.version_conflict(row, command):
-                status, error = "conflict", "version_conflict"
-            else:
-                policy = self.rules.records.active_withdrawal(sid)
-                if not isinstance(policy, DistanceWithdrawal):
-                    status, error = "rejected", "combat.withdrawal_unavailable"
-                else:
-                    snapshot = self.rules._combat_snapshot(row, for_pass=True)
-                    owner = self._conn.execute(
-                        "SELECT process_id FROM combats WHERE session_id=?", (sid,)
-                    ).fetchone()[0]
-                    if owner != process_id():
-                        raise StateMachineError(
-                            "combat_unrestorable",
-                            "Interrupted combat requires explicit recovery support",
-                        )
-                    try:
-                        origin = distance_withdrawal_origin(
-                            self.world, row, snapshot, command.actor_id, command.payload, policy
-                        )
-                    except StateMachineError as exc:
-                        status, error = "rejected", exc.code
-        if status == "committed":
-            try:
-                turn = self._evaluate_withdrawal_turn(row, package, command, snapshot, rng)
-            except StateMachineError as exc:
-                if exc.code == "invalid_rule_result":
-                    raise
-                status, error = "rejected", exc.code
-
+    def _submit_turn_command(self, command, package, context, fingerprint):
+        """Admit a new Pass or explicit close and start its durable boundaries."""
+        effective = self.runtime.prepare_timed_command(command, package, context, fingerprint)
+        initial = None
         with self.store.transaction(write=True):
-            row = authorized_row()
-            if replay := self.runtime._command_replay(command, fingerprint):
+            row, progress, replay = self.turn_flow.admit(command, package, context, fingerprint)
+            if replay is not None:
                 return replay
-            guard_shield_window(self._conn, row)
-            version = row["world_version"]
-            if (
-                self.runtime.version_conflict(row, command)
-                or self.rules._rng_context(row) != rng
-                or (
-                    snapshot is not None
-                    and (
-                        self.rules.records.active_withdrawal(sid) != policy
-                        or self.rules._combat_snapshot(row, for_pass=True) != snapshot
+            if progress is None:
+                if self.action_choices is not None:
+                    self.action_choices._guard_pending_action_owner(command.session_id)
+                guard_shield_window(self._conn, row)
+                self.rules._verify_dnd_binding(package, row)
+                if self.runtime.version_conflict(row, effective):
+                    return self.runtime.finish(
+                        command,
+                        context,
+                        fingerprint,
+                        row,
+                        "conflict",
+                        row["world_version"],
+                        "version_conflict",
                     )
-                )
-            ):
-                status, error = "conflict", "version_conflict"
-            elif status == "committed":
                 try:
-                    with self.store.savepoint():
-                        next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
-                            row, package, command, turn
-                        )
-                        events, terminal_round = commit_withdrawal(
-                            self.world,
-                            self.rules.records,
-                            row,
-                            package,
-                            snapshot,
-                            command.actor_id,
-                            origin,
-                            next_actor,
-                            round_closed=bool(round_ends),
-                        )
-                        events[:0] = turn_events
-                        events.extend(
-                            self.runtime.finish_time_wait_reply(row, package, command, events)
-                        )
-                        events = self.effects._expand_events(
-                            row,
-                            package,
-                            events,
-                            command.command_id,
-                            pass_audit_count=len(turn_events),
-                        )
-                        events.extend(
-                            self.runtime.coordinate_combat_time(
-                                row,
-                                package,
-                                command.command_id,
-                                snapshot.combat_state,
-                                (*round_ends, *terminal_round),
-                                len(events),
+                    snapshot, _ = self.turn_flow._fixed(row)
+                    combat = snapshot.combat_state
+                    if combat.ended:
+                        raise StateMachineError("combat_ended", "Combat has already ended")
+                    condition = None
+                    if type(command.payload) is CombatClosePayload:
+                        if mechanical_outcome(snapshot) is None:
+                            condition = self._configured_close(snapshot, command.session_id)
+                            if condition is None:
+                                raise StateMachineError(
+                                    "closure.nonterminal", "Combat is not mechanically terminal"
+                                )
+                    else:
+                        if current_actor(snapshot) != command.actor_id:
+                            raise StateMachineError(
+                                "not_actor_turn", "Actor does not own this Turn"
                             )
+                        capability = self.rules._dnd_capability(
+                            command.payload, command.actor_id, snapshot
                         )
-                        version = self.runtime.stage_outcome(command, row, package, events)
+                        if capability is not None:
+                            raise StateMachineError(capability, "Unsupported Pass payload")
                 except StateMachineError as exc:
                     if exc.code not in {
-                        "version_conflict",
-                        "combat.region_capability",
-                        "event_cascade_limit",
+                        "unknown_end_condition",
+                        "closure.nonterminal",
+                        "combat_ended",
+                        "not_actor_turn",
+                        "intent.capability",
+                        "combat_not_initialized",
                     }:
                         raise
-                    status = "conflict" if exc.code == "version_conflict" else "rejected"
-                    error = exc.code
-            return self.runtime.finish(command, context, fingerprint, row, status, version, error)
+                    return self.runtime.finish(
+                        command,
+                        context,
+                        fingerprint,
+                        row,
+                        "rejected",
+                        row["world_version"],
+                        exc.code,
+                    )
+                initial = dict(
+                    combat_id=combat.combat_id,
+                    reason="forced" if condition else None,
+                    condition_id=condition,
+                )
+        return self.turn_flow.resume(
+            command,
+            package,
+            context,
+            fingerprint,
+            initial=initial,
+            execution_version=effective.expected_world_version,
+        )
+
+    @staticmethod
+    def _withdrawal_data(actor_id, origin, landing=None):
+        """Keep authorized spatial facts available after the actual TurnEnd."""
+        return {
+            "actor_id": actor_id,
+            "origin": (origin.scene_id, origin.cell),
+            "landing": (landing.scene_id, landing.cell) if landing is not None else None,
+        }
+
+    def _submit_distance_withdrawal(self, command, package, context, fingerprint):
+        """Admit real distance withdrawal and preserve departure across steps."""
+        effective = self.runtime.prepare_timed_command(command, package, context, fingerprint)
+        initial = None
+        with self.store.transaction(write=True):
+            row, progress, replay = self.turn_flow.admit(command, package, context, fingerprint)
+            if replay is not None:
+                return replay
+            if progress is None:
+                if self.action_choices is not None:
+                    self.action_choices._guard_pending_action_owner(command.session_id)
+                guard_shield_window(self._conn, row)
+                self.rules._verify_dnd_binding(package, row)
+                version = row["world_version"]
+                if self.runtime.version_conflict(row, effective):
+                    return self.runtime.finish(
+                        command, context, fingerprint, row, "conflict", version, "version_conflict"
+                    )
+                policy = self.rules.records.active_withdrawal(command.session_id)
+                try:
+                    if not isinstance(policy, DistanceWithdrawal):
+                        raise StateMachineError("combat.withdrawal_unavailable", "No distance rule")
+                    snapshot, _ = self.turn_flow._fixed(row)
+                    origin = distance_withdrawal_origin(
+                        self.world, row, snapshot, command.actor_id, command.payload, policy
+                    )
+                except StateMachineError as exc:
+                    if exc.code not in {
+                        "combat.withdrawal_unavailable",
+                        "combat.withdrawal_effects_unsupported",
+                        "combat.withdrawal_distance",
+                        "not_actor_turn",
+                        "actor_incapacitated",
+                        "position_conflict",
+                    }:
+                        raise
+                    return self.runtime.finish(
+                        command, context, fingerprint, row, "rejected", version, exc.code
+                    )
+                initial = dict(
+                    combat_id=snapshot.combat_state.combat_id,
+                    withdrawal=self._withdrawal_data(command.actor_id, origin),
+                )
+        return self.turn_flow.resume(
+            command,
+            package,
+            context,
+            fingerprint,
+            initial=initial,
+            execution_version=effective.expected_world_version,
+        )
+
+    def _combat_action_needs_end(self, row):
+        """Use the actual owner's adopted life and action limits after a complete action."""
+        snapshot = self.rules._combat_snapshot(row, for_pass=True)
+        return mechanical_outcome(snapshot) is not None or not action_window(
+            snapshot, current_actor(snapshot), self.rules.loader
+        )
 
     def _exploration_error(
         self, row, command, *, exploration_spell, casting_finish=False, casting_activity=False
@@ -714,6 +629,21 @@ class RuleExecution:
 
     async def submit(self, command, package, context, fingerprint, *, _spell_save_resume=None):
         """Submit rules, resolving a failed pick's save after its draft rolls back."""
+        with self.store.transaction():
+            _, progress, replay = self.turn_flow.admit(command, package, context, fingerprint)
+        if replay is not None:
+            return replay
+        if progress is not None:
+            return self.turn_flow.resume(command, package, context, fingerprint)
+        if (
+            type(command.payload) is CombatClosePayload
+            or getattr(command.payload, "intent_type", None) == "pass"
+        ):
+            return self._submit_turn_command(command, package, context, fingerprint)
+        if type(command.payload) is CombatWithdraw and (
+            command.payload.target_cell is None and command.payload.passage_id is None
+        ):
+            return self._submit_distance_withdrawal(command, package, context, fingerprint)
         try:
             return await self._submit(
                 command, package, context, fingerprint, _spell_save_resume=_spell_save_resume
@@ -916,6 +846,7 @@ class RuleExecution:
         A failed independent check with a held Bardic die saves its original roll
         for the selected PC to finalize through the same choice response entry.
         """
+        original_command = command
         if type(command.payload) is ExplorationFeaturePayload:
             return self._submit_bardic_grant(command, package, context, fingerprint)
         if (
@@ -1097,10 +1028,6 @@ class RuleExecution:
         long_rest = type(command.payload) is LongRest
         if casting_activity or (not (exploration_rule or rest) and shield_prompt is None):
             command = self.runtime.prepare_timed_command(command, package, context, fingerprint)
-        if type(command.payload) is CombatWithdraw and (
-            command.payload.target_cell is None and command.payload.passage_id is None
-        ):
-            return await self._submit_distance_withdrawal(command, package, context, fingerprint)
         object_check = type(command.payload) in OPENABLE_CHECK_OPERATIONS
         mechanism_check = type(command.payload) is CheckMechanism
         domain_check = object_check or mechanism_check
@@ -1267,11 +1194,6 @@ class RuleExecution:
                     "unsupported_operation", "Standalone saves require exploration"
                 )
             self.sessions._npc_combat_location_guard(shield_original or command)
-            end_condition_ref = (
-                self.rules.records.active_end_condition(command.session_id)
-                if type(command.payload) is CombatClosePayload
-                else None
-            )
             if row["evaluator_version"] != EVALUATOR_VERSION:
                 raise StateMachineError(
                     "ruleset_binding_mismatch", "Pinned evaluator version is not installed"
@@ -1618,11 +1540,6 @@ class RuleExecution:
         if capability is None and not world_ready:
             capability = "world_precondition_failed"
         result, changes, shield_token = None, (), None
-        withdrawal_turn = None
-        turn_flow = None
-        action_flow = None
-        explicit_close = type(command.payload) is CombatClosePayload
-        pass_requested = getattr(command.payload, "intent_type", None) == "pass"
         spent_spell_grants = ()
         preverified_spell_save = False
         if _spell_save_resume is not None:
@@ -1804,38 +1721,6 @@ class RuleExecution:
                                 else None,
                             )
                         request, result = evaluated
-                    elif explicit_close or pass_requested:
-                        try:
-                            if explicit_close:
-                                turn_flow, request = self._plan_explicit_closure(
-                                    row, package, command, request, end_condition_ref
-                                )
-                            elif current_actor(request.state_snapshot) != command.actor_id:
-                                raise StateMachineError(
-                                    "not_actor_turn", "Actor does not own current Turn"
-                                )
-                            else:
-                                turn_flow = self._plan_turn(
-                                    row,
-                                    package,
-                                    command,
-                                    request.state_snapshot,
-                                    rng,
-                                    emit_pass=True,
-                                )
-                        except StateMachineError as exc:
-                            if exc.code in {"invalid_rule_result", "invalid_end_condition_result"}:
-                                raise
-                            capability = exc.code
-                        if turn_flow is not None:
-                            result = SimpleNamespace(
-                                status="accepted",
-                                proposed_events=turn_flow.events,
-                                state_delta=StateDelta(
-                                    operations=(),
-                                    expected_world_version=request.state_snapshot.world_version,
-                                ),
-                            )
                     else:
                         result = await self.rules._evaluate_dnd(copy.deepcopy(request))
                 except RulesetBindingError as exc:
@@ -1853,7 +1738,7 @@ class RuleExecution:
                         "rule_evaluation_failed",
                         "Evaluator failed; original command may be retried",
                     ) from exc
-                if result is not None and turn_flow is None:
+                if result is not None:
                     try:
                         result, changes = validate_dnd_result(
                             request,
@@ -1867,8 +1752,6 @@ class RuleExecution:
                         capability = "effect.capability"
                     except UnsupportedShieldTerminal:
                         capability = "combat.shield_terminal_unsupported"
-                    except UnsupportedShieldKnockout:
-                        capability = "combat.shield_knockout_unsupported"
                     if (
                         unconfined is not None
                         and capability is None
@@ -1882,90 +1765,15 @@ class RuleExecution:
                             capability = exc.code
                     if withdrawal_requested and capability is None and result.status == "accepted":
                         try:
-                            withdrawal_turn = await self._prepare_withdrawal_turn(
-                                row,
-                                package,
-                                context,
-                                command,
-                                region,
-                                passage,
-                                request,
-                                result,
-                                changes,
+                            check_withdrawal(
+                                snapshot, region, walking_position(changes), passage, result
                             )
                         except StateMachineError as exc:
                             if exc.code == "invalid_rule_result":
                                 raise
                             capability = exc.code
-                if (
-                    capability is None
-                    and turn_flow is None
-                    and not withdrawal_requested
-                    and result is not None
-                    and result.status == "accepted"
-                    and request.operation_kind == "combat.intent"
-                ):
-                    before = request.state_snapshot.combat_state
-                    ledgers = [
-                        op for op in result.state_delta.operations if type(op) is DeathLedgerUpdate
-                    ]
-                    if ledgers:
-                        candidate = result.candidate_state
-                        if (
-                            len(ledgers) != 1
-                            or candidate is None
-                            or candidate.combat_state.dead_ids != ledgers[0].dead_ids
-                            or candidate.combat_state.party_ids != before.party_ids
-                            or candidate.combat_state.encounter_ids != before.encounter_ids
-                            or candidate.scene_state != request.state_snapshot.scene_state
-                        ):
-                            raise StateMachineError(
-                                "invalid_rule_result", "Action death candidate differs"
-                            )
-                        binding = self.rules.session_binding(row)
-                        outcome = evaluate_combat_outcome(
-                            candidate, ruleset_binding=binding, loader=self.rules.loader
-                        )
-                        if (
-                            outcome is not None
-                            or current_actor(candidate) in candidate.combat_state.dead_ids
-                        ):
-                            with self.store.transaction():
-                                live = self.sessions._session(command.session_id, package, context)
-                                if live["world_version"] != row["world_version"]:
-                                    raise StateMachineError(
-                                        "version_conflict", "Action combat facts changed"
-                                    )
-                                base = self.rules._combat_snapshot(live, for_pass=True)
-                            effect_ids = {
-                                e.effect_instance_id or (e.target_id, e.id, e.origin)
-                                for e in base.effect_states
-                            }
-                            filtered = {
-                                e.effect_instance_id or (e.target_id, e.id, e.origin)
-                                for e in request.state_snapshot.effect_states
-                            } - effect_ids
-                            candidate = candidate.model_copy(
-                                update={
-                                    "scene_state": base.scene_state,
-                                    "effect_states": tuple(
-                                        e
-                                        for e in candidate.effect_states
-                                        if (e.effect_instance_id or (e.target_id, e.id, e.origin))
-                                        not in filtered
-                                    ),
-                                }
-                            )
-                            next_rng = rng_successor(rng, result.rng_transition)
-                            try:
-                                action_flow = self._plan_turn(
-                                    row, package, command, candidate, next_rng
-                                )
-                            except StateMachineError as exc:
-                                if exc.code == "invalid_rule_result":
-                                    raise
-                                capability = exc.code
             self.rules._verify_dnd_binding(package, row)
+        flow_command = None
         choice_requested = result is not None and result.status == "needs_choice"
         bardic_candidate = (
             self.bardic_checks.candidate(command, request, result)
@@ -2224,13 +2032,6 @@ class RuleExecution:
                 pending_choice, version = bardic_prompt
                 status = "pending_choice"
             else:
-                if (
-                    type(command.payload) is CombatClosePayload
-                    and request.configured_close is not None
-                    and self.rules.records.active_end_condition(command.session_id)
-                    != end_condition_ref
-                ):
-                    raise StateMachineError("version_conflict", "Encounter condition changed")
                 if not (exploration_spell or rest):
                     self.sessions._npc_combat_target_guard(
                         replace(command, payload=request.payload)
@@ -2243,10 +2044,8 @@ class RuleExecution:
                     )
                 # These casts already verified their ordered saves before
                 # writes. The live read fence and facts above guard adoption.
-                if (
-                    turn_flow is None
-                    and not ward_spell
-                    and not (environmental_spell and command.payload.spell_id == "faerie-fire")
+                if not ward_spell and not (
+                    environmental_spell and command.payload.spell_id == "faerie-fire"
                 ):
                     result, changes = validate_dnd_result(
                         request,
@@ -2284,8 +2083,6 @@ class RuleExecution:
                             require_walk_bystander_clearance(
                                 self.world, command.session_id, snapshot, position
                             )
-                        if withdrew and (withdrawal_turn is None):
-                            raise StateMachineError("version_conflict", "Withdrawal turn changed")
                     if domain_check:
                         current_plan = check_service.prepare_check(
                             row, command.actor_id, command.payload, package
@@ -2294,9 +2091,6 @@ class RuleExecution:
                             raise StateMachineError(
                                 "version_conflict", "Object check dependencies changed"
                             )
-                    round_ends = (
-                        turn_flow.round_ends if turn_flow is not None else closed_rounds(result)
-                    )
                     time_events = []
                     if rest:
                         expiries = prepare_rest_time_expiries(self.world, request, rest_plan)
@@ -2465,7 +2259,7 @@ class RuleExecution:
                         turn_starts=tuple(
                             event.actor_id
                             for event in result.proposed_events
-                            if turn_flow is None and event.type == "turn_started"
+                            if event.type == "turn_started"
                         ),
                     )
                     if spent_spell_grants:
@@ -2520,36 +2314,8 @@ class RuleExecution:
                     # Failure consequences and automatic hooks both consume the
                     # original rule result's candidate RNG successor. Never
                     # overwrite a mechanism successor with this earlier state.
-                    if turn_flow is not None:
-                        adopt_turn_flow(
-                            self.rules,
-                            row,
-                            command.command_id,
-                            turn_flow,
-                            write_unchanged_rng=True,
-                        )
-                    elif action_flow is None and (
-                        withdrawal_turn is None or withdrawal_turn[1] is None
-                    ):
-                        self.runtime.advance_rule_rng(
-                            command.session_id, result.rng_transition, rng
-                        )
-                    if action_flow is not None:
-                        candidate = action_flow.steps[0].before
-                        if self.rules._combat_snapshot(row, for_pass=True) != candidate:
-                            raise StateMachineError(
-                                "invalid_rule_result",
-                                "Staged action differs from its TurnEnd input",
-                            )
-                        adopt_turn_flow(
-                            self.rules, row, command.command_id, action_flow, rng_before=rng
-                        )
-                        round_ends = (*round_ends, *action_flow.round_ends)
-                    rule_events = (
-                        (*result.proposed_events, *action_flow.events)
-                        if action_flow is not None
-                        else result.proposed_events
-                    )
+                    self.runtime.advance_rule_rng(command.session_id, result.rng_transition, rng)
+                    rule_events = result.proposed_events
                     if casting_finish and isinstance(result.proposed_events[-1], ObjectIdentified):
                         self.world.spell_casts.record_identification(
                             command.session_id,
@@ -2654,8 +2420,6 @@ class RuleExecution:
                         for event in rule_events
                         if not isinstance(event, ObjectIdentified)
                     ]
-                    planned_turn = turn_flow or action_flow
-                    pass_audit_count = len(planned_turn.events) if planned_turn is not None else 0
                     if long_rest:
                         events[0:0] = [
                             self.capture._capture_event(
@@ -2676,33 +2440,6 @@ class RuleExecution:
                             for effect in operation.expected
                         ]
                     events.extend(effects_events)
-                    if withdrew:
-                        if withdrawal_turn is not None and (
-                            self.rules._combat_snapshot(row, for_pass=True) != withdrawal_turn[0]
-                        ):
-                            raise StateMachineError(
-                                "combat.withdrawal_handoff_facts",
-                                "Movement changed the fixed withdrawal turn facts",
-                            )
-                        next_actor, turn_events, round_ends = self._adopt_withdrawal_turn(
-                            row, package, command, withdrawal_turn, rng_before=rng
-                        )
-                        withdrawal_events, terminal_round = commit_withdrawal(
-                            self.world,
-                            self.rules.records,
-                            row,
-                            package,
-                            snapshot,
-                            command.actor_id,
-                            SpatialPosition(position.scene_id, position.value),
-                            next_actor,
-                            landing=passage.landing if passage is not None else None,
-                            round_closed=bool(round_ends) and next_actor is None,
-                        )
-                        events.extend(turn_events)
-                        events.extend(withdrawal_events)
-                        pass_audit_count += len(turn_events)
-                        round_ends = (*round_ends, *terminal_round)
                     events.extend(spell_end_events)
                     events.extend(
                         effect_time.spell_end_event(row["session_id"], package, ending)
@@ -2775,33 +2512,40 @@ class RuleExecution:
                         finally:
                             mechanisms._source_command.reset(source_token)
                             mechanisms._prepared_saves.reset(token)
-                    elif pass_audit_count:
-                        events = self.effects._expand_events(
-                            outcome_row,
-                            package,
-                            events,
-                            command.command_id,
-                            pass_audit_count=pass_audit_count,
-                        )
                     else:
                         events = self.effects._expand_events(
                             outcome_row, package, events, command.command_id
                         )
                     events = time_events + events
-                    if round_ends:
-                        events.extend(
-                            self.runtime.coordinate_combat_time(
-                                row,
-                                package,
-                                command.command_id,
-                                snapshot.combat_state,
-                                round_ends,
-                                len(events),
-                            )
-                        )
                     if shield_prompt is not None:
                         self.shield_windows.close(response)
                     version = self.runtime.stage_outcome(command, row, package, events)
+                    if shield_prompt is not None:
+                        self.shield_windows.adopt_source(shield_original, response, row, version)
+                    if withdrew or (
+                        type(command.payload) in (CombatIntentPayload, ItemUsePayload)
+                        and self._combat_action_needs_end(row)
+                    ):
+                        flow = response if shield_prompt is not None else original_command
+                        withdrawal = (
+                            self._withdrawal_data(
+                                command.actor_id,
+                                SpatialPosition(position.scene_id, position.value),
+                                passage.landing if passage is not None else None,
+                            )
+                            if withdrew
+                            else None
+                        )
+                        self.turn_flow.begin(
+                            flow,
+                            fingerprint,
+                            row,
+                            version,
+                            snapshot.combat_state.combat_id,
+                            "turn_end",
+                            withdrawal=withdrawal,
+                        )
+                        flow_command = flow
                 except StateMachineError as exc:
                     if exc.code not in {
                         "event_cascade_limit",
@@ -2868,49 +2612,50 @@ class RuleExecution:
                 )
             if confirmation is not None and status == "committed":
                 self.multi_spell_choices.finish_finalize(confirmation, "accepted")
-            receipt = self.runtime.finish(
-                confirmation or response or command,
-                context,
-                fingerprint,
-                row,
-                status,
-                version,
-                error,
-                pending_choice=pending_choice,
-                pending_choices=pending_choices,
-            )
-            if _attack_resume is not None:
-                pending, reply, reply_fingerprint = _attack_resume
-                for earlier in pending.step_replies:
-                    self.runtime.finish(
-                        earlier.command,
+            if flow_command is None:
+                receipt = self.runtime.finish(
+                    confirmation or response or command,
+                    context,
+                    fingerprint,
+                    row,
+                    status,
+                    version,
+                    error,
+                    pending_choice=pending_choice,
+                    pending_choices=pending_choices,
+                )
+                if _attack_resume is not None:
+                    pending, reply, reply_fingerprint = _attack_resume
+                    for earlier in pending.step_replies:
+                        self.runtime.finish(
+                            earlier.command,
+                            context,
+                            earlier.fingerprint,
+                            row,
+                            status,
+                            version,
+                            error,
+                        )
+                    receipt = self.runtime.finish(
+                        reply, context, reply_fingerprint, row, status, version, error
+                    )
+                if spell_save_reply is not None:
+                    self.sessions._authorize_command(
+                        row, spell_save_reply.actor_id, spell_save_reply.payload, context
+                    )
+                    receipt = self.runtime.finish(
+                        spell_save_reply,
                         context,
-                        earlier.fingerprint,
+                        _spell_save_resume[2],
                         row,
                         status,
                         version,
                         error,
                     )
-                receipt = self.runtime.finish(
-                    reply, context, reply_fingerprint, row, status, version, error
-                )
-            if spell_save_reply is not None:
-                self.sessions._authorize_command(
-                    row, spell_save_reply.actor_id, spell_save_reply.payload, context
-                )
-                receipt = self.runtime.finish(
-                    spell_save_reply,
-                    context,
-                    _spell_save_resume[2],
-                    row,
-                    status,
-                    version,
-                    error,
-                )
-            if pick_reply is not None:
-                receipt = self.runtime.finish(
-                    reply, context, reply_fingerprint, row, status, version, error
-                )
+                if pick_reply is not None:
+                    receipt = self.runtime.finish(
+                        reply, context, reply_fingerprint, row, status, version, error
+                    )
         if pick_reply is not None:
             # Both receipts are durable once the write scope has closed.
             self.action_choices._discard_pending_action_choice(
@@ -2925,6 +2670,8 @@ class RuleExecution:
             self.action_choices._discard_pending_action_choice(
                 command.session_id, expected=_spell_save_resume[0]
             )
+        if flow_command is not None:
+            return self.turn_flow.resume(flow_command, package, context, fingerprint)
         return receipt
 
     def _bardic_grant_request(self, row, command, package):
@@ -3097,7 +2844,7 @@ class RuleExecution:
     def _finish_shield_error(self, response, context, fingerprint, row, error):
         """Commit a verified refusal and discard a checkpoint whose input has expired."""
         if error == "choice_stale":
-            self.shield_windows.close(response)
+            self.shield_windows.abandon_source(row)
         status = "conflict" if error == "version_conflict" else "rejected"
         return self.runtime.finish(
             response, context, fingerprint, row, status, row["world_version"], error
