@@ -469,10 +469,9 @@ class SessionAccess:
             )
 
     def _npc_combat_target_visible(self, session_id, actor_id, target_id, snapshot, package):
-        """Require the authorized clear-scene profile and actual sight in formal encounters."""
+        """Authorize the current target through the formal View or authored clear-scene gate."""
         if snapshot is None:
             return False
-        definition = self.world_facts.instances.actor(session_id, actor_id)
         locations = dict(
             self._conn.execute(
                 "SELECT actor_id,current_scene_id FROM actors "
@@ -480,15 +479,36 @@ class SessionAccess:
                 (session_id, actor_id, target_id),
             ).fetchall()
         )
+        if (
+            actor_id not in locations
+            or target_id not in locations
+            or locations[actor_id] != locations[target_id]
+        ):
+            return False
+        if (withdrawal := self.combats.active_withdrawal(session_id)) is not None:
+            combat = snapshot.combat_state
+            if (
+                snapshot.session_id != session_id
+                or combat.combat_id != withdrawal.combat_id
+                or combat.ended
+                or locations[actor_id] != withdrawal.scene_id
+                or snapshot.scene_state.scene_id != withdrawal.scene_id
+                or actor_id not in combat.actor_zone
+                or target_id not in combat.actor_zone
+                or target_id in combat.hidden_entities
+            ):
+                return False
+            visible = self.creature_visibility(session_id, actor_id, (target_id,), package)
+            return visible.get(target_id) is True
+
+        definition = self.world_facts.instances.actor(session_id, actor_id)
         states = {a.entity_id: a for a in snapshot.character_states}
         grid = snapshot.scene_state.grid
         observer, target = states.get(actor_id), states.get(target_id)
-        if (
+        return not (
             definition is None
             or definition.senses is None
             or not dict(definition.senses)["visual"]
-            or target_id not in locations
-            or locations.get(actor_id) != locations.get(target_id)
             or observer is None
             or target is None
             or observer.conditions
@@ -500,9 +520,4 @@ class SessionAccess:
             or grid.wall_segments
             or grid.blocked_cells
             or grid.cover_cells
-        ):
-            return False
-        if self.combats.active_withdrawal(session_id) is None:
-            return True
-        visible = self.creature_visibility(session_id, actor_id, (target_id,), package)
-        return visible.get(target_id) is True
+        )

@@ -18,7 +18,7 @@ from test_dnd_runtime import attack
 from test_npc_evaluation_tasks import create_task
 from test_npc_state import SOURCE
 
-from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
+from trpg_state_machine import StateMachine, StateMachineError, TypedCommand, rule_sight
 from trpg_state_machine.npc_results import NPCEvaluationResult
 from trpg_state_machine.npc_state import Goal, SourceReference
 from trpg_state_machine.package import _validate
@@ -131,13 +131,22 @@ def test_enemy_moves_into_melee_then_attacks_and_passes(tmp_path, context):
         )
 
 
-def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path, context):
+@pytest.mark.parametrize(
+    ("cover", "visible", "npc_cell"),
+    [({}, True, "2,0"), ({"10,9": "half"}, True, "1,0"), ({"1,0": "total"}, False, "2,0")],
+    ids=["clear", "off-ray-cover", "total-cover"],
+)
+def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(
+    tmp_path, context, cover, visible, npc_cell, monkeypatch
+):
     """Complete an exploration/combat cycle with a canonical mobile enemy."""
     assets = modern_loader()
     data = opening_data(yaml.safe_load(SOURCE.read_text("utf-8")), assets)
     data.pop("time_binding")  # NPC evaluation and grants require the legacy clock.
-    data["actors"][0]["initial_cell"] = "2,0"
+    data["actors"][0]["initial_cell"] = npc_cell
     foundation = data["rule_bindings"]["noncombat_foundation"]
+    for grid in (data["scenes"][0]["grid"], foundation["snapshot"]["scene_state"]["grid"]):
+        grid["cover_cells"] = cover
     foundation["rng_state"] = RNGState.capture(Random(9)).model_dump(mode="json")
     foundation["snapshot"]["character_states"][0]["hp_current"] = 8
     data["pc_templates"][0]["character"]["hp"]["current"] = 8
@@ -189,7 +198,21 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
         combat = before.combat_state
         assert combat.initiative_ids[combat.current_turn_index] == NPC
         assert combat.monster_slug_by_entity == {NPC: "bandit"}
-        assert combat.actor_zone == {pc: "0,0", NPC: "2,0"}
+        assert combat.actor_zone == {pc: "0,0", NPC: npc_cell}
+        sight_builds = []
+        compute_sight = rule_sight.compute_creature_sight
+
+        def record_sight(world, session_id, observer_id, targets, current_package):
+            """Record actual builds for this observer and target across movement."""
+            if observer_id == NPC and targets == (pc,):
+                sight_builds.append(world.characters.position(session_id, observer_id).cell)
+            return compute_sight(world, session_id, observer_id, targets, current_package)
+
+        monkeypatch.setattr(rule_sight, "compute_creature_sight", record_sight)
+        with sm._transaction():
+            assert sm._directed_creature_visibility(sid, NPC, (pc,), package) == {pc: visible}
+            assert sm._directed_creature_visibility(sid, NPC, (pc,), package) == {pc: visible}
+        assert sight_builds == [npc_cell]
         before_rng = sm.read_rng_context(sid, package, context=host)
         rolls = before_rng.state.restore()
         natural = rolls.randint(1, 20)
@@ -202,15 +225,22 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
         )
         result = sm.run_enemy_turn(sid, NPC, package, **request)
         assert result.status == "completed", result
+        if not visible:
+            assert tuple(r.command_id.rsplit(":", 1)[-1] for r in result.receipts) == ("pass",)
+            assert result.receipts[0].status == "committed"
+            after = sm.read_combat_snapshot(sid, package, context=host)
+            assert after.combat_state.actor_zone == combat.actor_zone
+            assert after.character_states[0].hp_current == before.character_states[0].hp_current
+            assert sm.read_rng_context(sid, package, context=host) == before_rng
+            assert sight_builds == [npc_cell]
+            return
         assert all(r.status == "committed" and r.actor_id == NPC for r in result.receipts), [
             (r.status, r.error_code) for r in result.receipts
         ]
-        assert tuple(r.command_id.rsplit(":", 1)[-1] for r in result.receipts) == (
-            "move",
-            "attack",
-            "pass",
-        ), result
-        _, attack_receipt, _ = result.receipts
+        moved = npc_cell != "1,0"
+        expected_steps = ("move", "attack", "pass") if moved else ("attack", "pass")
+        assert tuple(r.command_id.rsplit(":", 1)[-1] for r in result.receipts) == expected_steps
+        attack_receipt = result.receipts[-2]
         events = sm.read_events(sid, package, context=host)
         attack_events = [
             event.payload["engine_event"]
@@ -225,6 +255,7 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
             natural,
             3,
         )
+        assert sight_builds == (["2,0", "1,0"] if moved else ["1,0"])
         assert roll["is_hit"] and roll["roll_total"] == natural + 3
         (damage,) = [event for event in attack_events if event["type"] == "damage_applied"]
         assert (damage["target_id"], damage["damage_type"], damage["amount"]) == (
@@ -235,7 +266,7 @@ def test_canonical_bandit_moves_attacks_and_passes_in_dynamic_encounter(tmp_path
         after = sm.read_combat_snapshot(sid, package, context=host)
         current = after.combat_state
         assert current.actor_zone == {pc: "0,0", NPC: "1,0"}
-        assert current.movement_ledgers[NPC].spent_ft == 5
+        assert current.movement_ledgers[NPC].spent_ft == (5 if moved else 0)
         assert current.initiative_ids[current.current_turn_index] == pc
         assert current.turn_serial == combat.turn_serial + 1
         before_hp = next(
