@@ -107,10 +107,12 @@ class StateMachine(
         self._store = SqliteStore(database)
         # Action-level choices are provisional and never part of SQLite backup.
         self._pending_action_choices = {}
-        self._sessions = SessionAccess(self._store)
         self._world_facts = WorldFacts(self._store)
         self._characters = CharacterFacts(self._store, self._world_facts, loader)
         self._combat_records = CombatRecords(self._store)
+        self._sessions = SessionAccess(
+            self._store, self._world_facts, self._combat_records, self._directed_creature_visibility
+        )
         self._npc_bootstrap = NPCBootstrap(self._store)
         self._activity_records = ActivityRecords(self._store)
         self._event_capture = EventCapture(self._store, self._characters, self._world_facts)

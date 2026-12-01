@@ -10,6 +10,7 @@ from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_initiative import CombatInitiativeRequest, evaluate_combat_initiative
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.evaluation_state import NPCStatBlockBinding
+from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd_support import NPC, create
@@ -17,6 +18,7 @@ from modern_support import modern_data, modern_loader
 from test_dnd_npc_availability import npc_command
 from test_scoped_runtime_validation import measure
 from test_session_time_coordination import Clock, Scheduler, start, sync
+from test_world_daylight import DAYLIGHT_TIME
 
 from trpg_state_machine import (
     CombatOpponent,
@@ -666,6 +668,59 @@ def test_pursuit_opening_persists_distance_and_current_facts(tmp_path, package_d
         assert reopened.read_combat_withdrawal(sid, package, context=host) == policy
         assert reopened.read_combat_region(sid, package, context=host) is None
         assert reopened.submit_command(command, package, context=host) == receipt
+
+
+def test_opening_leaves_live_daylight_and_checks_only_the_reached_move(
+    tmp_path, package_data, context
+):
+    assets = modern_loader()
+    data = opening_data(package_data, assets)
+    data["time_binding"] = asdict(DAYLIGHT_TIME)
+    data["scenes"][0]["daylight"] = "scene"
+    for actor in data["actors"]:
+        actor.pop("npc_state", None)
+    blocker = data["scenes"][0]["objects"][0]
+    blocker.update(initial_cell="1,1", movable=True, blocks_passage=True)
+    package = _validate(data)
+    host = replace(context, can_start_combat=True)
+    with StateMachine(tmp_path / "opening-daylight-obstacle.db", dnd_loader=assets) as sm:
+        sid = create(sm, package, host)
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        assert GridTopology(before.scene_state.grid).light_on_cell("0,0") == "dark"
+        pc = sm.read_session(sid, package, context=host).pc_actor_id
+        command = start_command(
+            sm, sid, package, host, fixture_order=(pc, NPC), opponent_profiles=()
+        )
+        receipt = sm.submit_command(command, package, context=host)
+        assert receipt.status == "committed", receipt
+        assert (
+            sm.get_illumination_area(sid, pc, ("0,0",), package, context=host)[0]["illumination"]
+            == "dark"
+        )
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        blocked = TypedCommand(
+            sid,
+            "walk-into-actual-blocker",
+            pc,
+            "combat.intent",
+            CombatIntentPayload(intent_type="move", target_zone_id="1,1"),
+            combat.world_version,
+        )
+        refused = sm.submit_command(blocked, package, context=host)
+        assert (refused.status, refused.error_code) == ("rejected", "movement.capability")
+        assert sm.read_combat_snapshot(sid, package, context=host) == combat
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        clear = replace(
+            blocked,
+            command_id="walk-clear-of-blocker",
+            payload=CombatIntentPayload(intent_type="move", target_zone_id="0,1"),
+        )
+        moved = sm.submit_command(clear, package, context=host)
+        assert moved.status == "committed", moved
+        assert sm.read_combat_snapshot(sid, package, context=host).combat_state.actor_zone[pc] == (
+            "0,1"
+        )
 
 
 def test_start_requires_one_valid_withdrawal_configuration(tmp_path, package_data, context):

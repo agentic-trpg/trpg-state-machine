@@ -18,6 +18,7 @@ from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_mod
 from dnd5e_engine.events import ActorMoved
 
 from .errors import StateMachineError
+from .instance_data import passage_index
 from .package import canonical_json
 
 
@@ -246,6 +247,39 @@ def require_walk_route(world, sid, position):
     path = position.path
     if any(grid.edge_distance(start, end) is None for start, end in pairwise(path)):
         _invalid("Walking route contains an invalid grid edge")
+    reached = set(path[1:])
+    relevant = reached.copy()
+    for start, end in pairwise(path):
+        x, y = start.split(",")
+        end_x, end_y = end.split(",")
+        if x != end_x and y != end_y:
+            relevant.update((f"{x},{end_y}", f"{end_x},{y}"))
+    if world.closed_combat_passage_cells(sid, scene, cells=relevant):
+        raise StateMachineError("movement.capability", "Route crosses a closed doorway")
+    passages = passage_index(world.store, sid)
+    _, occupants = world.grid.reader.region_occupants(sid, scene, relevant)
+    terrain_candidates = set()
+    for oid, cell, blocks in occupants:
+        if oid in passages.by_door:
+            continue  # Shared doors occupy their thresholds, independent of the object anchor.
+        if blocks:
+            raise StateMachineError("movement.capability", "Route crosses a live blocker")
+        if cell in reached and not grid.is_difficult_terrain(cell):
+            terrain_candidates.add((oid, cell))
+    terrain_doors = {
+        oid
+        for cell in reached
+        if not grid.is_difficult_terrain(cell)
+        for oid in passages.doors_by_threshold.get((scene, cell), ())
+    }
+    if any(
+        cell in world.objects.spatial.project(sid, oid, None).difficult_terrain_cells
+        for oid, cell in terrain_candidates
+    ) or any(
+        world.objects.spatial.project(sid, oid, None).difficult_terrain_cells
+        for oid in terrain_doors
+    ):
+        raise StateMachineError("movement.capability", "Route crosses unpriced difficult terrain")
     environment = world.environment
     if world.objects.mechanisms.has_armed_region_entry(sid, scene, path):
         raise StateMachineError("movement.capability", "Route exceeds supported combat movement")

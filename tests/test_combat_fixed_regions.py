@@ -4,8 +4,11 @@ from dataclasses import replace
 
 import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.types.conditions import ActiveCondition
+from dnd5e_srd_data import BundledAssetLoader
 from dnd_support import initialize
-from test_timed_spell_cast import NPC, A, move_command, pass_command
+from test_combat_start import seed_initiative, start_command
+from test_timed_spell_cast import NPC, SENSE_SPELL, A, cast_command, move_command, pass_command
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
 from trpg_state_machine import (
@@ -18,6 +21,136 @@ from trpg_state_machine import (
     StateMachineError,
     TypedCommand,
 )
+
+
+def test_formal_opening_retains_sense_effect_and_applies_longstrider(timed_spell_world):
+    session = timed_spell_world(
+        walking=True, spell_id=SENSE_SPELL, additional_spells=("longstrider",)
+    )
+    sm, sid, package, context = session
+    host = replace(context, can_start_combat=True)
+    with sm:
+        for spell_id in (SENSE_SPELL, "longstrider"):
+            cast = cast_command(session, spell_id=spell_id)
+            assert (
+                receipt := sm.submit_command(cast, package, context=host)
+            ).status == "committed", receipt
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        command = start_command(
+            sm,
+            sid,
+            package,
+            host,
+            fixture_order=(),
+            opening_cell=None,
+            withdrawal_distance_ft=60,
+            opponent_profiles=(),
+        )
+        pc = command.actor_id
+        # The unentered PC's budget comes directly from formal initialization.
+        after_initiative = seed_initiative(sm, command, package, order=(NPC, pc))
+        receipt = sm.submit_command(command, package, context=host)
+        assert receipt.status == "committed", receipt
+        assert sm.read_combat_turn_status(sid, package, context=host).actor_id == NPC
+        after = sm.read_combat_snapshot(sid, package, context=host)
+        assert after.effect_states == before.effect_states
+        actor = next(actor for actor in after.character_states if actor.entity_id == pc)
+        assert actor.movement_remaining == actor.base_speed + 10
+        assert sm.read_rng_context(sid, package, context=host).state == after_initiative
+
+
+@pytest.mark.parametrize("poisoned_bound", [True, False], ids=["bound", "missing-binding"])
+def test_formal_turn_start_adopts_fixed_poisoned_with_exhaustion_and_retries(
+    timed_spell_world, poisoned_bound
+):
+    bundled = BundledAssetLoader()
+    condition_names = ("exhaustion", "poisoned") if poisoned_bound else ("exhaustion",)
+    sm, sid, package, context = timed_spell_world(
+        walking=True,
+        additional_conditions=[bundled.get_condition(name) for name in condition_names],
+    )
+    host = replace(context, can_start_combat=True, can_manage_environment=True)
+    with sm:
+        session = sm.read_session(sid, package, context=host)
+        pc = session.pc_actor_id
+        source = EnvironmentSource(
+            "toxic.opening",
+            EnvironmentConditions(),
+            EnvironmentArea(("0,0",)),
+            region_condition="poisoned",
+            combat_region="entry-and-turn-start",
+        )
+        configured = sm.environment.initialize(
+            sid,
+            (InitializeEnvironment(A, EnvironmentSceneFacts(sources=(source,))),),
+            package,
+            command_id="seed-opening-region",
+            expected_world_version=session.world_version,
+            context=host,
+        )
+        assert configured.status == "committed", configured
+        with sm._transaction(write=True):
+            sm._characters.add_condition(
+                sid,
+                pc,
+                ActiveCondition(
+                    condition="exhaustion",
+                    source_entity_id=NPC,
+                    scope="session",
+                    exhaustion_level=2,
+                ),
+            )
+        command = start_command(
+            sm,
+            sid,
+            package,
+            host,
+            fixture_order=(),
+            opening_cell=None,
+            withdrawal_distance_ft=60,
+            opponent_profiles=(),
+        )
+        after_initiative = seed_initiative(sm, command, package, order=(pc, NPC))
+        if not poisoned_bound:
+            with pytest.raises(StateMachineError) as missing:
+                sm.submit_command(command, package, context=host)
+            assert missing.value.code == "turn.condition"
+            pending = sm.read_combat_turn_status(sid, package, context=host)
+            assert (pending.phase, pending.actor_id) == ("turn_start", pc)
+            assert not sm.read_combat_snapshot(sid, package, context=host).effect_states
+            assert sm.read_rng_context(sid, package, context=host).state == after_initiative
+            assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+            return
+        sm._conn.execute(
+            "CREATE TEMP TRIGGER fail_first_turn_receipt BEFORE INSERT ON command_receipts "
+            "WHEN NEW.command_id='open' AND EXISTS "
+            "(SELECT 1 FROM ongoing_effects WHERE session_id=NEW.session_id) "
+            "BEGIN SELECT RAISE(ABORT, 'injected after TurnStart region'); END"
+        )
+        try:
+            with pytest.raises(StateMachineError) as exc:
+                sm.submit_command(command, package, context=host)
+            assert str(exc.value.__cause__) == "injected after TurnStart region"
+            pending = sm.read_combat_turn_status(sid, package, context=host)
+            assert (pending.phase, pending.actor_id) == ("turn_start", pc)
+            assert not sm.read_combat_snapshot(sid, package, context=host).effect_states
+            assert sm.read_rng_context(sid, package, context=host).state == after_initiative
+            assert sm.get_command_receipt(sid, command.command_id, package, context=host) is None
+        finally:
+            sm._conn.execute("DROP TRIGGER fail_first_turn_receipt")
+
+        receipt = sm.submit_command(command, package, context=host)
+        assert receipt.status == "committed", receipt
+        state = sm.read_combat_turn_status(sid, package, context=host)
+        assert (state.phase, state.actor_id) == ("action", pc)
+        combat = sm.read_combat_snapshot(sid, package, context=host)
+        (poisoned,) = combat.effect_states
+        assert poisoned.target_id == pc and poisoned.statuses == {"poisoned"}
+        actor = next(actor for actor in combat.character_states if actor.entity_id == pc)
+        assert {condition.condition for condition in actor.conditions} == {"exhaustion", "poisoned"}
+        assert actor.movement_remaining == actor.base_speed - 10
+        assert sm.read_rng_context(sid, package, context=host).state == after_initiative
+        assert sm.submit_command(command, package, context=host) == receipt
 
 
 @pytest.mark.parametrize("unrelated_sources", [0, 32])
@@ -34,7 +167,11 @@ def test_fixed_region_enter_turn_and_exit_share_authoritative_effects(
         data["actors"][0]["initial_cell"] = "7,0"
 
     session = timed_spell_world(
-        walking=True, attack_after_walk=True, seed=1, configure=arrange_initial_turn
+        walking=True,
+        attack_after_walk=True,
+        seed=1,
+        configure=arrange_initial_turn,
+        additional_conditions=[BundledAssetLoader().get_condition("poisoned")],
     )
     sm, sid, package, context = session
 

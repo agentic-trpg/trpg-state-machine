@@ -3,7 +3,6 @@
 from copy import deepcopy
 
 from dnd5e_engine.evaluation_actor import combatant
-from dnd5e_engine.evaluation_burning import burning_turn_input
 from dnd5e_engine.evaluation_delta import AttackBudgetState
 from dnd5e_engine.evaluation_initial_state import initial_combat_state
 from dnd5e_engine.evaluation_initiative import (
@@ -11,8 +10,7 @@ from dnd5e_engine.evaluation_initiative import (
     CombatInitiativeResult,
     evaluate_combat_initiative,
 )
-from dnd5e_engine.evaluation_movement import timed_walk_bonuses, walk_speed
-from dnd5e_engine.evaluation_preflight import template_support_failure
+from dnd5e_engine.evaluation_movement import walk_speed
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError
 from dnd5e_engine.evaluation_state import (
     CombatSetupState,
@@ -31,7 +29,7 @@ _BUDGET_FIELDS = tuple(AttackBudgetState.model_fields)
 
 
 def prepare_start(snapshot, command, combat_id, cells, binding, rng, loader):
-    """Evaluate fixed participant initiative and prepare an uncommitted encounter."""
+    """Prepare initiative and the initial walking budgets from fixed participant facts."""
     payload, pc_id = command.payload, command.actor_id
     actors = {actor.entity_id: actor for actor in snapshot.character_states}
     if set(actors) != set(payload.participant_ids) or pc_id not in actors:
@@ -117,19 +115,24 @@ def prepare_start(snapshot, command, combat_id, cells, binding, rng, loader):
             }
         )
     )
-    if reason := template_support_failure(candidate, loader):
-        raise StateMachineError("unsupported_combat_foundation", reason)
+    # This budget is in walking mode. Other changes remain available on the snapshot.
+    walk_effects = {actor_id: [] for actor_id in actors}
+    for effect in snapshot.effect_states:
+        changes = [
+            change for change in effect.changes if change.key == "system.attributes.movement.walk"
+        ]
+        if changes and not effect.disabled:
+            walk_effects[effect.target_id].append(effect.model_copy(update={"changes": changes}))
     try:
-        passive, _ = burning_turn_input(candidate, loader)
-        walk_bonuses = timed_walk_bonuses(passive)
+        budgets = {
+            actor_id: fresh_turn_budget(
+                combatant(actor),
+                effective_speed=walk_speed(actor, effects=tuple(walk_effects[actor_id])),
+            )
+            for actor_id, actor in actors.items()
+        }
     except ValueError as exc:
         raise StateMachineError("unsupported_combat_foundation", str(exc)) from exc
-    budgets = {
-        actor_id: fresh_turn_budget(
-            combatant(actor), effective_speed=walk_speed(actor, walk_bonuses.get(actor_id, 0))
-        )
-        for actor_id, actor in actors.items()
-    }
     candidate = candidate.model_copy(
         update={
             "character_states": tuple(

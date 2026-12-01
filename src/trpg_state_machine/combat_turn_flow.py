@@ -701,7 +701,9 @@ class DurableTurnFlow:
                             changes,
                             command_id=command.command_id,
                             snapshot=snapshot,
-                            turn_starts=(actor,) if phase == "turn_start" else (),
+                            turn_starts=(actor,)
+                            if phase == "turn_start" and proposal.actor_is_alive
+                            else (),
                         )
                     if phase in ("turn_start", "turn_end"):
                         if next_rng != rng:

@@ -1,7 +1,7 @@
 """Exercise canonical ranged spell attacks through public SM combat commands."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from random import Random
 
 import pytest
@@ -19,6 +19,7 @@ from test_cure_wounds import actor, pool
 from test_dnd_runtime import authority
 from test_hold_effect_candidate import pass_command
 from test_ordinary_spells import assert_committed_events, assert_npc_death, observe_evaluation
+from test_world_daylight import DAYLIGHT_TIME
 
 from trpg_state_machine import StateMachine, StateMachineError, TypedCommand
 from trpg_state_machine.package import _validate
@@ -49,6 +50,7 @@ def open_spell_combat(tmp_path, context):
         other_enemy_turn=False,
         dynamic=False,
         start_context=None,
+        day_tick=None,
     ):
         canonical = BundledAssetLoader()
         base = item_loader()
@@ -68,6 +70,11 @@ def open_spell_combat(tmp_path, context):
         data["pc_templates"][0]["character"]["inventory"] = []
         data["actors"][0]["initial_cell"] = f"{column},0"
         data["scenes"][0]["grid"]["width"] = 26
+        if day_tick is not None:
+            data["scenes"][0]["daylight"] = "scene"
+            data["time_binding"] = asdict(replace(DAYLIGHT_TIME, start_day_tick=day_tick))
+            for actor in data["actors"]:
+                actor.pop("npc_state", None)
         if other_enemy_turn:
             other = deepcopy(data["actors"][0])
             other.update(actor_id=OTHER_ENEMY, name="Attendant", initial_cell="2,1")
@@ -222,6 +229,30 @@ def cast_command(sm, sid, package, context, spell_id, **choices):
         CombatIntentPayload(**payload),
         state.world_version,
     )
+
+
+@pytest.mark.parametrize("day_tick", [1, 2], ids=["night", "day"])
+def test_formal_opening_legacy_spell_uses_current_sight(open_spell_combat, context, day_tick):
+    host = replace(context, can_start_combat=True)
+    ray = "ray-of-frost"
+    sm, sid, package, _, _ = open_spell_combat(
+        dynamic=True,
+        start_context=host,
+        walking=True,
+        extra_spells=(ray,),
+        day_tick=day_tick,
+    )
+    with sm:
+        before = sm.read_combat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        result = sm.submit_command(cast_command(sm, sid, package, host, ray), package, context=host)
+        if day_tick == 1:
+            assert (result.status, result.error_code) == ("rejected", "spell.attack_dependencies")
+            assert sm.read_combat_snapshot(sid, package, context=host) == before
+            assert sm.read_rng_context(sid, package, context=host) == rng
+        else:
+            assert result.status == "committed", result
+            assert sm.read_rng_context(sid, package, context=host).version == rng.version + 1
 
 
 @pytest.mark.parametrize("spell_id", SPELLS)

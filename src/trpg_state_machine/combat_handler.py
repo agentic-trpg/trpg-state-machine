@@ -250,9 +250,8 @@ class CombatHandler:
             withdrawal = EncounterRegion(combat_id, scene_id, cells)
         else:
             withdrawal = DistanceWithdrawal(combat_id, scene_id, payload.withdrawal_distance_ft)
-        if self.world.closed_combat_passage_cells(sid, scene_id, cells=positions.values()):
-            raise StateMachineError("invalid_combat_region", "A participant is on a closed doorway")
-        self.world._spatial_combat_guard(sid, scene_id, package, project_passage_doors=True)
+        if self.world.combat_placement_blocked(sid, scene_id, positions.values()):
+            raise StateMachineError("invalid_combat_region", "A participant is on a blocked cell")
         return _OpeningFacts(
             snapshot,
             positions,

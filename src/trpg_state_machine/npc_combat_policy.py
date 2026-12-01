@@ -283,7 +283,7 @@ class NPCCombatPolicyRuntime:
             if step != "pass":
                 with self._transaction():
                     visible = self._sessions._npc_combat_target_visible(
-                        session_id, npc_id, pc_id, snapshot
+                        session_id, npc_id, pc_id, snapshot, package
                     )
                 if not visible:
                     continue

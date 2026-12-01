@@ -1018,8 +1018,8 @@ class WorldHandler:
             raise StateMachineError("invalid_spatial_state", "Encounter occupancy overlaps")
         return positions
 
-    def _spatial_combat_guard(self, sid, scene_id, package, *, project_passage_doors=False):
-        """Admit cover projected on attack rays; guard unsupported dynamic geometry."""
+    def _spatial_combat_guard(self, sid, scene_id, package):
+        """Guard the authored combat initialization against unsupported live geometry."""
         if self.magic.has_exploration_concentration(sid):
             raise StateMachineError(
                 "unsupported_combat_dynamic_lighting",
@@ -1058,26 +1058,27 @@ class WorldHandler:
                 "Object spatial properties need RE integration",
             )
         passages = self.facts.instances.passages(sid, scene_id=scene_id)
-        door_ids = {p.door_object_id for p in passages} if project_passage_doors else set()
         objects = self._conn.execute(
             "SELECT object_id FROM objects WHERE session_id=? AND scene_id=?", (sid, scene_id)
         ).fetchall()
-        if any(
-            self.facts.instances.legacy_object(sid, o[0]).blocks_passage
-            for o in objects
-            if o[0] not in door_ids
-        ):
+        if any(self.facts.instances.legacy_object(sid, o[0]).blocks_passage for o in objects):
             raise StateMachineError(
                 "unsupported_combat_dynamic_obstacles",
                 "Movement-only objects cannot be represented by the pinned combat evaluator",
             )
-        if not project_passage_doors and self._closed_passage_cells(
-            sid, scene_id, passages, package
-        ):
+        if self._closed_passage_cells(sid, scene_id, passages, package):
             raise StateMachineError(
                 "unsupported_combat_dynamic_obstacles",
                 "Closed passage door needs combat integration",
             )
+
+    def combat_placement_blocked(self, sid, scene_id, cells):
+        """Check live object and shared-door blocking only at selected opening cells."""
+        if self.closed_combat_passage_cells(sid, scene_id, cells=cells):
+            return True
+        doors = passage_index(self.store, sid).by_door
+        _, occupants = self.grid.reader.region_occupants(sid, scene_id, cells)
+        return any(blocks and oid not in doors for oid, _, blocks in occupants)
 
     def closed_combat_passage_cells(self, sid, scene_id, *, cells=None):
         """Project live shared-door blockers for selected cells or the whole Scene."""

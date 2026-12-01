@@ -5,6 +5,7 @@ import json
 from dataclasses import asdict
 
 from dnd5e_engine import evaluation_delta as delta
+from dnd5e_engine.attack_rules import hostile_adjacent_to_attacker
 from dnd5e_engine.damage_rules import damage_balances
 from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.evaluation import AttackStageFactError, evaluate
@@ -1537,6 +1538,40 @@ class RulesAdapter:
             if (need.observer_id, need.source_id) in visible
         )
 
+    def legacy_attack_spell_sight_ready(self, snapshot, actor_id, target_id, package):
+        """Verify the visibility assumptions of the instant spell attack evaluator."""
+        state = snapshot.combat_state
+        positions = state.actor_zone
+        allies, enemies = state.party_ids, state.encounter_ids
+        if actor_id in enemies:
+            allies, enemies = enemies, allies
+        if actor_id not in allies or target_id not in enemies or state.ended:
+            return True  # The evaluator rejects an invalid or closed attack before using sight.
+
+        sid, scene_id = snapshot.session_id, snapshot.scene_state.scene_id
+
+        def can_see(observer, target):
+            """Use this request's live World facts for one required direction."""
+            return read_creature_sight(self.world, sid, observer, (target,), package).get(target)
+
+        if can_see(actor_id, target_id) is not True or can_see(target_id, actor_id) is not True:
+            return False
+        grid = self.facts.maps.scene(sid, scene_id).grid.topology
+        creatures = [combatant(actor) for actor in snapshot.character_states]
+        caster = next(actor for actor in creatures if actor.entity_id == actor_id)
+        arguments = dict(allies=allies, dead_ids=state.dead_ids, positions=positions, topology=grid)
+        return not hostile_adjacent_to_attacker(
+            caster, creatures, can_see=lambda hostile, caster: True, **arguments
+        ) or hostile_adjacent_to_attacker(
+            caster,
+            creatures,
+            can_see=lambda hostile, caster: (
+                hostile.entity_id == target_id
+                or can_see(hostile.entity_id, caster.entity_id) is True
+            ),
+            **arguments,
+        )
+
     def attack_visual_facts(self, sid, target_id):
         """Fix exact Faerie Fire target rows and expiry at the current World tick."""
         tick = self.world.facts.time_state(sid)[1]
@@ -2183,6 +2218,7 @@ class RulesAdapter:
             }
             for component, _, _, _ in changes
         )
+        region_moves = []
         for component, _, _, operation in changes:
             if component == "hold_concentration":
                 self.characters.effects.assert_concentration(sid, operation)
@@ -2307,9 +2343,8 @@ class RulesAdapter:
                     raise StateMachineError("version_conflict", "Walking position changed")
                 edges = require_walk_route(self.world, sid, value)
                 self.characters.move(sid, identity, SpatialPosition(value.scene_id, value.value))
-                adopt_combat_region_edges(
-                    self.world, row, snapshot, identity, value.scene_id, edges
-                )
+                if edges:
+                    region_moves.append((identity, value.scene_id, edges))
             elif component == "actor" and field == "hp_current":
                 self.characters.set_hp(sid, identity, value)
             elif component == "actor" and field == "hp_pair":
@@ -2345,10 +2380,10 @@ class RulesAdapter:
                     and not self._condition_projection_matches(sid, identity, value)
                 ):
                     _invalid("Effect-linked conditions differ after adoption")
+        for identity, scene, edges in region_moves:
+            adopt_combat_region_edges(self.world, row, snapshot, identity, scene, edges)
         for incoming in turn_starts:
-            adopt_combat_region_turn_start(
-                self.world, row, snapshot, incoming, effect_updates=effect_updates
-            )
+            adopt_combat_region_turn_start(self.world, row, snapshot, incoming)
 
     def spell_end_applications(self, sid, actor_id):
         """Read only this caster's relevant target facts under the snapshot's read scope."""

@@ -64,6 +64,7 @@ from dnd5e_engine.evaluation_shield_window import (
 )
 from dnd5e_engine.evaluation_speed_effects import spell_attack_has_speed_effect
 from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd
+from dnd5e_engine.evaluation_spells import ordinary_spell_mechanism
 from dnd5e_engine.evaluation_ward_spells import (
     evaluate_bound_bane_step,
     prepare_ward_spell,
@@ -1318,6 +1319,17 @@ class RuleExecution:
                 if material is None:
                     prepare_error = "spell.material"
             snapshot = None if prepare_error else build_snapshot(row)
+            if (
+                snapshot is not None
+                and getattr(rule_command.payload, "intent_type", None) == "cast_spell"
+                and ordinary_spell_mechanism(self.rules.loader, rule_command.payload.spell_id)
+                == "attack_damage"
+                and self.rules.records.active_withdrawal(command.session_id) is not None
+                and not self.rules.legacy_attack_spell_sight_ready(
+                    snapshot, command.actor_id, rule_command.payload.target_id, package
+                )
+            ):
+                prepare_error = "spell.attack_dependencies"
             if snapshot is not None and region is not None and not withdrawal_requested:
                 blockers = boundary_blockers(region, snapshot.scene_state.grid)
                 if blockers:

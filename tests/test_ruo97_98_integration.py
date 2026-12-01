@@ -1,4 +1,4 @@
-"""Exercise real initiative, withdrawal and automatic closure in one encounter."""
+"""Exercise real initiative, withdrawal and encounter closure."""
 
 from dataclasses import replace
 
@@ -8,10 +8,13 @@ from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.types.conditions import ActiveCondition
 from dnd_support import NPC, create
+from test_combat_closure import close_command
 from test_combat_start import opening_data, start_command
 from test_combat_turn_start_effect import ALCHEMISTS_FIRE, actor, receipt_events, turn_assets
 from test_combat_withdrawal import OTHER, leave, withdrawal_package
 from test_hold_effect_candidate import pass_command
+from test_timed_spell_cast import cast_command
+from test_timed_spell_cast import timed_spell_world as timed_spell_world
 
 from trpg_state_machine import StateMachine
 from trpg_state_machine.package import _validate
@@ -128,3 +131,50 @@ def test_public_turn_admits_a_bound_condition_without_turn_hooks(tmp_path, packa
         assert {condition.condition for condition in actor(after, pc).conditions} == {"poisoned"}
         status = sm.read_combat_turn_status(sid, package, context=host)
         assert (status.actor_id, status.phase) == (NPC, "action")
+
+
+def test_public_closure_preserves_an_active_world_timed_effect(timed_spell_world):
+    """A registered close leaves the already-cast effect with the world clock."""
+    condition = "test.objective-completed"
+    sm, sid, package, context = timed_spell_world(combat_end_conditions={condition: lambda _: True})
+    host = replace(context, can_start_combat=True)
+    with sm:
+        cast = cast_command((sm, sid, package, host))
+        assert sm.submit_command(cast, package, context=host).status == "committed"
+        (effect,) = sm.read_noncombat_snapshot(sid, package, context=host).effect_states
+        assert effect.id == "effect:longstrider"
+        opening = start_command(
+            sm,
+            sid,
+            package,
+            host,
+            fixture_order=(cast.actor_id, NPC),
+            opponent_profiles=(),
+            end_condition_id=condition,
+        )
+        opened = sm.submit_command(opening, package, context=host)
+        assert opened.status == "committed", opened
+        before = sm.read_combat_snapshot(sid, package, context=host)
+        assert before.effect_states == (effect,)
+        assert not before.duration_clocks
+        tick = sm.read_time_sync(sid, package, context=host).committed_tick
+        rng = sm.read_rng_context(sid, package, context=host)
+
+        close = close_command(sm, sid, package, host)
+        receipt = sm.submit_command(close, package, context=host)
+
+        assert receipt.status == "committed", receipt
+        assert sm.read_session(sid, package, context=host).phase == "exploration"
+        assert sm.read_noncombat_snapshot(sid, package, context=host).effect_states == (effect,)
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == tick + 6
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        events = receipt_events(sm, sid, package, host, receipt)
+        assert [event["type"] for event in events] == [
+            "turn_phase",
+            "turn_ended",
+            "round_ended",
+            "combat_ended",
+        ]
+        assert events[-1]["condition_id"] == condition
+        assert sm.submit_command(close, package, context=host) == receipt
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == tick + 6

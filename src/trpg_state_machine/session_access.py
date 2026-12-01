@@ -82,9 +82,12 @@ def _binding(row: sqlite3.Row) -> RulesetBinding:
 class SessionAccess:
     """Centralize trusted subject, Session pin and command/NPC authorization."""
 
-    def __init__(self, store):
-        """Bind Session authorization to the shared Store."""
+    def __init__(self, store, world_facts, combats, creature_visibility):
+        """Bind Session authorization to existing owner reads and the shared View."""
         self.store = store
+        self.world_facts = world_facts
+        self.combats = combats
+        self.creature_visibility = creature_visibility
 
     @property
     def _conn(self):
@@ -455,17 +458,21 @@ class SessionAccess:
         if type(command.payload) is not CombatIntentPayload or command.payload.target_id is None:
             return
         if not self._npc_combat_target_visible(
-            command.session_id, command.actor_id, command.payload.target_id, snapshot
+            command.session_id,
+            command.actor_id,
+            command.payload.target_id,
+            snapshot,
+            package,
         ):
             raise StateMachineError(
                 "unauthorized_target", "Target is outside the supported current perception scope"
             )
 
-    def _npc_combat_target_visible(self, session_id, actor_id, target_id, snapshot):
-        """Check one target's current clear-scene projection before policy reads its cell."""
-        from .domain_facts import WorldFacts
-
-        definition = WorldFacts(self.store).instances.actor(session_id, actor_id)
+    def _npc_combat_target_visible(self, session_id, actor_id, target_id, snapshot, package):
+        """Require the authorized clear-scene profile and actual sight in formal encounters."""
+        if snapshot is None:
+            return False
+        definition = self.world_facts.instances.actor(session_id, actor_id)
         locations = dict(
             self._conn.execute(
                 "SELECT actor_id,current_scene_id FROM actors "
@@ -476,8 +483,9 @@ class SessionAccess:
         states = {a.entity_id: a for a in snapshot.character_states}
         grid = snapshot.scene_state.grid
         observer, target = states.get(actor_id), states.get(target_id)
-        return not (
-            definition.senses is None
+        if (
+            definition is None
+            or definition.senses is None
             or not dict(definition.senses)["visual"]
             or target_id not in locations
             or locations.get(actor_id) != locations.get(target_id)
@@ -492,4 +500,9 @@ class SessionAccess:
             or grid.wall_segments
             or grid.blocked_cells
             or grid.cover_cells
-        )
+        ):
+            return False
+        if self.combats.active_withdrawal(session_id) is None:
+            return True
+        visible = self.creature_visibility(session_id, actor_id, (target_id,), package)
+        return visible.get(target_id) is True
