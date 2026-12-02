@@ -10,8 +10,8 @@ requires-python = ">=3.12"
 dependencies = ["PyYAML>=6.0.2,<7", "dnd5e-engine==0.6.0", "dnd5e-srd-data==0.6.0"]
 
 [tool.uv.sources]
-dnd5e-engine = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git", rev = "eb6d9c727fba0071dd0b50841f9e4b4a9517aabf", subdirectory = "packages/dnd5e-engine" }
-dnd5e-srd-data = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git", rev = "eb6d9c727fba0071dd0b50841f9e4b4a9517aabf", subdirectory = "packages/dnd5e-srd-data" }
+dnd5e-engine = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git", rev = "606fc8622e8073bdc0db72354d18fdc5e0e0e6a9", subdirectory = "packages/dnd5e-engine" }
+dnd5e-srd-data = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git", rev = "606fc8622e8073bdc0db72354d18fdc5e0e0e6a9", subdirectory = "packages/dnd5e-srd-data" }
 
 [dependency-groups]
 dev = ["pytest>=8.3,<10", "ruff>=0.9,<1"]
