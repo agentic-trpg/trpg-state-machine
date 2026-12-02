@@ -217,7 +217,7 @@ def _repeat_concentration_removals(
 def _repeat_save_audit(
     snapshot, after, actor_id, phase, events, operations, rng, transition, repeat_instances
 ):
-    """Bind every native repeat to its fixed effect, ordered evidence and RNG successor."""
+    """Bind each repeat to its fixed effect, ordered evidence, expiry and successor RNG."""
     saves = [event for event in events if event.type == "save_rolled"]
     if phase != "turn_end":
         if saves:
@@ -266,7 +266,7 @@ def _repeat_save_audit(
     stream = rng.state.restore()
     expired_ids = set()
     expected = deque(repeat_instances)
-    for event in events:
+    for index, event in enumerate(events):
         if event.type == "effect_expired":
             expired_ids.add(event.identity)
         elif event.type == "save_rolled":
@@ -287,14 +287,18 @@ def _repeat_save_audit(
                 _invalid("Repeat save evidence belongs to a different effect or boundary")
             _repeat_save_faces(event, stream)
             expiry = expired.get(identity)
-            if event.succeeded:
-                consistent = expiry is not None and expiry.reason == "save_succeeded"
+            if event.succeeded or clock.expires_at(actor_id, "end", serial, combat.round_number):
+                reason = "save_succeeded" if event.succeeded else "duration"
+                consistent = (
+                    expiry is not None
+                    and expiry.reason == reason
+                    and index + 1 < len(events)
+                    and events[index + 1] is expiry
+                )
             elif expiry is None:
                 consistent = after_clock.get(identity) == clock.repeated(serial)
             elif expiry.reason == "duration":
-                consistent = identity in capped or clock.expires_at(
-                    actor_id, "end", serial, combat.round_number
-                )
+                consistent = identity in capped
             else:
                 consistent = (
                     expiry.reason == "concentration_drop" and identity in concentration_removals

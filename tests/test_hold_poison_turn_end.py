@@ -413,6 +413,7 @@ def test_pair_pass_rejects_a_saved_repeat_in_the_next_actual_start(tmp_path, con
         "missing",
         "unknown",
         "reordered_expiry",
+        "delayed_expiry",
         "forged_failed_save",
         "malformed_roll",
     ],
@@ -422,7 +423,7 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
     sm, sid, package, _, db = hold_world(
         tmp_path,
         context,
-        seed=5 if tamper in ("reordered_expiry", "forged_failed_save") else 0,
+        seed=5 if tamper in ("reordered_expiry", "delayed_expiry", "forged_failed_save") else 0,
         poison_assets=True,
     )
     with sm:
@@ -476,23 +477,26 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
                 )
             elif tamper == "missing":
                 proposed.pop(left)
-            elif tamper in ("reordered_expiry", "forged_failed_save"):
+            elif tamper in ("reordered_expiry", "delayed_expiry", "forged_failed_save"):
                 assert first.succeeded and first.roll_total >= first.dc
                 expiry_position = next(
                     i
                     for i, event in enumerate(proposed)
                     if event.type == "effect_expired" and event.effect_id == "effect:paralyzed"
                 )
-                assert expiry_position > left
-                expiry = proposed[expiry_position].model_copy(
-                    update={"reason": "concentration_drop"}
-                )
-                if tamper == "reordered_expiry":
+                assert expiry_position == left + 1 < right
+                expiry = proposed[expiry_position]
+                if tamper == "delayed_expiry":
                     proposed.pop(expiry_position)
-                    proposed[left] = expiry
+                    proposed.insert(proposed.index(second) + 1, expiry)
+                elif tamper == "reordered_expiry":
+                    proposed.pop(expiry_position)
+                    proposed[left] = expiry.model_copy(update={"reason": "concentration_drop"})
                 else:
                     proposed[left] = first.model_copy(update={"succeeded": False})
-                    proposed[expiry_position] = expiry
+                    proposed[expiry_position] = expiry.model_copy(
+                        update={"reason": "concentration_drop"}
+                    )
             elif tamper == "malformed_roll":
                 detail = first.roll_detail.model_copy(update={"d20": {"faces": [13]}})
                 proposed[left] = first.model_copy(update={"roll_detail": detail})
@@ -520,7 +524,8 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
         assert sm.submit_command(command, package, context=context) == receipt
 
 
-def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monkeypatch):
+@pytest.mark.parametrize("tamper", ["wrong_reason", "late"])
+def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monkeypatch, tamper):
     """Keep the failed rolled outcome and require its actual cause of expiry."""
     sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
     with sm:
@@ -544,9 +549,11 @@ def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monke
         persisted = stored_state(db)
         evaluate = evaluation_turn.evaluate_turn_phase
 
-        def mislabel_expiry(snapshot, **kwargs):
-            """Retain legitimate failed dice and removal with a false expiry cause."""
+        def forge_expiry(snapshot, **kwargs):
+            """Retain legitimate failed dice and forge its expiry evidence."""
             result = evaluate(snapshot, **kwargs)
+            if kwargs["phase"] != "turn_end" or kwargs["actor_id"] != NPC:
+                return result
             events = list(result.evaluation["proposed_events"])
             (save,) = [
                 event for event in events if event.type == "save_rolled" and event.ability == "con"
@@ -558,13 +565,18 @@ def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monke
                 if event.type == "effect_expired" and event.identity == effect_identity(poison)
             ]
             assert events[i].reason == "duration"
-            events[i] = events[i].model_copy(update={"reason": "concentration_drop"})
+            assert i == events.index(save) + 1
+            if tamper == "wrong_reason":
+                events[i] = events[i].model_copy(update={"reason": "concentration_drop"})
+            else:
+                assert events[i + 1].type == "condition_removed"
+                events[i], events[i + 1] = events[i + 1], events[i]
             return replace(
                 result, evaluation={**result.evaluation, "proposed_events": tuple(events)}
             )
 
         with monkeypatch.context() as patch:
-            patch.setattr(evaluation_turn, "evaluate_turn_phase", mislabel_expiry)
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", forge_expiry)
             with pytest.raises(StateMachineError, match="contradicts the adopted effect lifecycle"):
                 sm.submit_command(command, package, context=context)
         assert stored_state(db) == persisted
