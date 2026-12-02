@@ -826,8 +826,8 @@ def test_dying_shield_owner_saves_before_shield_expires(timed_spell_world):
         assert events.index("death_save_rolled") < events.index("effect_expired")
 
 
-def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkeypatch):
-    """A reordered expiry cannot consume the graph, life roll, or command RNG."""
+def test_dying_shield_owner_rejects_another_actors_save(timed_spell_world, monkeypatch):
+    """A save for the wrong actor cannot consume the Shield graph or command RNG."""
     session = _prepare(timed_spell_world, seed=5, hp=(1, 100))
     sm, sid, package, context = session
     with sm:
@@ -844,7 +844,7 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
         events = sm.read_events(sid, package, context=context)
         handoff = TypedCommand(
             sid,
-            "dying-pass-premature-expiry",
+            "dying-pass-wrong-save-owner",
             OTHER_ENEMY,
             "combat.intent",
             CombatIntentPayload(intent_type="pass"),
@@ -852,21 +852,19 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
         )
         evaluate = evaluation_turn.evaluate_turn_phase
 
-        def premature_expiry(snapshot, **kwargs):
+        def wrong_save_owner(snapshot, **kwargs):
             result = evaluate(snapshot, **kwargs)
             assert result.evaluation["status"] == "accepted"
-            proposed = list(result.evaluation["proposed_events"])
-            if not any(event.type == "effect_expired" for event in proposed):
-                return result
-            expiry = next(i for i, event in enumerate(proposed) if event.type == "effect_expired")
-            save = next(i for i, event in enumerate(proposed) if event.type == "death_save_started")
-            proposed.insert(save, proposed.pop(expiry))
-            return replace(
-                result, evaluation={**result.evaluation, "proposed_events": tuple(proposed)}
+            proposed = tuple(
+                event.model_copy(update={"target_id": OTHER_ENEMY})
+                if event.type == "death_save_rolled"
+                else event
+                for event in result.evaluation["proposed_events"]
             )
+            return replace(result, evaluation={**result.evaluation, "proposed_events": proposed})
 
         with monkeypatch.context() as invalid:
-            invalid.setattr(evaluation_turn, "evaluate_turn_phase", premature_expiry)
+            invalid.setattr(evaluation_turn, "evaluate_turn_phase", wrong_save_owner)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(handoff, package, context=context)
             assert error.value.code == "invalid_rule_result"
@@ -885,7 +883,16 @@ def test_dying_shield_owner_rejects_expiry_before_save(timed_spell_world, monkey
             event.payload.get("engine_event", {}).get("type") == "effect_expired"
             for event in current_events[len(events) :]
         )
-        assert sm.submit_command(handoff, package, context=context).status == "committed"
+        receipt = sm.submit_command(handoff, package, context=context)
+        assert receipt.status == "committed"
+        phase_events = receipt_events(sm, sid, package, context, receipt)
+        assert [
+            event["target_id"] for event in phase_events if event["type"] == "death_save_rolled"
+        ] == [attack.payload.target_id]
+        assert len([event for event in phase_events if event["type"] == "effect_expired"]) == 1
+        committed_events = sm.read_events(sid, package, context=context)
+        assert sm.submit_command(handoff, package, context=context) == receipt
+        assert sm.read_events(sid, package, context=context) == committed_events
 
 
 def test_terminal_shield_accept_pays_and_expires_on_death(timed_spell_world):
