@@ -10,7 +10,8 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
-from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationResult
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_delta import StateDelta
 from dnd_support import NPC, create, initialize, pass_turn
 from modern_support import modern_data, modern_loader, modern_package
 from perception_support import synthetic_notice
@@ -25,6 +26,7 @@ from trpg_state_machine import (
     StateMachine,
     StateMachineError,
     TypedCommand,
+    combat_turn_flow,
 )
 from trpg_state_machine.package import _validate
 from trpg_state_machine.perception import NPCContext
@@ -133,18 +135,19 @@ def test_complete_real_cross_phase_pipeline_and_new_process(tmp_path, package_da
         checkpoints.append(audit(database, sid))
         pass_turn(sm, sid, package, context)
         checkpoints.append(audit(database, sid))
-        assert (
-            sm.submit_command(pc_attack(sm, sid, package, context), package, context=context).status
-            == "committed"
-        )
-        checkpoints.append(audit(database, sid))
-        before_close = sm.read_rng_context(sid, package, context=context)
-        close = close_command(sm, sid, package, context)
-        receipt = sm.submit_command(close, package, context=context)
+        before_attack = sm.read_rng_context(sid, package, context=context)
+        attack = pc_attack(sm, sid, package, context)
+        receipt = sm.submit_command(attack, package, context=context)
         assert receipt.status == "committed"
         checkpoints.append(audit(database, sid))
+        closure_events = [
+            event.payload["engine_event"]["type"]
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs and event.event_type == "combat.engine_event"
+        ]
+        assert closure_events[-3:] == ["turn_ended", "round_ended", "combat_ended"]
         after = sm.read_noncombat_snapshot(sid, package, context=context)
-        pc = next(a for a in after.character_states if a.entity_id == close.actor_id)
+        pc = next(a for a in after.character_states if a.entity_id == attack.actor_id)
         initial_pc = next(a for a in initial.character_states if a.entity_type == "Character")
         assert pc.spell_slots == initial_pc.spell_slots == {1: 2}
         assert pc.custom_counters == initial_pc.custom_counters
@@ -155,8 +158,10 @@ def test_complete_real_cross_phase_pipeline_and_new_process(tmp_path, package_da
             False,
         )
         assert pc.carried_item_slugs == initial_pc.carried_item_slugs
-        assert sm.read_rng_context(sid, package, context=context) == before_close
-        assert before_close.version == 3
+        assert before_attack.version == 2
+        assert (
+            sm.read_rng_context(sid, package, context=context).version == before_attack.version + 1
+        )
         saved = sm.save_session(sid, package, context=context)
         assert saved.character.xp > 10 and saved.phase == "exploration"
         assert saved.scenes["scene.platform"].local_flags["flag.lamp_checked"]
@@ -220,10 +225,13 @@ def test_complete_real_cross_phase_pipeline_and_new_process(tmp_path, package_da
             "roll" not in content.lower() and "xp" not in content.lower() for content in contents
         )
         before_replay = stored_state(database)
-        assert sm.submit_command(close, package, context=context) == receipt
+        assert sm.submit_command(attack, package, context=context) == receipt
         assert stored_state(database) == before_replay
         assert sm.read_session(other, package, context=context) == other_state
-        assert [v for v, _ in checkpoints] == list(range(len(checkpoints)))
+        # NPC Pass commits TurnEnd, Round time and the next TurnStart. The lethal
+        # attack commits the action, TurnEnd, Round time and closure.
+        assert [v for v, _ in checkpoints] == [0, 1, 2, 3, 4, 5, 6, 9, 13]
+        assert receipt.world_version == checkpoints[-1][0]
         assert all(b[1] > a[1] for a, b in zip(checkpoints, checkpoints[1:], strict=False))
         assert (
             sm._conn.execute(
@@ -254,7 +262,8 @@ def test_complete_real_cross_phase_pipeline_and_new_process(tmp_path, package_da
     with StateMachine(database, dnd_loader=assets) as reopened:
         assert reopened.resume_session(other, package, context=context) == other_state
         assert (
-            reopened.get_command_receipt(sid, close.command_id, package, context=context) == receipt
+            reopened.get_command_receipt(sid, attack.command_id, package, context=context)
+            == receipt
         )
 
 
@@ -387,32 +396,56 @@ def test_unadmitted_weapon_or_resource_operation_has_no_effect(
 
 @pytest.mark.parametrize("amount", [2**63, 2**63 - 5])
 def test_closure_xp_storage_bounds_reject_without_partial_commit(
-    tmp_path, package_data, context, amount
+    tmp_path, package_data, context, amount, monkeypatch
 ):
     sm, sid, package, _, _ = modern_setup(tmp_path, package_data, context)
+    database = tmp_path / "modern.db"
     with sm:
         command = close_command(sm, sid, package, context)
-        real = sm._rules._evaluate_dnd
+        before = sm.read_session(sid, package, context=context)
+        rng = sm.read_rng_context(sid, package, context=context)
+        real = combat_turn_flow.evaluate_closure
+        closure_inputs = []
 
-        async def overflow(request):
-            raw = (await real(request)).model_dump(mode="json")
-            op = next(op for op in raw["state_delta"]["operations"] if op["kind"] == "combat.close")
+        def overflow(request, loader, *, resolved_reason):
+            result = real(request, loader, resolved_reason=resolved_reason)
+            closure_inputs.append(stored_state(database))
+            raw = result["state_delta"].model_dump(mode="json")
+            op = next(op for op in raw["operations"] if op["kind"] == "combat.close")
             op["xp_increments"] = {command.actor_id: amount}
-            return RuleEvaluationResult.model_validate_json(json.dumps(raw))
+            return {
+                **result,
+                "state_delta": StateDelta.model_validate_json(json.dumps(raw)),
+            }
 
-        sm._rules._evaluate_dnd = overflow
-        before = stored_state(tmp_path / "modern.db")
-        with pytest.raises(StateMachineError) as error:
-            sm.submit_command(command, package, context=context)
+        with monkeypatch.context() as patch:
+            patch.setattr(combat_turn_flow, "evaluate_closure", overflow)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
-        assert stored_state(tmp_path / "modern.db") == before
-        sm._rules._evaluate_dnd = real
-        assert sm.submit_command(command, package, context=context).status == "committed"
+        assert len(closure_inputs) == 1 and stored_state(database) == closure_inputs[0]
+        assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+        failed = sm.read_session(sid, package, context=context)
+        assert failed.phase == "combat" and failed.character.xp == before.character.xp
+        assert failed.world.game_tick == before.world.game_tick + 6
+        combat = sm.read_combat_snapshot(sid, package, context=context).combat_state
+        assert combat.last_ended_turn == (combat.round_number, command.actor_id)
+        assert sm.read_rng_context(sid, package, context=context) == rng
+
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed"
+        closed = sm.read_session(sid, package, context=context)
+        assert closed.phase == "exploration" and closed.character.xp > failed.character.xp
+        assert closed.world.game_tick == failed.world.game_tick
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        committed = stored_state(database)
+        assert sm.submit_command(command, package, context=context) == receipt
+        assert stored_state(database) == committed
 
 
 @pytest.mark.parametrize("kind", ["rules.check", "combat.close"])
 def test_response_loss_after_commit_replays_without_second_evaluation(
-    tmp_path, package_data, context, kind
+    tmp_path, package_data, context, kind, monkeypatch
 ):
     context = replace(context, can_adjudicate_checks=True)
     if kind == "combat.close":
@@ -427,14 +460,23 @@ def test_response_loss_after_commit_replays_without_second_evaluation(
         sid = create(sm, package, context)
         command = check_command(sm, sid, package, context, skill=None)
     with sm:
-        real = sm._rules._evaluate_dnd
         calls = []
+        if kind == "combat.close":
+            real_closure = combat_turn_flow.evaluate_closure
 
-        async def capture(request):
-            calls.append(request.command_id)
-            return await real(request)
+            def capture_closure(request, loader, *, resolved_reason):
+                calls.append(request.command_id)
+                return real_closure(request, loader, resolved_reason=resolved_reason)
 
-        sm._rules._evaluate_dnd = capture
+            monkeypatch.setattr(combat_turn_flow, "evaluate_closure", capture_closure)
+        else:
+            real_check = sm._rules._evaluate_dnd
+
+            async def capture_check(request):
+                calls.append(request.command_id)
+                return await real_check(request)
+
+            monkeypatch.setattr(sm._rules, "_evaluate_dnd", capture_check)
 
         async def lost_response():
             await sm.submit_command_async(command, package, context=context)
@@ -466,11 +508,22 @@ def test_documented_example_runs_real_engine_and_persists_database(tmp_path):
     assert output["rng_version"] == 4 and 0 < output["hp"] < 8
     assert audit(directory / "session.db", output["session_id"])[0] == output["world_version"]
     with closing(sqlite3.connect(directory / "session.db")) as db:
-        assert db.execute("SELECT count(*) FROM command_receipts").fetchone()[0] == 10
+        assert db.execute("SELECT count(*) FROM command_receipts").fetchone()[0] == 9
         assert db.execute(
             "SELECT json_extract(receipt_json, '$.status') FROM command_receipts "
             "WHERE command_id='end-turn.npc'"
         ).fetchone() == ("committed",)
+        attack_receipt = json.loads(
+            db.execute(
+                "SELECT receipt_json FROM command_receipts WHERE command_id='attack.pc'"
+            ).fetchone()[0]
+        )
+        assert attack_receipt["status"] == "committed"
+        assert db.execute(
+            "SELECT json_extract(payload_json, '$.engine_event.type') FROM events "
+            "WHERE event_seq=?",
+            (attack_receipt["event_seqs"][-1],),
+        ).fetchone() == ("combat_ended",)
         assert (
             db.execute(
                 "SELECT count(*) FROM events WHERE event_type='rules.check_rolled'"

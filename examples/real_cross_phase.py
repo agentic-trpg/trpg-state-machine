@@ -13,7 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import yaml
-from dnd5e_engine.evaluation_contracts import CheckPayload, CombatClosePayload, CombatIntentPayload
+from dnd5e_engine.evaluation_contracts import CheckPayload, CombatIntentPayload
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
@@ -233,14 +233,6 @@ def main():
             CombatIntentPayload(
                 intent_type="attack", weapon_instance_id="inventory.lantern_blade", target_id=NPC
             ),
-        )
-        send(
-            sm,
-            sid,
-            package,
-            "combat.close",
-            "combat.close",
-            CombatClosePayload(kind="combat.close"),
         )
         sm.save_session(sid, package, context=CONTEXT)
     subprocess.run(

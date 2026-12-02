@@ -318,7 +318,7 @@ def test_real_re_positions_survive_initialize_close_and_exploration(
 ):
     from dnd_support import initialize
     from modern_support import modern_loader
-    from test_combat_closure import close_command, pc_attack
+    from test_combat_closure import pc_attack
 
     assets = modern_loader()
     p = _validate(combat_data(package_data, assets))
@@ -347,7 +347,7 @@ def test_real_re_positions_survive_initialize_close_and_exploration(
         sm._rules._evaluate_dnd = capture
         assert_ok(sm.submit_command(pc_attack(sm, sid, p, context), p, context=context))
         assert seen[0][pc] == "2,2"
-        assert_ok(sm.submit_command(close_command(sm, sid, p, context), p, context=context))
+        assert sm.read_session(sid, p, context=context).phase == "exploration"
         terminal = sm.read_combat_snapshot(sid, p, context=context).combat_state.actor_zone.copy()
         assert_ok(submit(sm, sid, p, context, StepActor(A, "2,2", "2,1"), "after"))
         assert sm.read_actor_position(sid, pc, p, context=context).cell == "2,1"

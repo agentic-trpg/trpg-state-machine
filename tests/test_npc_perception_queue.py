@@ -335,7 +335,7 @@ def test_zero_signal_has_no_queue_and_does_not_hold_npc_cursor(tmp_path, queue_d
 def test_unknown_engine_phase_is_durable_quarantine_not_scope_exclusion(
     tmp_path, package_data, context
 ):
-    sm, sid, package, _ = setup(tmp_path, package_data, context)
+    sm, sid, package, assets = setup(tmp_path, package_data, context)
     db = tmp_path / "dnd.db"
     with sm:
         sm.grant_npc_access(sid, N1, "worker", package, context=context)
@@ -356,7 +356,8 @@ def test_unknown_engine_phase_is_durable_quarantine_not_scope_exclusion(
             is None
         )
         sample = evidence(db, sid, seq)
-    with StateMachine(db) as sm:
+    with StateMachine(db, dnd_loader=assets) as sm:
+        sm.resume_session(sid, package, context=context)
 
         def deny_current(action, table, *args):
             return (

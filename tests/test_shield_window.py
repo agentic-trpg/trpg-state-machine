@@ -213,23 +213,39 @@ def test_public_shield_response(
             )
         assert (interrupted.status, interrupted.error_code) == ("rejected", "combat_unrestorable")
         if option == "accept":
-            stage_outcome = sm._session_runtime.stage_outcome
+            replace_receipt = sm._session_runtime.replace_receipt
+            events = sm.read_events(sid, package, context=context)
 
-            def fail_after_staging(*args, **kwargs):
-                """Fail after writing the response, RNG, effect, event, and world version."""
-                stage_outcome(*args, **kwargs)
+            def fail_after_receipt(*args):
+                """Fail after staging the attack receipt alongside RNG, effects and events."""
+                replace_receipt(*args)
                 raise RuntimeError("injected Shield response failure")
 
             with monkeypatch.context() as failure:
-                failure.setattr(sm._session_runtime, "stage_outcome", fail_after_staging)
+                failure.setattr(sm._session_runtime, "replace_receipt", fail_after_receipt)
                 with pytest.raises(RuntimeError, match="injected Shield response failure"):
                     sm.submit_command(answer, package, context=context)
             assert snapshot() == start
             assert sm.read_rng_context(sid, package, context=context) == rng
             assert first_level_balance(sm, cast) == 4
+            assert sm.read_events(sid, package, context=context) == events
+            assert (
+                sm.get_command_receipt(sid, attack.command_id, package, context=context) == pending
+            )
+            assert sm.get_command_receipt(sid, answer.command_id, package, context=context) is None
         receipt = sm.submit_command(answer, package, context=defender_context)
         assert receipt.status == "committed", receipt
         assert sm.submit_command(answer, package, context=defender_context) == receipt
+        completed = sm.submit_command(attack, package, context=context)
+        assert completed == replace(
+            pending,
+            status="committed",
+            world_version=receipt.world_version,
+            event_seqs=receipt.event_seqs,
+            pending_choice=None,
+            historical_choice=pending.pending_choice,
+            resolution_command_id=receipt.command_id,
+        )
         rolls = [
             event.payload["engine_event"]
             for event in sm.read_events(sid, package, context=context)

@@ -437,12 +437,12 @@ def test_overlapping_schedule_fails_closed_without_partial_clock(
         }
 
 
-def test_real_dead_actor_is_not_started_and_combat_clock_is_unsupported(
+def test_real_dead_actor_is_not_scheduled_after_terminal_combat_clock_advance(
     tmp_path, evaluation_package, context
 ):
     import yaml
-    from dnd_support import initialize, pass_turn
-    from test_combat_closure import close_command, pc_attack
+    from dnd_support import initialize
+    from test_combat_closure import pc_attack
     from test_real_checks import check_setup
 
     context = replace(context, can_advance_time=True)
@@ -452,22 +452,16 @@ def test_real_dead_actor_is_not_started_and_combat_clock_is_unsupported(
         npc = grant(sm, sid, package, context)
         assert tick(sm, sid, package, context, 10).status == "committed"
         assert initialize(sm, sid, package, context).status == "committed"
+        rejected = tick(sm, sid, package, context, 17, key="clock.combat")
+        assert rejected.error_code == "unsupported_combat_world_operation"
+        assert sm.read_session(sid, package, context=context).world.game_tick == 10
         assert (
             sm.submit_command(pc_attack(sm, sid, package, context), package, context=context).status
             == "committed"
         )
-        assert sm.read_session(sid, package, context=context).world.game_tick == 10
-        pass_turn(sm, sid, package, context)
+        closed = sm.read_session(sid, package, context=context)
+        assert closed.phase == "exploration" and closed.world.game_tick == 16
         rng = sm.read_rng_context(sid, package, context=context)
-        rejected = tick(sm, sid, package, context, 17, key="clock.combat")
-        assert rejected.error_code == "unsupported_combat_world_operation"
-        assert sm.read_session(sid, package, context=context).world.game_tick == 16
-        assert (
-            sm.submit_command(
-                close_command(sm, sid, package, context), package, context=context
-            ).status
-            == "committed"
-        )
         assert not sm._characters.rule_actors(sid)[npc.observer_id]["is_alive"]
         # Read the real committed death flag, without deriving death from HP in SM.
         assert tick(sm, sid, package, context, 17).status == "committed"

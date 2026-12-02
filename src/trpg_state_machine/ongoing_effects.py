@@ -1080,6 +1080,19 @@ class OngoingEffects:
             )
         return [self.effect_wire(row) for row in rows]
 
+    def repeat_save_instance_ids(self, sid, target_id, references):
+        """Resolve due legacy references using the same target rows as the Snapshot."""
+        exact = {}
+        for row in self._target_rows(sid, target_id):
+            reference = stored_effect_identity(row)
+            if reference in references:
+                if reference in exact:
+                    raise StateMachineError("invalid_effect", "Repeat save effect is ambiguous")
+                exact[reference] = row["effect_instance_id"]
+        if exact.keys() != references:
+            raise StateMachineError("invalid_effect", "Repeat save effect instance is missing")
+        return exact
+
     @scoped_read
     def for_target_effect(self, sid, target_id, effect_id):
         """Read one target and effect group through the composite identity index."""

@@ -352,10 +352,31 @@ def _lethargy(snapshot, target_id):
     return effect
 
 
+def _command_engine_events(events, command_id):
+    """Read the command's engine events in committed order."""
+    return [
+        event.payload["engine_event"]
+        for event in events
+        if event.source_command_id == command_id and "engine_event" in event.payload
+    ]
+
+
+def _turn_phases(events):
+    """Read actual actor phases, excluding Round markers."""
+    return [
+        (event["actor_id"], event["phase"])
+        for event in events
+        if event["type"] == "turn_phase" and event["actor_id"] is not None
+    ]
+
+
 def _assert_next_turn_expiry(sm, sid, package, context, before, target_id, intervening_id):
     """Pass into Lethargy, whose target starts and automatically ends a real turn."""
-    _lethargy(before, target_id)
-    ended = _pass(sm, sid, package, context, before, "haste.pass.intervening", intervening_id)
+    lethargy = _lethargy(before, target_id)
+    rng = sm.read_rng_context(sid, package, context=context)
+    tick = sm.world_time.read(sid, package, context=context).game_tick
+    command_id = "haste.pass.intervening"
+    ended = _pass(sm, sid, package, context, before, command_id, intervening_id)
     assert _active_actor(ended) == intervening_id
     assert ended.combat_state.turn_serial == before.combat_state.turn_serial + 2
     assert ended.combat_state.last_ended_turn[1] == target_id
@@ -363,6 +384,24 @@ def _assert_next_turn_expiry(sm, sid, package, context, before, target_id, inter
     assert _actor(ended, target_id).conditions == []
     assert ended.resource_state == before.resource_state
     assert _effect_counts(sm, sid) == (0, 0)
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+    events = _command_engine_events(sm.read_events(sid, package, context=context), command_id)
+    assert _turn_phases(events) == [
+        (intervening_id, "turn_end"),
+        (target_id, "turn_start"),
+        (target_id, "turn_end"),
+        (intervening_id, "turn_start"),
+    ]
+    assert [event for event in events if event["type"] == "effect_expired"] == [
+        {
+            "type": "effect_expired",
+            "effect_id": lethargy.id,
+            "origin": lethargy.origin,
+            "target_id": target_id,
+            "reason": "duration",
+        }
+    ]
 
 
 @pytest.mark.parametrize("haste_combat", [(4, True)], indirect=True)
@@ -852,8 +891,21 @@ def test_haste_duration_applies_and_expires_follow_up_within_one_pass(
             sm.submit_command(command, package, context=context)
     assert failure.value.code == "invalid_rule_result", failure.value.__cause__
     assert "Turn candidate differs" in str(failure.value)
-    assert sm.read_combat_snapshot(sid, package, context=context) == before
-    assert _effect_counts(sm, sid) == (1, 1)
+    pending_end = sm.read_combat_snapshot(sid, package, context=context)
+    assert _active_actor(pending_end) == NPC
+    assert pending_end.combat_state.turn_serial == before.combat_state.turn_serial + 1
+    assert pending_end.combat_state.last_ended_turn == (before.combat_state.round_number, caster)
+    assert _lethargy(pending_end, NPC) == lethargy
+    assert _effect_counts(sm, sid) == (0, 1)
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick
+    before_expiry_events = sm.read_events(sid, package, context=context)
+    assert before_expiry_events[: len(initial_events)] == initial_events
+    assert _turn_phases(_command_engine_events(before_expiry_events, command.command_id)) == [
+        (caster, "turn_end"),
+        (NPC, "turn_start"),
+    ]
+    assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
     sm._conn.execute(
         "CREATE TEMP TRIGGER fail_transient_haste BEFORE INSERT ON command_receipts "
@@ -866,22 +918,34 @@ def test_haste_duration_applies_and_expires_follow_up_within_one_pass(
         sm.submit_command(command, package, context=context)
     assert failure.value.code == "storage_error"
     assert str(failure.value.__cause__) == "injected transient Haste receipt failure"
-    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    pending_start = sm.read_combat_snapshot(sid, package, context=context)
+    assert _active_actor(pending_start) == caster
+    assert pending_start.combat_state.last_ended_turn == (before.combat_state.round_number, NPC)
+    assert pending_start.combat_state.turn_serial == before.combat_state.turn_serial + 2
+    assert pending_start.combat_state.round_number == before.combat_state.round_number + 1
+    assert pending_start.effect_states == ()
+    assert _actor(pending_start, NPC).conditions == []
     assert sm.read_rng_context(sid, package, context=context) == rng
-    assert sm.world_time.read(sid, package, context=context).game_tick == tick
-    assert sm.read_events(sid, package, context=context) == initial_events
-    assert _effect_counts(sm, sid) == (1, 1)
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+    before_start_events = sm.read_events(sid, package, context=context)
+    assert before_start_events[: len(before_expiry_events)] == before_expiry_events
+    assert _turn_phases(_command_engine_events(before_start_events, command.command_id)) == [
+        (caster, "turn_end"),
+        (NPC, "turn_start"),
+        (NPC, "turn_end"),
+    ]
+    assert _effect_counts(sm, sid) == (0, 0)
     assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
     with StateMachine(db, dnd_loader=assets) as reopened:
-        assert reopened.read_combat_snapshot(sid, package, context=context) == before
+        assert reopened.read_combat_snapshot(sid, package, context=context) == pending_start
     sm._conn.execute("DROP TRIGGER fail_transient_haste")
 
     receipt = sm.submit_command(command, package, context=context)
     assert receipt.status == "committed", receipt
+    committed_events = sm.read_events(sid, package, context=context)
+    assert committed_events[: len(before_start_events)] == before_start_events
     recorded = [
-        event
-        for event in sm.read_events(sid, package, context=context)
-        if event.source_command_id == command.command_id
+        event for event in committed_events if event.source_command_id == command.command_id
     ]
     assert tuple(event.event_seq for event in recorded) == receipt.event_seqs
     events = [
@@ -964,13 +1028,14 @@ def _prepare_drop(sm, sid, package, context, *, target_id=None):
     return command, before
 
 
-def test_haste_drop_follow_up_rolls_back_and_replays_as_one_command(haste_combat, context):
-    """Fail the receipt after the effect replacement, then retry and finish Lethargy."""
+def test_haste_drop_follow_up_survives_later_receipt_failure_and_replays(haste_combat, context):
+    """Keep the committed effect replacement when a later phase cannot write the receipt."""
     sm, sid, package, assets, db = haste_combat
     command, before = _prepare_drop(sm, sid, package, context)
     caster = command.actor_id
     rng = sm.read_rng_context(sid, package, context=context)
     events = sm.read_events(sid, package, context=context)
+    tick = sm.world_time.read(sid, package, context=context).game_tick
     assert _effect_counts(sm, sid) == (1, 1)
     sm._conn.execute(
         "CREATE TEMP TRIGGER fail_haste_drop BEFORE INSERT ON command_receipts "
@@ -987,21 +1052,40 @@ def test_haste_drop_follow_up_rolls_back_and_replays_as_one_command(haste_combat
         sm.submit_command(command, package, context=context)
     assert failure.value.code == "storage_error"
     assert str(failure.value.__cause__) == "injected Haste receipt failure"
-    assert _effect_counts(sm, sid) == (1, 1)
-    assert sm.read_combat_snapshot(sid, package, context=context) == before
+    pending = sm.read_combat_snapshot(sid, package, context=context)
+    lethargy = _lethargy(pending, caster)
+    assert _effect_counts(sm, sid) == (0, 1)
+    assert pending.combat_state.last_ended_turn == (before.combat_state.round_number, caster)
+    assert pending.combat_state.turn_serial == before.combat_state.turn_serial + 1
+    assert _active_actor(pending) == NPC
     assert sm.read_rng_context(sid, package, context=context) == rng
-    assert sm.read_events(sid, package, context=context) == events
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick
+    pending_events = sm.read_events(sid, package, context=context)
+    assert pending_events[: len(events)] == events
+    assert _turn_phases(_command_engine_events(pending_events, command.command_id)) == [
+        (caster, "turn_end"),
+    ]
     assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
     with StateMachine(db, dnd_loader=assets) as reopened:
-        assert reopened.read_combat_snapshot(sid, package, context=context) == before
+        assert reopened.read_combat_snapshot(sid, package, context=context) == pending
 
     sm._conn.execute("DROP TRIGGER fail_haste_drop")
     receipt = sm.submit_command(command, package, context=context)
     assert receipt.status == "committed", receipt
     after = sm.read_combat_snapshot(sid, package, context=context)
-    assert after.world_version == before.world_version + 1 == receipt.world_version
-    assert _active_actor(after) == caster
-    lethargy = _lethargy(after, caster)
+    assert after.world_version == pending.world_version + 1 == receipt.world_version
+    assert _active_actor(after) == NPC
+    assert _lethargy(after, caster) == lethargy
+    assert after.combat_state.turn_serial == pending.combat_state.turn_serial
+    committed = sm.read_events(sid, package, context=context)
+    assert committed[: len(pending_events)] == pending_events
+    assert tuple(event.event_seq for event in committed[len(events) :]) == receipt.event_seqs
+    command_events = _command_engine_events(committed, command.command_id)
+    assert _turn_phases(command_events) == [(caster, "turn_end"), (NPC, "turn_start")]
+    assert sum(event["type"] == "concentration_dropped" for event in command_events) == 1
+    assert sum(event["type"] == "effect_applied" for event in command_events) == 1
+    assert sum(event["type"] == "effect_expired" for event in command_events) == 1
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick
     assert after.resource_state == before.resource_state
     assert sm.read_rng_context(sid, package, context=context) == rng
     assert sm.read_character_ac(sid, caster, package, context=context).effects == 0
@@ -1019,9 +1103,8 @@ def test_haste_drop_follow_up_rolls_back_and_replays_as_one_command(haste_combat
         assert reopened.submit_command(command, package, context=context) == receipt
         assert _effect_counts(reopened, sid) == (0, 1)
 
-    later = _pass(sm, sid, package, context, after, "haste.pass.current_target", caster)
-    assert _lethargy(later, caster) == lethargy
-    _assert_next_turn_expiry(sm, sid, package, context, later, caster, NPC)
+    assert sm.submit_command(command, package, context=context) == receipt
+    _assert_next_turn_expiry(sm, sid, package, context, after, caster, NPC)
     assert sm.get_scene_view(sid, package, context=viewer).own_character.effects == ()
 
 
@@ -1031,17 +1114,26 @@ def test_haste_drop_uses_affected_target_turn_when_caster_and_target_differ(hast
     command, before = _prepare_drop(sm, sid, package, context, target_id=NPC)
     caster = command.actor_id
     assert _actor(before, caster).concentration_effect_id == "effect:hasted"
+    tick = sm.world_time.read(sid, package, context=context).game_tick
+    rng = sm.read_rng_context(sid, package, context=context)
     receipt = sm.submit_command(command, package, context=context)
     assert receipt.status == "committed", receipt
     after = sm.read_combat_snapshot(sid, package, context=context)
-    lethargy = _lethargy(after, NPC)
-    assert _active_actor(after) == NPC
+    _lethargy(after, NPC)
+    assert _active_actor(after) == caster
+    assert after.combat_state.last_ended_turn == (before.combat_state.round_number, NPC)
+    assert after.combat_state.turn_serial == before.combat_state.turn_serial + 1
+    assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    events = _command_engine_events(
+        sm.read_events(sid, package, context=context), command.command_id
+    )
+    assert _turn_phases(events) == [(NPC, "turn_end"), (caster, "turn_start")]
     assert _actor(after, caster).conditions == []
     assert _actor(after, caster).concentration_effect_id is None
 
-    later = _pass(sm, sid, package, context, after, "haste.pass.current_target", NPC)
-    assert _lethargy(later, NPC) == lethargy
-    _assert_next_turn_expiry(sm, sid, package, context, later, NPC, caster)
+    assert sm.submit_command(command, package, context=context) == receipt
+    _assert_next_turn_expiry(sm, sid, package, context, after, NPC, caster)
 
 
 def test_haste_drop_rejects_follow_up_with_forged_empty_condition_lineage(

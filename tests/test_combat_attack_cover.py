@@ -4,8 +4,10 @@ from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from itertools import product
+from random import Random
 
 import pytest
+from dnd5e_engine.evaluation_rng import RNGTransition
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd_support import NPC, create, pass_turn
 from modern_support import modern_loader
@@ -126,6 +128,11 @@ def test_dynamic_long_range_attack_uses_cover_in_query_and_submit(
     host = replace(context, can_start_combat=True, can_preview_attack_mechanics=True)
     with StateMachine(tmp_path / "dynamic-cover.db", dnd_loader=assets) as sm:
         sid = create(sm, package, host)
+        # Initiative consumes two draws. The following disadvantage roll keeps
+        # 12, which hits base and half cover but misses three-quarters cover.
+        with sm._transaction(write=True):
+            rng = sm._session_runtime.rng_context({"session_id": sid})
+            sm._session_runtime.advance_rule_rng(sid, RNGTransition.between(rng, Random(5)), rng)
         opening = start_command(
             sm, sid, package, host, opening_cell=None, withdrawal_distance_ft=100
         )
@@ -239,7 +246,7 @@ def test_dynamic_long_range_attack_uses_cover_in_query_and_submit(
             assert chance == Fraction(expected_successes, 400)
         expected_rng = before_rng.state.restore()
         expected_faces = [expected_rng.randint(1, 20) for _ in range(2)]
-        assert expected_faces == [13, 14]
+        assert expected_faces == [12, 17]
         kept = min(expected_faces)
         assert event["roll_detail"]["d20"]["faces"] == expected_faces
         assert event["roll_total"] == kept + fixed_attack_bonus

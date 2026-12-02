@@ -145,8 +145,9 @@ def test_public_casts_replace_spatial_and_actor_concentration_atomically(concent
         assert not GridTopology(active.scene_state.grid).magical_darkness_on_cell("8,0")
         assert independent in active.effect_states
         (member,) = [effect for effect in active.effect_states if effect != independent]
-        identity = (member.target_id, member.id, member.origin)
-        assert identity[0] == NPC
+        assert member.target_id == NPC
+        assert member.effect_instance_id is not None
+        identity = (member.target_id, member.id, member.origin, member.effect_instance_id)
         assert member.duration.seconds == 60
         assert member.changes[0].key == PERCEPTION_BONUS
         caster = next(
@@ -231,22 +232,41 @@ def test_world_clock_and_drop_release_actor_concentration(concentrating_world, t
             == "committed"
         )
         apply("recast-actor")
-        assert (
-            submit_time(concentrating_world, AdvanceSessionTime(60), "original-expiry").status
-            == "committed"
+        (replacement,) = effects()
+        assert original.effect_instance_id is not None
+        assert replacement.effect_instance_id is not None
+        assert replacement.effect_instance_id != original.effect_instance_id
+        assert replacement.model_dump(exclude={"effect_instance_id"}) == original.model_dump(
+            exclude={"effect_instance_id"}
         )
-        assert effects() == (original,)
+        old_expiry = submit_time(concentrating_world, AdvanceSessionTime(60), "original-expiry")
+        assert old_expiry.status == "committed", old_expiry
+        assert effects() == (replacement,)
+        assert not any(
+            event.event_type == "effect.expired" and event.event_seq in old_expiry.event_seqs
+            for event in sm.read_events(sid, package, context=context)
+        )
         saved = sm.read_noncombat_snapshot(sid, package, context=context)
         loader = sm._rules.loader
 
     with StateMachine(tmp_path / "timed-spell.sqlite", dnd_loader=loader) as sm:
         concentrating_world = (sm, sid, package, context)
         assert sm.read_noncombat_snapshot(sid, package, context=context) == saved
-        assert (
-            submit_time(concentrating_world, AdvanceSessionTime(90), "new-expiry").status
-            == "committed"
-        )
+        new_expiry = submit_time(concentrating_world, AdvanceSessionTime(90), "new-expiry")
+        assert new_expiry.status == "committed", new_expiry
         assert effects() == ()
+        (expired,) = [
+            event
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_type == "effect.expired" and event.event_seq in new_expiry.event_seqs
+        ]
+        assert expired.payload["boundary_tick"] == 90
+        assert tuple(expired.payload["identity"]) == (
+            replacement.target_id,
+            replacement.id,
+            replacement.origin,
+            replacement.effect_instance_id,
+        )
 
         apply("voluntary-actor")
         receipt = submit_world(sm, sid, package, context, DropWorldConcentration(), "drop-actor")

@@ -393,14 +393,42 @@ def test_hold_pass_rejects_expiry_of_another_member(tmp_path, context, monkeypat
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(turn, package, context=context)
         assert error.value.code == "invalid_rule_result"
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        saved = sm.read_combat_snapshot(sid, package, context=context)
+        assert saved.world_version == before.world_version + 2
+        assert saved.combat_state.round_number == before.combat_state.round_number
+        assert saved.combat_state.turn_serial == before.combat_state.turn_serial + 1
+        assert saved.combat_state.initiative_ids[saved.combat_state.current_turn_index] == NPC
+        assert saved.effect_states == before.effect_states
+        assert saved.combat_state.effect_lifecycles == before.combat_state.effect_lifecycles
+        assert saved.combat_state.conditions_by_effect == before.combat_state.conditions_by_effect
+        assert saved.combat_state.concentration_chain == before.combat_state.concentration_chain
+        assert saved.resource_state == before.resource_state
         assert sm.read_rng_context(sid, package, context=context) == rng
-        assert sm.read_events(sid, package, context=context) == committed_events
+        events = sm.read_events(sid, package, context=context)
+        assert events[: len(committed_events)] == committed_events
+        committed = events[len(committed_events) :]
+        assert [(e.world_version, e.payload["engine_event"]["type"]) for e in committed] == [
+            (before.world_version + 1, "intent_submitted"),
+            (before.world_version + 1, "turn_phase"),
+            (before.world_version + 1, "turn_ended"),
+            (before.world_version + 2, "turn_started"),
+            (before.world_version + 2, "turn_phase"),
+        ]
         assert sm.get_command_receipt(sid, turn.command_id, package, context=context) is None
+        progress = sm._combat_records.turn_progress(sid)
+        assert (progress["command_id"], progress["phase"], progress["execution_version"]) == (
+            turn.command_id,
+            "turn_end",
+            saved.world_version,
+        )
         assert _effect_counts(sm, sid) == (1, 2)
-        assert sm.submit_command(turn, package, context=context).status == "committed"
+        receipt = sm.submit_command(turn, package, context=context)
+        assert receipt.status == "committed", receipt
+        assert receipt.event_seqs[: len(committed)] == tuple(e.event_seq for e in committed)
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert after.effect_states == (other_effect,)
+        assert sm.submit_command(turn, package, context=context) == receipt
+        assert sm.read_combat_snapshot(sid, package, context=context) == after
 
 
 @pytest.mark.parametrize(("seed", "succeeded"), [(6, False), (10, True)])

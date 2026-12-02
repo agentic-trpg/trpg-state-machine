@@ -117,7 +117,7 @@ def adopt_combat_writer(machine, row, encounter):
         return
     machine._session_runtime.guard_time_owner(sid)
     _validate_ledger(machine._conn, row)
-    retire_recovered_window(machine._store, row, previous)
+    retire_recovered_window(machine._store, machine._session_runtime, row, previous)
     changed = machine._conn.execute(
         "UPDATE combats SET process_id=? WHERE session_id=? AND combat_id=? AND process_id=?",
         (process_id(), sid, encounter["combat_id"], previous),

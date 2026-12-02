@@ -1,14 +1,13 @@
 """Transactionally bind one same-process NPC attack to its PC defender's answer."""
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 
 from .choice_models import PendingChoice
 from .combat import process_id
-from .commands import TypedCommand, receipt_from_json
+from .commands import TypedCommand
 from .errors import StateMachineError
-from .package import canonical_json
 
 
 def current_window(connection, session_id):
@@ -32,7 +31,7 @@ def guard_shield_window(connection, session):
         raise StateMachineError("combat_choice_pending", "Resolve the current combat choice")
 
 
-def retire_recovered_window(store, session, previous_owner):
+def retire_recovered_window(store, runtime, session, previous_owner):
     """Retire the old writer's unadopted attack and preserve its private prompt for audit."""
     store.require_write()
     connection = store.connection
@@ -41,11 +40,7 @@ def retire_recovered_window(store, session, previous_owner):
     if pending is None:
         return
     key = pending["source_command_id"]
-    saved = connection.execute(
-        "SELECT receipt_json FROM command_receipts WHERE session_id=? AND command_id=?",
-        (sid, key),
-    ).fetchone()
-    receipt = receipt_from_json(saved[0]) if saved is not None else None
+    receipt = runtime.receipt(sid, key)
     prompt = receipt.pending_choice if receipt is not None else None
     if (
         pending["process_id"] != previous_owner
@@ -69,10 +64,7 @@ def retire_recovered_window(store, session, previous_owner):
         pending_choice=None,
         historical_choice=prompt,
     )
-    connection.execute(
-        "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",
-        (canonical_json(asdict(historical)), sid, key),
-    )
+    runtime.replace_receipt(sid, key, historical)
     connection.execute("DELETE FROM pending_shield_windows WHERE session_id=?", (sid,))
 
 
@@ -116,13 +108,9 @@ class ShieldWindows:
 
     def for_response(self, response):
         """Route this response using its original prompt, even after that window closed."""
-        receipt = self.store.connection.execute(
-            "SELECT receipt_json FROM command_receipts WHERE session_id=? AND command_id=?",
-            (response.session_id, response.payload.pending_operation_id),
-        ).fetchone()
-        if receipt is None:
+        saved = self.runtime.receipt(response.session_id, response.payload.pending_operation_id)
+        if saved is None:
             return None
-        saved = receipt_from_json(receipt[0])
         prompt = saved.pending_choice or saved.historical_choice
         return prompt if prompt and prompt.choice_kind == "combat.shield_reaction" else None
 
@@ -207,14 +195,11 @@ class ShieldWindows:
             historical_choice=prompt,
             resolution_command_id=response.command_id,
         )
-        connection.execute(
-            "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",
-            (canonical_json(asdict(completed)), original.session_id, original.command_id),
-        )
+        self.runtime.replace_receipt(original.session_id, original.command_id, completed)
 
     def abandon_source(self, session):
         """Retire a locally invalidated checkpoint and its provisional source receipt."""
-        retire_recovered_window(self.store, session, process_id())
+        retire_recovered_window(self.store, self.runtime, session, process_id())
 
     def close(self, response):
         """Consume the pending metadata together with the committed answer and attack."""

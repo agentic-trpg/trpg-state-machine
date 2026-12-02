@@ -350,18 +350,20 @@ def test_npc_zero_hp_delta_keeps_condition_and_damage_ledger_consistent(
 @pytest.mark.parametrize("fault", ["prevalue", "duplicate", "unknown_operation", "config_changed"])
 def test_delta_and_configuration_faults_remain_retryable(tmp_path, package_data, context, fault):
     from dnd5e_engine.evaluation_delta import HPDelta, StateDelta
+    from dnd5e_engine.evaluation_ruleset import freeze_ruleset
     from dnd5e_srd_data import MemoryAssetLoader
 
-    sm, sid, package, assets = setup(tmp_path, package_data, context)
+    sm, sid, package, _ = setup(tmp_path, package_data, context)
     with sm:
         command = attack(sm, sid, package, context)
         before = authority(sm, sid)
         real = sm._rules._evaluate_dnd
+        original_loader = sm._rules.loader
 
         async def broken(request):
             result = await real(request)
             if fault == "config_changed":
-                sm._rules.loader = MemoryAssetLoader()
+                sm._rules.loader = freeze_ruleset(MemoryAssetLoader())
                 return result
             operations = list(result.state_delta.operations)
             if fault == "prevalue":
@@ -397,6 +399,6 @@ def test_delta_and_configuration_faults_remain_retryable(tmp_path, package_data,
             sm.submit_command(command, package, context=context)
         assert caught.value.code in {"invalid_rule_result", "ruleset_binding_mismatch"}
         assert authority(sm, sid) == before
-        sm._rules.loader = assets
+        sm._rules.loader = original_loader
         sm._rules._evaluate_dnd = real
         assert sm.submit_command(command, package, context=context).status == "committed"

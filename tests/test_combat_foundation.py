@@ -7,6 +7,7 @@ import yaml
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd_support import create, initialize, loader, make_package
 from dnd_support import package_data as dnd_package_data
+from test_dnd_runtime import attack
 
 from trpg_state_machine import StateMachine, StateMachineError, load_adventure_package
 
@@ -40,13 +41,29 @@ def test_complete_snapshot_rng_isolation_and_restart(tmp_path, package_data, con
         pc = sm.read_session(sid, package, context=context).pc_actor_id
         assert snapshot.character_states[0].entity_id == pc
         assert snapshot.character_states[0].hp_current == 8
-        with pytest.raises(StateMachineError, match="active-combat"):
-            sm.save_session(sid, package, context=context)
+        saved = sm.save_session(sid, package, context=context)
+        assert saved.world_version == snapshot.world_version
+        assert saved.phase == "combat"
+        checkpoint = tmp_path / "active-checkpoint.db"
+        with pytest.raises(StateMachineError) as denied:
+            sm.create_checkpoint(sid, package, checkpoint, context=context)
+        assert denied.value.code == "combat_unrestorable"
+        assert not checkpoint.exists()
     with StateMachine(db, dnd_loader=assets) as restarted:
         assert restarted.read_combat_snapshot(sid, package, context=context) == snapshot
         assert restarted.read_rng_context(sid, package, context=context) == rng
-        with pytest.raises(StateMachineError, match="active-combat"):
-            restarted.resume_session(sid, package, context=context)
+        assert restarted.resume_session(sid, package, context=context) == saved
+        command = attack(restarted, sid, package, context)
+        first = restarted.submit_command(command, package, context=context)
+        assert first.status == "committed", first
+        after = restarted.read_combat_snapshot(sid, package, context=context)
+        assert after.combat_state.combat_id == snapshot.combat_state.combat_id
+        next_rng = restarted.read_rng_context(sid, package, context=context)
+        assert next_rng.stream_id == rng.stream_id
+        assert next_rng.version == rng.version + 1 and next_rng.state != rng.state
+        assert restarted.submit_command(command, package, context=context) == first
+        assert restarted.read_combat_snapshot(sid, package, context=context) == after
+        assert restarted.read_rng_context(sid, package, context=context) == next_rng
     with sqlite3.connect(db) as conn:
         data = json.loads(
             conn.execute(

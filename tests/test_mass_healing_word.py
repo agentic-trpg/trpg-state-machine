@@ -367,7 +367,24 @@ def test_second_target_and_all_payment_roll_back(tmp_path, context, failure):
     with StateMachine(db, dnd_loader=loader) as reopened:
         assert reopened.read_combat_snapshot(sid, package, context=context) == before
         assert reopened.read_rng_context(sid, package, context=context) == rng
-        assert reopened.submit_command(command, package, context=context).status == "committed"
+        assert reopened.resume_session(sid, package, context=context) == session
+        receipt = reopened.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
+        after = reopened.read_combat_snapshot(sid, package, context=context)
+        assert actor(after, NPC).hp_current == 20
+        assert actor(after, command.actor_id).hp_current == 9
+        assert actor(after, command.actor_id).spell_slots[3] == 1
+        assert after.combat_state.expended_resources == {command.actor_id: {"spell_slot:3": 1}}
+        expected = rng.state.restore()
+        for _ in range(4):
+            expected.randint(1, 4)
+        after_rng = reopened.read_rng_context(sid, package, context=context)
+        assert (
+            after_rng.state == RNGState.capture(expected) and after_rng.version == rng.version + 1
+        )
+        committed = mechanical_rows(reopened, sid)
+        assert reopened.submit_command(command, package, context=context) == receipt
+        assert mechanical_rows(reopened, sid) == committed
 
 
 def mechanical_rows(sm, sid):

@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -10,18 +10,23 @@ from types import SimpleNamespace
 from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_closure import evaluate_closure
 from dnd5e_engine.evaluation_contracts import CombatClosePayload, ProposedEvents
-from dnd5e_engine.evaluation_delta import StateDelta
+from dnd5e_engine.evaluation_delta import EffectFollowUpCreate, StateDelta
 from dnd5e_engine.evaluation_effects import effect_state
-from dnd5e_engine.evaluation_rng import RNGTransition
+from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.events import (
     IntentSubmitted,
+    RollDieModifier,
     RoundEnded,
     RoundStarted,
     TurnEnded,
     TurnPhase,
     TurnStarted,
 )
-from dnd5e_engine.rules.conditions import active_condition_names, bound_action_blocking_conditions
+from dnd5e_engine.rules.conditions import (
+    active_condition_names,
+    bound_action_blocking_conditions,
+    conditions_break_concentration,
+)
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
 
@@ -62,6 +67,181 @@ def rng_successor(rng, transition):
 def _invalid(message):
     """Reject inconsistent phase ownership before staging any authoritative changes."""
     raise StateMachineError("invalid_rule_result", message)
+
+
+def _repeat_save_faces(event, stream):
+    """Verify recorded draws in the order consumed by one native save."""
+    detail = event.roll_detail
+    if detail is None:
+        _invalid("A repeat save lacks roll evidence")
+    d20 = detail.d20
+    if detail.status != "rolled":
+        if (
+            d20 is not None
+            or detail.modifiers
+            or event.natural is not None
+            or event.succeeded != (detail.status == "automatic_success")
+        ):
+            _invalid("Automatic repeat save reported contradictory roll evidence")
+        return
+    if (
+        d20 is None
+        or d20.origin != "rng"
+        or len(d20.faces) != (1 if event.advantage == "normal" else 2)
+        or not 0 <= d20.kept_index < len(d20.faces)
+        or event.natural != d20.faces[d20.kept_index]
+        or event.roll_total != event.natural + sum(item.value for item in detail.modifiers)
+        or d20.faces != [stream.randint(1, 20) for _ in d20.faces]
+    ):
+        _invalid("Repeat save evidence differs from its phase RNG draws")
+    for item in detail.modifiers:
+        if isinstance(item, RollDieModifier) and (
+            item.sides < 1
+            or item.face != stream.randint(1, item.sides)
+            or abs(item.value) != item.face
+        ):
+            _invalid("Repeat save modifier evidence differs from its phase RNG draws")
+
+
+def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instances):
+    """Trace which earlier lifecycle slots caused a bound concentration removal."""
+    combat = snapshot.combat_state
+    effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
+    order = {identity: i for i, identity in enumerate(effects)}
+    duration_slots = {
+        record.identity: order[record.identity]
+        for record in combat.effect_lifecycles
+        if record.state.expires_at(actor_id, "end", combat.turn_serial, combat.round_number)
+    }
+    followups = {
+        op.lifecycle.identity: op
+        for op in operations.operations
+        if type(op) is EffectFollowUpCreate
+        and op.ended_identity in effects
+        and op.effect in effects[op.ended_identity].end_effects
+    }
+    sources = {
+        identity: source
+        for source, chain in combat.concentration_chain.items()
+        for identity in chain
+    }
+    repeat_by_instance = {instance: identity for identity, instance in repeat_instances.items()}
+    successful_saves = set()
+    last_save_slot = -1
+    expired_slots = {}
+    applied_statuses = {}
+    broken_sources = {}
+    previous = None
+    for event in events:
+        if event.type == "effect_expired":
+            identity = event.identity
+            source = sources.get(identity)
+            if event.reason == "duration" and duration_slots.get(identity, -1) >= max(
+                0, last_save_slot
+            ):
+                expired_slots[identity] = duration_slots[identity]
+            elif (
+                event.reason == "save_succeeded"
+                and identity in successful_saves
+                and order[identity] >= last_save_slot
+            ):
+                expired_slots[identity] = order[identity]
+            elif (
+                event.reason == "concentration_drop"
+                and source in broken_sources
+                and broken_sources[source] >= last_save_slot
+                and previous is not None
+                and previous.type == "concentration_dropped"
+                and (previous.target_id, previous.effect_name) == (source, event.effect_id)
+            ):
+                expired_slots[identity] = broken_sources[source]
+        elif event.type == "save_rolled":
+            if (identity := repeat_by_instance.get(event.effect_instance_id)) is not None:
+                last_save_slot = max(last_save_slot, order[identity])
+                if event.succeeded:
+                    successful_saves.add(identity)
+        elif event.type == "effect_applied":
+            op = followups.get(effect_identity(event.effect))
+            if op is not None and op.ended_identity in expired_slots:
+                for status in set(op.lineage.statuses).intersection(op.effect.statuses):
+                    applied_statuses[event.effect.target_id, status] = expired_slots[
+                        op.ended_identity
+                    ]
+        elif (
+            event.type == "condition_applied"
+            and (event.target_id, event.condition) in applied_statuses
+            and conditions_break_concentration([event.condition])
+        ):
+            slot = applied_statuses.pop((event.target_id, event.condition))
+            broken_sources[event.target_id] = min(slot, broken_sources.get(event.target_id, slot))
+        previous = event
+    return {
+        identity
+        for identity, slot in expired_slots.items()
+        if identity in order and slot < order[identity]
+    }
+
+
+def _repeat_save_audit(
+    snapshot, after, actor_id, phase, events, operations, rng, transition, repeat_instances
+):
+    """Bind every native repeat to its fixed effect, ordered evidence and RNG successor."""
+    saves = [event for event in events if event.type == "save_rolled"]
+    if phase != "turn_end":
+        if saves:
+            _invalid("Native repeat saves belong to actual TurnEnd")
+        return
+    if not repeat_instances:
+        if saves:
+            _invalid("TurnEnd has no due repeat saves")
+        return
+    serial = snapshot.combat_state.turn_serial
+    before_clock = {
+        record.identity: record.state for record in snapshot.combat_state.effect_lifecycles
+    }
+    after_clock = {record.identity: record.state for record in after.combat_state.effect_lifecycles}
+    expired = {event.identity: event for event in events if event.type == "effect_expired"}
+    skipped = (
+        _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instances)
+        & repeat_instances.keys()
+        if any(
+            expired[key].reason == "concentration_drop"
+            for key in repeat_instances.keys() & expired.keys()
+        )
+        else set()
+    )
+    if len(saves) != len(repeat_instances) - len(skipped):
+        _invalid("Repeat save evidence differs from the effects due at this boundary")
+    stream = rng.state.restore()
+    expired_ids = set()
+    expected = deque(repeat_instances)
+    for event in events:
+        if event.type == "effect_expired":
+            expired_ids.add(event.identity)
+        elif event.type == "save_rolled":
+            while expected and expected[0] in skipped and expected[0] in expired_ids:
+                expected.popleft()
+            if not expected:
+                _invalid("TurnEnd reports an extra repeat save")
+            identity = expected.popleft()
+            instance = repeat_instances[identity]
+            clock = before_clock[identity]
+            app = clock.application
+            if (
+                identity in skipped
+                or identity in expired_ids
+                or (event.effect_instance_id, event.target_id, event.ability, event.dc)
+                != (instance, actor_id, app.save_ability, app.save_dc)
+            ):
+                _invalid("Repeat save evidence belongs to a different effect or boundary")
+            expiry = expired.get(identity)
+            if (expiry is not None and expiry.reason == "save_succeeded") != event.succeeded or (
+                expiry is None and after_clock.get(identity) != clock.repeated(serial)
+            ):
+                _invalid("Repeat save evidence contradicts the adopted effect lifecycle")
+            _repeat_save_faces(event, stream)
+    if RNGState.capture(stream) != transition.next_state:
+        _invalid("TurnEnd RNG successor differs from the ordered repeat saves")
 
 
 def _phase_audit(snapshot, after, actor_id, phase, events, rng):
@@ -140,10 +320,13 @@ def _phase_audit(snapshot, after, actor_id, phase, events, rng):
         _invalid("Death save faces differ from the original RNG input")
 
 
-def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening):
+def _phase(
+    snapshot, actor_id, phase, started, rng, binding, loader, *, opening, repeat_instances=None
+):
     """Evaluate one fixed boundary, checking its association and complete typed result."""
     combat = snapshot.combat_state
     version = "engine-evaluation/30"
+    repeat_instances = repeat_instances or {}
     proposal = evaluation_turn.evaluate_turn_phase(
         deepcopy(snapshot),
         actor_id=actor_id,
@@ -155,6 +338,7 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
         loader=loader,
         opening=opening,
         flow_owner="sm",
+        effect_instance_ids=repeat_instances.copy(),
     )
     result = SimpleNamespace(**proposal.evaluation)
     if result.status != "accepted":
@@ -263,6 +447,9 @@ def _phase(snapshot, actor_id, phase, started, rng, binding, loader, *, opening)
             _invalid("Action restrictions differ from the phase's adopted conditions")
     _phase_audit(snapshot, after, actor_id, phase, within, rng)
     successor = rng_successor(rng, transition)
+    _repeat_save_audit(
+        snapshot, after, actor_id, phase, within, operations, rng, transition, repeat_instances
+    )
     return after, successor, changes, events, proposal
 
 
@@ -383,6 +570,33 @@ class DurableTurnFlow:
             raise StateMachineError("combat_unrestorable", "Combat writer is stale")
         self.records.validate_turn_progress(row, snapshot.combat_state)
         return snapshot, self.rules._rng_context(row)
+
+    def _repeat_instances(self, row, snapshot, actor_id, phase):
+        """Fix the persisted identities of due repeats in the encounter's effect order."""
+        combat = snapshot.combat_state
+        if phase != "turn_end" or actor_id in combat.dead_ids:
+            return {}
+        due = {
+            record.identity
+            for record in combat.effect_lifecycles
+            if record.state.repeats_at(actor_id, combat.turn_serial)
+        }
+        if not due:
+            return {}
+        legacy = {identity for identity in due if len(identity) == 3}
+        legacy_ids = (
+            self.rules.characters.effects.repeat_save_instance_ids(
+                row["session_id"], actor_id, legacy
+            )
+            if legacy
+            else {}
+        )
+        instances = {}
+        for effect in snapshot.effect_states:
+            identity = effect_identity(effect)
+            if identity in due:
+                instances[identity] = identity[3] if len(identity) == 4 else legacy_ids[identity]
+        return instances
 
     def _events(self, row, package, snapshot, events):
         """Capture rule and SM phase audit with the actual encounter identity."""
@@ -586,11 +800,12 @@ class DurableTurnFlow:
                 else:
                     raise StateMachineError("version_conflict", "Combat continuation disappeared")
                 phase = progress["phase"]
+                actor = current_actor(snapshot)
+                repeat_instances = self._repeat_instances(row, snapshot, actor, phase)
             effective = replace(
                 command, expected_world_version=row["world_version"], time_wait=None
             )
             opening = bool(progress["opening"])
-            actor = current_actor(snapshot)
             turn_serial = snapshot.combat_state.turn_serial
             combat = snapshot.combat_state
             consumed_end = (
@@ -610,6 +825,7 @@ class DurableTurnFlow:
                     self.rules.session_binding(row),
                     self.rules.loader,
                     opening=opening,
+                    repeat_instances=repeat_instances,
                 )
             elif phase == "closure":
                 changes, phase_events = self._closure(
@@ -619,7 +835,11 @@ class DurableTurnFlow:
                 live, saved, replay = self.admit(command, package, context, fingerprint)
                 if replay is not None:
                     return replay
-                if saved != persisted or self._fixed(live) != (snapshot, rng):
+                if (
+                    saved != persisted
+                    or self._fixed(live) != (snapshot, rng)
+                    or (self._repeat_instances(live, snapshot, actor, phase) != repeat_instances)
+                ):
                     raise StateMachineError("version_conflict", "Combat phase facts changed")
                 if persisted is None:
                     self.begin(

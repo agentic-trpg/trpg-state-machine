@@ -7,7 +7,7 @@ import pytest
 from dnd_support import NPC, create, initialize
 from modern_support import modern_data, modern_loader
 from perception_support import synthetic_notice
-from test_combat_closure import close_command, pc_attack
+from test_combat_closure import pc_attack
 from test_events import event_data
 from test_migrations import stored_rows
 
@@ -307,13 +307,9 @@ def test_evidence_survives_close_movement_reopen_and_historical_projection(
             sm.submit_command(pc_attack(sm, sid, package, context), package, context=context).status
             == "committed"
         )
-        assert (
-            sm.submit_command(
-                close_command(sm, sid, package, context), package, context=context
-            ).status
-            == "committed"
-        )
-        pc = sm.read_session(sid, package, context=context).pc_actor_id
+        closed = sm.read_session(sid, package, context=context)
+        assert closed.phase == "exploration"
+        pc = closed.pc_actor_id
         terminal = sm.read_combat_snapshot(
             sid, package, context=context
         ).combat_state.actor_zone.copy()

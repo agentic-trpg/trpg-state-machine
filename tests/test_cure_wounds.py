@@ -181,6 +181,9 @@ def cure_world(
             npc["last_damaged_by"] = pc["entity_id"]
         if next_actor_spent:
             npc.update(action_available=False, action_taken_this_turn=True, movement_remaining=0)
+            if "combat_state" in snapshot:
+                ledger = snapshot["combat_state"]["movement_ledgers"][npc["entity_id"]]
+                ledger.update(spent_ft=npc["base_speed"], distance_ft=npc["base_speed"])
         npc.pop("spells_known", None)
         if second_enemy:
             snapshot["character_states"].append(
@@ -554,8 +557,8 @@ def test_full_hp_still_pays_and_draws(tmp_path, context):
         assert sm.read_rng_context(sid, package, context=context) != rng
 
 
-def test_only_living_caster_terminal_pass_closes_round_and_pays_slot(tmp_path, context):
-    """The paid cast retains Turn; terminal Pass closes that Round once."""
+def test_only_living_caster_heals_pays_slot_and_closes_round(tmp_path, context):
+    """A paid cast during the only living actor's Turn closes the Round once."""
     sm, sid, package, _, _ = cure_world(tmp_path, context, solo_dead=True)
     with sm:
         command = cast_command(sm, sid, package, context)
@@ -566,32 +569,40 @@ def test_only_living_caster_terminal_pass_closes_round_and_pays_slot(tmp_path, c
             == command.actor_id
         )
         before_rng = sm.read_rng_context(sid, package, context=context)
+        clock = sm.world_time.read(sid, package, context=context).game_tick
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed"
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert after.combat_state.current_turn_index == before.combat_state.current_turn_index
         assert after.combat_state.round_number == before.combat_state.round_number
+        assert after.combat_state.turn_serial == before.combat_state.turn_serial
+        assert after.combat_state.ended
         assert not actor(after, command.actor_id).action_available
         assert (
             actor(after, command.actor_id).hp_current > actor(before, command.actor_id).hp_current
         )
         assert pool(after).current == pool(before).current - 1
         assert after.combat_state.expended_resources[command.actor_id]["spell_slot:1"] == 1
-        assert sm.read_rng_context(sid, package, context=context) != before_rng
-        assert sm.submit_command(command, package, context=context) == receipt
-        clock = sm.world_time.read(sid, package, context=context).game_tick
-        pass_input = pass_command(sm, sid, package, context, command.actor_id)
-        passed = sm.submit_command(pass_input, package, context=context)
-        assert passed.status == "committed", passed
-        wrapped = sm.read_combat_snapshot(sid, package, context=context)
-        assert wrapped.combat_state.round_number == before.combat_state.round_number
-        assert wrapped.combat_state.current_turn_index == before.combat_state.current_turn_index
-        assert wrapped.combat_state.ended
-        assert not actor(wrapped, command.actor_id).action_available
-        assert pool(wrapped) == pool(after)
+        after_rng = sm.read_rng_context(sid, package, context=context)
+        assert after_rng.version == before_rng.version + 1
+        assert after_rng.state != before_rng.state
         assert sm.read_session(sid, package, context=context).phase == "exploration"
         assert sm.world_time.read(sid, package, context=context).game_tick == clock + 6
-        assert sm.submit_command(pass_input, package, context=context) == passed
+        events = [
+            e
+            for e in sm.read_events(sid, package, context=context)
+            if e.event_seq in receipt.event_seqs
+        ]
+        assert [
+            (e.world_version, e.payload["engine_event"]["type"])
+            for e in events
+            if e.payload.get("engine_event", {}).get("type") in {"turn_ended", "round_ended"}
+        ] == [(before.world_version + 2, "turn_ended"), (before.world_version + 2, "round_ended")]
+        assert receipt.world_version == before.world_version + 4 == after.world_version
+        assert sm.submit_command(command, package, context=context) == receipt
+        assert sm.read_combat_snapshot(sid, package, context=context) == after
+        assert sm.read_rng_context(sid, package, context=context) == after_rng
+        assert sm.world_time.read(sid, package, context=context).game_tick == clock + 6
 
 
 def test_spent_next_actor_receives_ordinary_turn_reset(tmp_path, context):
@@ -851,6 +862,49 @@ def test_forged_other_actor_budget_rolls_back_spell(tmp_path, context, field, fo
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
 
+def assert_handoff_rejects_corrupt_turn_start(
+    sm, sid, package, context, command, before, before_rng, before_events
+):
+    """Keep the caster's committed TurnEnd and retry only the recipient's TurnStart."""
+    saved = sm.read_combat_snapshot(sid, package, context=context)
+    assert saved.world_version == before.world_version + 1
+    assert saved.combat_state.round_number == before.combat_state.round_number
+    assert saved.combat_state.turn_serial == before.combat_state.turn_serial + 1
+    assert saved.combat_state.initiative_ids[saved.combat_state.current_turn_index] == NPC
+    assert saved.character_states == before.character_states
+    assert saved.resource_state == before.resource_state
+    assert saved.combat_state.movement_ledgers == before.combat_state.movement_ledgers
+    assert sm.read_rng_context(sid, package, context=context) == before_rng
+    events = sm.read_events(sid, package, context=context)
+    assert events[: len(before_events)] == before_events
+    committed = events[len(before_events) :]
+    assert [(e.world_version, e.payload["engine_event"]["type"]) for e in committed] == [
+        (saved.world_version, event) for event in ("intent_submitted", "turn_phase", "turn_ended")
+    ]
+    progress = sm._combat_records.turn_progress(sid)
+    assert (progress["command_id"], progress["phase"], progress["execution_version"]) == (
+        command.command_id,
+        "turn_start",
+        saved.world_version,
+    )
+    assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+    receipt = sm.submit_command(command, package, context=context)
+    assert receipt.status == "committed", receipt
+    assert receipt.world_version == saved.world_version + 1
+    assert receipt.event_seqs[: len(committed)] == tuple(e.event_seq for e in committed)
+    after = sm.read_combat_snapshot(sid, package, context=context)
+    assert after.combat_state.turn_serial == saved.combat_state.turn_serial
+    assert actor(after, NPC).action_available
+    assert not actor(after, NPC).action_taken_this_turn
+    assert actor(after, NPC).movement_remaining == actor(before, NPC).base_speed
+    assert after.combat_state.movement_ledgers[NPC].spent_ft == 0
+    assert after.resource_state == before.resource_state
+    assert sm.read_rng_context(sid, package, context=context) == before_rng
+    assert sm._combat_records.turn_progress(sid) is None
+    assert sm.submit_command(command, package, context=context) == receipt
+    assert sm.read_combat_snapshot(sid, package, context=context) == after
+
+
 def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context, monkeypatch):
     """Pass after a paid cast must retain the next actor's turn-start event."""
     sm, sid, package, _, _ = cure_world(tmp_path, context)
@@ -860,9 +914,7 @@ def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context,
         command = pass_command(sm, sid, package, context, command.actor_id)
         before = sm.read_combat_snapshot(sid, package, context=context)
         before_rng = sm.read_rng_context(sid, package, context=context)
-        before_events = sm._conn.execute(
-            "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
-        ).fetchone()[0]
+        before_events = sm.read_events(sid, package, context=context)
         original = evaluation_turn.evaluate_turn_phase
 
         def without_turn_start(snapshot, **kwargs):
@@ -878,19 +930,14 @@ def test_missing_turn_start_event_rolls_back_pass_after_spell(tmp_path, context,
             assert len(events) == len(evaluation["proposed_events"]) - 1
             return replace(result, evaluation={**evaluation, "proposed_events": events})
 
-        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", without_turn_start)
-        with pytest.raises(StateMachineError) as error:
-            sm.submit_command(command, package, context=context)
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", without_turn_start)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == before_rng
-        assert (
-            sm._conn.execute(
-                "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
-            ).fetchone()[0]
-            == before_events
+        assert_handoff_rejects_corrupt_turn_start(
+            sm, sid, package, context, command, before, before_rng, before_events
         )
-        assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
 
 @pytest.mark.parametrize("fault", ["forged_move", "omitted_budget"])
@@ -905,9 +952,7 @@ def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault, m
         command = pass_command(sm, sid, package, context, command.actor_id)
         before = sm.read_combat_snapshot(sid, package, context=context)
         before_rng = sm.read_rng_context(sid, package, context=context)
-        before_events = sm._conn.execute(
-            "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
-        ).fetchone()[0]
+        before_events = sm.read_events(sid, package, context=context)
         original = evaluation_turn.evaluate_turn_phase
 
         def tampered(snapshot, **kwargs):
@@ -951,19 +996,14 @@ def test_next_turn_reset_cannot_be_forged_or_omitted(tmp_path, context, fault, m
                 },
             )
 
-        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", tampered)
-        with pytest.raises(StateMachineError) as error:
-            sm.submit_command(command, package, context=context)
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", tampered)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == before_rng
-        assert (
-            sm._conn.execute(
-                "SELECT count(*) FROM event_records WHERE session_id=?", (sid,)
-            ).fetchone()[0]
-            == before_events
+        assert_handoff_rejects_corrupt_turn_start(
+            sm, sid, package, context, command, before, before_rng, before_events
         )
-        assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
 
 
 @pytest.mark.parametrize(

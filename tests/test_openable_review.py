@@ -42,9 +42,13 @@ def test_yaml_lock_nonmapping_returns_structured_error(tmp_path, entry):
 @pytest.mark.parametrize("count", [1, 2])
 def test_yaml_legacy_valid_locks_preserve_digest_and_defaults(tmp_path, count):
     data = multi_data()
-    # This exact /36 source is the historical digest fixture, never a new
-    # Session under /37. Preserve its input identity and both original hashes.
-    data["manifest"]["ruleset_binding"]["evaluator_version"] = "dnd5e-evaluation/36"
+    # The review baseline 018ea8cc pinned RE d5961610, including Bandit's
+    # original attack data. Keep that complete binding for both digest fixtures.
+    data["manifest"]["ruleset_binding"] = {
+        "ruleset_id": "dnd-2024-srd-5.2.1",
+        "data_revision": "sha256:d499e13ab58b79d98e1381b3b9f28061474d1770eff94ce193e26295dec9fc09",
+        "evaluator_version": "dnd5e-evaluation/36",
+    }
     data["world_objects"][0]["capabilities"][1]["locks"] = data["world_objects"][0]["capabilities"][
         1
     ]["locks"][:count]

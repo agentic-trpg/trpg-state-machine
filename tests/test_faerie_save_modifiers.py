@@ -13,6 +13,7 @@ from dnd5e_srd_data import BundledAssetLoader
 from dnd5e_srd_data.schema.common import PassiveEffect, PassiveEffectChange
 from item_support import NPC
 from spatial_support import submit as submit_world
+from test_dnd_ledger_scope import stored_state
 from test_faerie_fire import _cast, _cast_command
 from test_spell_attack_cast import OTHER_ENEMY
 from test_timed_spell_cast import timed_spell_world as timed_spell_world
@@ -525,24 +526,34 @@ def test_faerie_rejects_bound_rule_mismatch_before_payment(timed_spell_world, ch
         assert sm.read_events(sid, package, context=context) == before_events
 
 
-def test_faerie_rejects_unreviewed_save_effect_without_publishing(timed_spell_world):
-    """A lookalike spell effect cannot be silently used or ignored in a multi-target cast."""
-    session = _session(timed_spell_world, second_target=True)
+def test_effect_owner_rejects_unreviewed_save_effect_without_publishing(
+    timed_spell_world, tmp_path
+):
+    """The Effects owner rejects forged Bane and rolls back the whole application."""
+    database = "faerie-forged-bane.sqlite"
+    session = _session(timed_spell_world, second_target=True, database=database)
     sm, sid, package, context = session
     with sm:
         _apply_effect(session, "bless", NPC, OTHER_ENEMY)
-        _apply_effect(session, "bane", OTHER_ENEMY, NPC, altered=True)
         before_rng = sm.read_rng_context(sid, package, context=context)
         before = sm.read_noncombat_snapshot(sid, package, context=context)
         events = sm.read_events(sid, package, context=context)
-        command, receipt = _cast(session, "unreviewed-effect")
-        assert (receipt.status, receipt.error_code) == ("rejected", "spell.visual_targets")
-        after = sm.read_noncombat_snapshot(sid, package, context=context)
-        assert (after.world_version, after.resource_state, after.effect_states) == (
-            before.world_version,
-            before.resource_state,
-            before.effect_states,
-        )
+        persisted = stored_state(tmp_path / database)
+        with pytest.raises(StateMachineError, match="bane roll modifier differs") as refused:
+            _apply_effect(session, "bane", OTHER_ENEMY, NPC, altered=True)
+        assert refused.value.code == "invalid_effect"
+        assert sm.read_noncombat_snapshot(sid, package, context=context) == before
         assert sm.read_rng_context(sid, package, context=context) == before_rng
         assert sm.read_events(sid, package, context=context) == events
-        assert _creature_targets(session, command) == ()
+        assert stored_state(tmp_path / database) == persisted
+
+        _apply_effect(session, "bane", OTHER_ENEMY, NPC)
+        command, receipt = _cast(session, "admitted-bane")
+        assert receipt.status == "committed", receipt
+        assert [
+            modifier[0]["value"] for modifier in map(_d4_modifiers, _saves(session, command))
+        ] == [
+            4,
+            -3,
+        ]
+        assert _creature_targets(session, command) == (NPC,)

@@ -31,6 +31,7 @@ def test_point_cast_adopts_two_saves_and_shared_damage(
     with sm:
         before = sm.read_combat_snapshot(sid, package, context=context)
         old_rng = sm.read_rng_context(sid, package, context=context)
+        clock = sm.world_time.read(sid, package, context=context).game_tick
         command = cast_command(
             sm, sid, package, context, ACID_SPLASH, target_id=None, target_zone_id="2,0"
         )
@@ -76,7 +77,22 @@ def test_point_cast_adopts_two_saves_and_shared_damage(
         after_rng = sm.read_rng_context(sid, package, context=context)
         assert after_rng.version == old_rng.version + 1
         assert after_rng.state == RNGState.capture(rolls)
-        assert_committed_events(sm, sid, package, context, receipt, result)
+        lethal = starting_hp == 1
+        assert after.combat_state.ended is lethal
+        assert sm.world_time.read(sid, package, context=context).game_tick == (
+            clock + (6 if lethal else 0)
+        )
+        assert_committed_events(
+            sm,
+            sid,
+            package,
+            context,
+            receipt,
+            result,
+            terminal=(command.actor_id, before.combat_state.round_number, "victory")
+            if lethal
+            else None,
+        )
         assert sm.submit_command(command, package, context=context) == receipt
         assert len(observed) == 1
     with StateMachine(db, dnd_loader=loader) as reopened:

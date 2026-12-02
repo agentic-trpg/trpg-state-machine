@@ -638,6 +638,14 @@ class SessionRuntime:
             ),
         )
 
+    def replace_receipt(self, sid, command_id, receipt):
+        """Settle a provisional receipt in the caller's write scope under its original key."""
+        self.store.require_write()
+        self._conn.execute(
+            "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",
+            (canonical_json(asdict(receipt)), sid, command_id),
+        )
+
     def rng_context(self, row):
         """Read the selected Session's RNG context."""
         return self._rng_context(row["session_id"])

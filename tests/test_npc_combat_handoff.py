@@ -175,18 +175,36 @@ def test_committed_response_loss_reconciles_in_fresh_process(tmp_path, context):
         with pytest.raises(RuntimeError):
             sm.dispatch_npc_output(task.evaluation_id, 0, package, context=context)
         before = authority(sm, sid)
+        before_combat = dict(
+            sm._conn.execute("SELECT * FROM combats WHERE session_id=?", (sid,)).fetchone()
+        )
+        previous_owner = before_combat.pop("process_id")
     script = """
 import json,sys
 from pathlib import Path
 sys.path.insert(0,str(Path.cwd()/'tests'))
 from dnd_support import loader
-from trpg_state_machine import StateMachine,TrustedContext
+from trpg_state_machine import StateMachine,StateMachineError,TrustedContext
+from trpg_state_machine.combat import process_id
 from trpg_state_machine.package import _validate
 p=_validate(json.loads(Path(sys.argv[2]).read_text('utf-8')))
 with StateMachine(sys.argv[1],dnd_loader=loader()) as sm:
  c=TrustedContext('authenticated:alice','player.alice',('npc.caretaker','npc.attendant'))
- d=sm.dispatch_npc_output(sys.argv[3],0,p,context=c)
- assert d.status=='dispatched' and d.command_receipt.status=='committed'
+ evaluation_id,sid,command_id,previous_owner=sys.argv[3:]
+ receipt=sm.get_command_receipt(sid,command_id,p,context=c)
+ assert receipt is not None and receipt.status=='committed'
+ try:
+  sm.dispatch_npc_output(evaluation_id,0,p,context=c)
+ except StateMachineError as exc:
+  assert exc.code=='combat_unrestorable'
+ else:
+  raise AssertionError('Dispatch wrote before resuming the active combat')
+ assert sm.resume_session(sid,p,context=c).phase=='combat'
+ owner=sm._conn.execute('SELECT process_id FROM combats WHERE session_id=?',(sid,)).fetchone()[0]
+ assert owner==process_id() and owner!=previous_owner
+ delivery=sm.dispatch_npc_output(evaluation_id,0,p,context=c)
+ assert delivery.status=='dispatched' and delivery.command_receipt==receipt
+ assert sm.dispatch_npc_output(evaluation_id,0,p,context=c)==delivery
 """
     completed = subprocess.run(
         [
@@ -196,16 +214,24 @@ with StateMachine(sys.argv[1],dnd_loader=loader()) as sm:
             str(tmp_path / "combat.db"),
             str(tmp_path / "package.json"),
             task.evaluation_id,
+            sid,
+            selected.outputs[0].command_id,
+            previous_owner,
         ],
         capture_output=True,
         text=True,
     )
     assert completed.returncode == 0, completed.stderr
     with StateMachine(tmp_path / "combat.db", dnd_loader=loader()) as recovered:
-        assert authority(recovered, sid) == before
-        with pytest.raises(StateMachineError) as caught:
-            recovered.resume_session(sid, package, context=context)
-        assert caught.value.code == "combat_unrestorable"
+        after = authority(recovered, sid)
+        after_combat = dict(
+            recovered._conn.execute("SELECT * FROM combats WHERE session_id=?", (sid,)).fetchone()
+        )
+        assert after_combat.pop("process_id") != previous_owner
+        assert after_combat == before_combat
+        before.pop("combats")
+        after.pop("combats")
+        assert after == before
     conn = sqlite3.connect(tmp_path / "combat.db")
     try:
         assert (

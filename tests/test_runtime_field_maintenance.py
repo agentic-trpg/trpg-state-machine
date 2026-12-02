@@ -25,6 +25,27 @@ from trpg_state_machine import (
     runtime_instances,
 )
 
+_COMBAT_PROGRESS_POINT_READS = {
+    "SELECT * FROM combat_turn_progress WHERE session_id=?": "turn_progress_reads",
+    "SELECT command_id,phase,execution_version FROM combat_turn_progress WHERE session_id=?": (
+        "turn_progress_commit_reads"
+    ),
+    "SELECT combat_id,scene_id,process_id,end_condition_id,"
+    "json_extract(state_json,'$.ended') AS ended FROM combats WHERE session_id=?": (
+        "combat_writer_reads"
+    ),
+}
+
+
+def assert_combat_admission_reads(counts, sid, commands):
+    """Bound the separately measured admission and commit checks by Session."""
+    assert counts["unscoped_combat_admission_reads"] == 0
+    assert counts["combat_admission_reads"] == 4 * commands
+    assert counts[("turn_progress_reads", (sid,))] == 2 * commands
+    assert counts[("turn_progress_commit_reads", (sid,))] == commands
+    assert counts[("combat_writer_reads", (sid,))] == commands
+    return counts["combat_admission_reads"]
+
 
 def many_contents(n):
     data = container_data()
@@ -62,6 +83,15 @@ def work(sm, monkeypatch):
                 counts[_label] += 1
                 before_rows = memory.stats["ram_rows"] if _label == "ram_queries" else 0
                 result = _original(*args, **kwargs)
+                if _label == "ram_queries" and (
+                    "FROM combat_turn_progress" in args[0] or "AS ended FROM combats" in args[0]
+                ):
+                    point = _COMBAT_PROGRESS_POINT_READS.get(" ".join(args[0].split()))
+                    if point is None:
+                        counts["unscoped_combat_admission_reads"] += 1
+                    else:
+                        counts["combat_admission_reads"] += 1
+                        counts[(point, args[1])] += 1
                 if _label == "ram_queries" and "FROM mechanical_life" in args[0]:
                     rows = memory.stats["ram_rows"] - before_rows
                     counts["life_ram_rows"] += rows
@@ -101,6 +131,10 @@ def work(sm, monkeypatch):
                     if key.startswith("instance_configs#"):
                         predicates = literal_eval(key.removeprefix("instance_configs#"))
                         counts[("instance_config_range", predicates)] += 1
+                    if key.startswith("combats#"):
+                        predicates = literal_eval(key.removeprefix("combats#"))
+                        counts["combat_range_checks"] += 1
+                        counts[("combat_range_checks", predicates)] += 1
                     table, _, projection = key.partition("@")
                     if projection and table in (
                         "character_conditions",
@@ -274,8 +308,8 @@ def test_nonmatching_mechanism_records(tmp_path, context, monkeypatch, n, family
             == counts[("scene_environments", (("scene_id", A), ("session_id", sid)))]
             == 3
         )
-        # Movement and visibility evaluate distinct predicates over one shared point read.
-        assert counts["compute:None.linked_conditions"] == 2
+        # Movement and visibility share one materialization of linked conditions.
+        assert counts["compute:None.linked_conditions"] == 1
         actor_effect_checks = counts["ongoing_effects_checks"]
         assert (
             actor_effect_checks
@@ -316,6 +350,9 @@ def test_nonmatching_mechanism_records(tmp_path, context, monkeypatch, n, family
             )
         ]
         assert 5 <= session_config_checks <= 7
+        assert_combat_admission_reads(counts, sid, 1)
+        combat_range_checks = counts["combat_range_checks"]
+        assert combat_range_checks == counts[("combat_range_checks", (("session_id", sid),))] == 1
         assert (
             counts["dependency_checks"]
             - counts["condition_checks"]
@@ -325,6 +362,7 @@ def test_nonmatching_mechanism_records(tmp_path, context, monkeypatch, n, family
             - linked_condition_checks
             - spell_source_checks
             - session_config_checks
+            - combat_range_checks
             <= 109
         )
         # Admission reads the PC once; event evidence reads the PC and one NPC.
@@ -392,7 +430,8 @@ def test_empty_bag_does_not_rediscover_scene(tmp_path, context, monkeypatch, gro
         assert counts["association_discoveries"] == counts["capability_nodes"] == 0
         assert counts["compute:mechanisms.index"] == counts["compute:lighting.sources"] == 0
         assert counts["compute:lighting.candidates"] == counts["compute:lighting.geometry"] == 0
-        assert counts["ram_queries"] <= 284 and counts["ram_rows"] <= 180
+        admission_reads = assert_combat_admission_reads(counts, sid, 4)
+        assert counts["ram_queries"] - admission_reads <= 284 and counts["ram_rows"] <= 180
         assert counts["dependency_checks"] <= 1000
 
 

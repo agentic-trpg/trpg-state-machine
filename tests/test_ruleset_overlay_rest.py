@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import pytest
+from dnd5e_engine.effect_lifecycle import effect_identity
 from dnd5e_engine.evaluation_delta import WorldRestEffectEnd
 from dnd5e_engine.evaluation_ruleset import (
     RULESET_ID,
@@ -27,6 +28,7 @@ from trpg_state_machine import (
     ShortRest,
     StateMachine,
     StateMachineError,
+    rule_execution,
 )
 
 AID = "aid"
@@ -204,9 +206,7 @@ def test_combat_and_cold_reopen_then_long_rest_expiry_and_replay(
         assert current._activity_records.last_long_rest(sid, pc) is None
 
     (other_identity,) = [
-        (effect.target_id, effect.id, effect.origin)
-        for effect in before.effect_states
-        if effect.target_id == NPC
+        effect_identity(effect) for effect in before.effect_states if effect.target_id == NPC
     ]
 
     with StateMachine(db, dnd_loader=loader) as sm:
@@ -287,9 +287,7 @@ def test_combat_and_cold_reopen_then_long_rest_expiry_and_replay(
         ]
         expiries = [event.payload for event in confirmed if event.event_type == "effect.expired"]
         assert [tuple(event["identity"]) for event in expiries] == [
-            (effect.target_id, effect.id, effect.origin)
-            for effect in before.effect_states
-            if effect.target_id == pc
+            effect_identity(effect) for effect in before.effect_states if effect.target_id == pc
         ]
         assert all(
             event["boundary_tick"] == completed and event["reason"] == "long_rest"
@@ -355,8 +353,110 @@ def test_fixed_speed_expiry_can_settle_inside_a_long_rest_with_aid(timed_spell_w
         ]
         assert [event["boundary_tick"] for event in expired] == [60, 28800]
         assert [tuple(event["identity"]) for event in expired] == [
-            (effect.target_id, effect.id, effect.origin) for effect in (speed, aid)
+            (effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
+            for effect in (speed, aid)
         ]
+
+
+@pytest.mark.parametrize("rounds", [10, 4801], ids=["both_due", "one_due_at_completion"])
+def test_long_rest_expires_only_due_instances_of_overlapping_speed_spells(
+    timed_spell_world, rounds
+):
+    overlay = project_overlay(exceptions={SPEED: FixedSpellDuration(rounds=rounds)})
+    session = overlay_world(timed_spell_world, overlay=overlay)
+    sm, sid, package, host = session
+    with sm:
+        cast(session, SPEED, 1, "cast.speed.first")
+        assert submit(session, AdvanceSessionTime(6), "between.casts").status == "committed"
+        cast(session, SPEED, 1, "cast.speed.second")
+        first, second = sm.read_noncombat_snapshot(sid, package, context=host).effect_states
+        first_id, second_id = effect_identity(first), effect_identity(second)
+        assert len(first_id) == len(second_id) == 4
+        assert first_id[:3] == second_id[:3] and first_id != second_id
+
+        rest = rest_command(sm, sid, package, host, "rest.overlapping.spells")
+        receipt = sm.submit_command(rest, package, context=host)
+        assert receipt.status == "committed", receipt
+        deadlines = [(first_id, rounds * 6), (second_id, rounds * 6 + 6)]
+        completed = 28806
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == completed
+        assert sm.read_noncombat_snapshot(sid, package, context=host).effect_states == tuple(
+            effect
+            for effect, (_, deadline) in zip((first, second), deadlines, strict=True)
+            if deadline > completed
+        )
+        expired = [
+            (tuple(event.payload["identity"]), event.payload["boundary_tick"])
+            for event in sm.read_events(sid, package, context=host)
+            if event.event_seq in receipt.event_seqs and event.event_type == "effect.expired"
+        ]
+        assert expired == [(identity, tick) for identity, tick in deadlines if tick <= completed]
+        assert sm.submit_command(rest, package, context=host) == receipt
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_identity", "wrong_tick", "duplicate"])
+def test_long_rest_rejects_incorrect_elapsed_expiry_evidence(timed_spell_world, monkeypatch, fault):
+    overlay = project_overlay(exceptions={SPEED: FixedSpellDuration(rounds=10)})
+    session = overlay_world(timed_spell_world, overlay=overlay)
+    sm, sid, package, host = session
+    with sm:
+        cast(session, SPEED, 1, "cast.speed")
+        advance = rule_execution.advance_rest
+
+        def corrupt_expiry(*args):
+            staged = advance(*args)
+            [expiry] = [event for event in staged if event.event_type == "effect.expired"]
+            payload = expiry.payload
+            if fault == "wrong_identity":
+                payload = dict(payload, identity=tuple(payload["identity"][:3]))
+            elif fault == "wrong_tick":
+                payload = dict(payload, boundary_tick=payload["boundary_tick"] + 1)
+            observed = [event for event in staged if event is not expiry]
+            if fault != "missing":
+                observed.append(replace(expiry, payload=payload))
+            if fault == "duplicate":
+                observed.append(expiry)
+            return observed
+
+        monkeypatch.setattr(rule_execution, "advance_rest", corrupt_expiry)
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        rng = sm.read_rng_context(sid, package, context=host)
+        events = sm.read_events(sid, package, context=host)
+        rest = rest_command(sm, sid, package, host, "rest.incorrect.expiry")
+        receipt = sm.submit_command(rest, package, context=host)
+        assert (receipt.status, receipt.error_code) == ("rejected", "rest_interrupted")
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == 0
+        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
+        assert sm.read_rng_context(sid, package, context=host) == rng
+        assert sm.read_events(sid, package, context=host) == events
+        assert sm._activity_records.last_long_rest(sid, rest.actor_id) is None
+        assert sm.submit_command(rest, package, context=host) == receipt
+
+
+def test_elapsed_aid_at_completion_interrupts_and_rolls_back_long_rest(timed_spell_world):
+    overlay = project_overlay(exceptions={AID: "canonical", SPEED: FixedSpellDuration(rounds=10)})
+    session = overlay_world(timed_spell_world, overlay=overlay)
+    sm, sid, package, host = session
+    with sm:
+        cast(session, AID, 2, "cast.elapsed.aid")
+        cast(session, SPEED, 1, "cast.fixed.speed")
+        before = sm.read_noncombat_snapshot(sid, package, context=host)
+        aid, speed = before.effect_states
+        assert aid.duration.seconds == 28800 and speed.duration.seconds == 60
+        events = sm.read_events(sid, package, context=host)
+        rest = rest_command(sm, sid, package, host, "rest.crosses.aid.deadline")
+        receipt = sm.submit_command(rest, package, context=host)
+        assert (receipt.status, receipt.error_code) == ("rejected", "rest_interrupted")
+        assert sm.read_time_sync(sid, package, context=host).committed_tick == 0
+        assert sm.read_noncombat_snapshot(sid, package, context=host) == before
+        assert sm.read_events(sid, package, context=host) == events
+        assert sm._activity_records.last_long_rest(sid, rest.actor_id) is None
+
+        advanced = submit(session, AdvanceSessionTime(28800), "advance.after.interruption")
+        assert advanced.status == "committed", advanced
+        after = sm.read_noncombat_snapshot(sid, package, context=host)
+        assert after.effect_states == ()
+        assert actor(after, rest.actor_id).hp_max == actor(before, rest.actor_id).hp_max - 5
 
 
 def test_original_caster_can_end_a_rest_bound_aid_source_early(timed_spell_world):

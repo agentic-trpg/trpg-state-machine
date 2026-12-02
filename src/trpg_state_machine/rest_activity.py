@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from dnd5e_engine.effect_lifecycle import effect_identity
 from dnd5e_engine.evaluation_aid import reviewed_hp_bonus
 from dnd5e_engine.evaluation_delta import HPDelta, ResourceUpdate, WorldRestEffectEnd
 from dnd5e_engine.evaluation_rest import rest_inert_elapsed_effects
@@ -124,11 +125,11 @@ def advance_rest(row, package, command_id, clock, plan):
 
 
 def prepare_rest_time_expiries(world, request, plan):
-    """Fix absolute deadlines for the evaluator's rest-neutral elapsed effects."""
+    """Fix each rest-neutral elapsed effect's identity and absolute deadline."""
     start, target, _ = plan
     expiries = {}
     for effect in rest_inert_elapsed_effects(request, world.loader):
-        identity = (effect.target_id, effect.id, effect.origin)
+        identity = effect_identity(effect)
         application = world.characters.effects.spell_application(request.session_id, identity)
         if application is None or application.effect != effect or application.expires_tick is None:
             raise StateMachineError("rest_interrupted", "Elapsed spell application changed")
@@ -138,24 +139,27 @@ def prepare_rest_time_expiries(world, request, plan):
 
 
 def rest_snapshot_after_time(snapshot, expiries, events):
-    """Project only expected owner-clock removals before rechecking the fixed rest."""
+    """Project exact removals after one owner-clock event per expected deadline."""
     if not expiries:
         return snapshot
-    settled = {
-        tuple(event.payload["identity"]): event.payload["boundary_tick"]
-        for event in events
-        if event.event_type == "effect.expired"
-        and event.mechanical_phase == "effects.after_expiry"
-        and tuple(event.payload["identity"]) in expiries
-    }
-    if settled != expiries:
+    settled = set()
+    for event in events:
+        if event.event_type != "effect.expired" or event.mechanical_phase != "effects.after_expiry":
+            continue
+        identity = tuple(event.payload["identity"])
+        if identity not in expiries:
+            continue
+        if identity in settled or event.payload["boundary_tick"] != expiries[identity]:
+            raise StateMachineError("rest_interrupted", "Unexpected elapsed spell expiry")
+        settled.add(identity)
+    if settled != expiries.keys():
         raise StateMachineError("rest_interrupted", "An expected elapsed spell did not settle")
     return snapshot.model_copy(
         update={
             "effect_states": tuple(
                 effect
                 for effect in snapshot.effect_states
-                if (effect.target_id, effect.id, effect.origin) not in expiries
+                if effect_identity(effect) not in expiries
             )
         }
     )

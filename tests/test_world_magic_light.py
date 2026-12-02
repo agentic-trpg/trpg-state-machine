@@ -1040,7 +1040,13 @@ def test_public_creature_dispel_adopts_both_overlapping_hp_applications(
         old_snapshot = sm.read_noncombat_snapshot(sid, package, context=context)
         boosted_hp, old_slot, effects = facts(old_snapshot)
         assert boosted_hp == (base_hp[0] + 10, base_hp[1] + 10)
-        assert len({effect.origin for effect in effects}) == len(cast_levels)
+        assert len(effects) == len(cast_levels)
+        identities = {
+            (effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
+            for effect in effects
+        }
+        assert all(identity[-1] is not None for identity in identities)
+        assert len({identity[-1] for identity in identities}) == len(cast_levels)
         rng = sm.read_rng_context(sid, package, context=context)
         dispel = command(
             "dispel-magic",
@@ -1078,6 +1084,12 @@ def test_public_creature_dispel_adopts_both_overlapping_hp_applications(
         hp_reads.assert_called_once_with(sid, caster)
         hp_writes.assert_called_once()
         assert hp_writes.call_args.args[:2] == (sid, caster)
+        ended = [
+            tuple(event.payload["identity"])
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs and event.event_type == "effect.spell_ended"
+        ]
+        assert len(ended) == len(cast_levels) and set(ended) == identities
         assert facts() == (base_hp, old_slot - 1, ())
         assert facts(old_snapshot) == (boosted_hp, old_slot, effects)
         assert sm.read_rng_context(sid, package, context=context) == rng

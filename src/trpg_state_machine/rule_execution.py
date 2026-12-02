@@ -3,6 +3,7 @@
 import copy
 from dataclasses import asdict, replace
 
+from dnd5e_engine.effect_lifecycle import effect_identity
 from dnd5e_engine.evaluation import (
     PendingPreAttackChoice,
     evaluate_attack_with_gate,
@@ -2439,7 +2440,7 @@ class RuleExecution:
                                 package,
                                 "effect.expired",
                                 {
-                                    "identity": (effect.target_id, effect.id, effect.origin),
+                                    "identity": effect_identity(effect),
                                     "actor_id": effect.target_id,
                                     "scene_id": rest_plan[2][0],
                                     "boundary_tick": operation.completed_at_tick,

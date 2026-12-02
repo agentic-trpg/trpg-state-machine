@@ -6,7 +6,12 @@ import pytest
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd_support import NPC
 from test_hold_effect_atomicity import _effect_counts
-from test_hold_effect_candidate import hold_cast_command, hold_world, pass_command
+from test_hold_effect_candidate import (
+    UNHELD_OPPONENT,
+    hold_cast_command,
+    hold_world,
+    pass_command,
+)
 from test_storage_conditions import _condition
 
 from trpg_state_machine import StateMachine, StateMachineError
@@ -18,7 +23,7 @@ def _held_target(snapshot):
     return next(actor for actor in snapshot.character_states if actor.entity_id == NPC)
 
 
-def _cast_then_prepare_drop(sm, sid, package, context):
+def _cast_then_prepare_drop(sm, sid, package, context, *, active_peer):
     """Establish a real Hold Person graph and prepare its caster's release."""
     cast = hold_cast_command(sm, sid, package, context)
     assert sm.submit_command(cast, package, context=context).status == "committed"
@@ -30,18 +35,27 @@ def _cast_then_prepare_drop(sm, sid, package, context):
     assert cast_state.combat_state.concentration_rounds_remaining == {cast.actor_id: 10}
     turn = pass_command(sid, cast_state, "hold.cast.pass")
     assert sm.submit_command(turn, package, context=context).status == "committed"
-    target_state = sm.read_combat_snapshot(sid, package, context=context)
-    assert (
-        target_state.combat_state.initiative_ids[target_state.combat_state.current_turn_index]
-        == NPC
-    )
-    assert target_state.combat_state.concentration_rounds_remaining == {cast.actor_id: 9}
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    combat = before.combat_state
+    assert combat.initiative_ids[combat.current_turn_index] == active_peer
+    assert combat.concentration_rounds_remaining == {cast.actor_id: 9}
     return replace(
         cast,
         command_id="hold.drop",
         payload=CombatIntentPayload(intent_type="drop_concentration"),
-        expected_world_version=target_state.world_version,
+        expected_world_version=before.world_version,
     )
+
+
+def _prepare_drop_during_unheld_opponent_turn(tmp_path, context):
+    """Use a third participant to give the caster a legal out-of-turn release."""
+    sm, sid, package, loader, db = hold_world(tmp_path, context, unheld_opponent=True)
+    command = _cast_then_prepare_drop(sm, sid, package, context, active_peer=UNHELD_OPPONENT)
+    before = sm.read_combat_snapshot(sid, package, context=context)
+    (effect,) = before.effect_states
+    assert effect.target_id == NPC
+    assert before.combat_state.last_ended_turn == (before.combat_state.round_number, NPC)
+    return sm, sid, package, loader, db, command
 
 
 def test_drop_concentration_removes_caster_effect_from_character_views(tmp_path, context):
@@ -49,7 +63,7 @@ def test_drop_concentration_removes_caster_effect_from_character_views(tmp_path,
     sm, sid, package, _, _ = hold_world(tmp_path, context, seed=5)
     viewer = GameViewContext(context.principal_id, sid, context.player_id, "player")
     with sm:
-        command = _cast_then_prepare_drop(sm, sid, package, context)
+        command = _cast_then_prepare_drop(sm, sid, package, context, active_peer=NPC)
         (effect,) = sm.read_combat_snapshot(sid, package, context=context).effect_states
         assert (effect.id, effect.name, effect.target_id) == (
             "effect:hold-person",
@@ -72,9 +86,10 @@ def test_drop_concentration_removes_caster_effect_from_character_views(tmp_path,
 @pytest.mark.parametrize("independent_source", [False, True])
 def test_drop_concentration_outside_caster_turn(tmp_path, context, independent_source):
     """Release only the caster's graph, without using any part of another actor's turn."""
-    sm, sid, package, loader, db = hold_world(tmp_path, context)
+    sm, sid, package, loader, db, command = _prepare_drop_during_unheld_opponent_turn(
+        tmp_path, context
+    )
     with sm:
-        command = _cast_then_prepare_drop(sm, sid, package, context)
         if independent_source:
             # There is no public command to apply a standalone condition in this fixture.
             with sm._store.transaction(write=True):
@@ -83,7 +98,7 @@ def test_drop_concentration_outside_caster_turn(tmp_path, context, independent_s
         rng = sm.read_rng_context(sid, package, context=context)
         tick = sm.read_time_sync(sid, package, context=context).committed_tick
         combat = before.combat_state
-        assert combat.initiative_ids[combat.current_turn_index] == NPC
+        assert combat.initiative_ids[combat.current_turn_index] == UNHELD_OPPONENT
         (effect,) = before.effect_states
         assert combat.concentration_chain[command.actor_id] == [
             (effect.target_id, effect.id, effect.origin)
@@ -143,13 +158,12 @@ def test_drop_concentration_outside_caster_turn(tmp_path, context, independent_s
 
 def test_drop_concentration_denies_other_player_and_unauthorized_npc(tmp_path, context):
     """A release obeys the session owner, NPC control and optimistic version checks."""
-    sm, sid, package, _, _ = hold_world(tmp_path, context)
+    sm, sid, package, _, _, command = _prepare_drop_during_unheld_opponent_turn(tmp_path, context)
     with sm:
-        command = _cast_then_prepare_drop(sm, sid, package, context)
         before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
         wrong_player = replace(context, principal_id="authenticated:bob", player_id="player.bob")
-        npc_command = replace(command, actor_id=NPC, command_id="hold.drop.npc")
+        npc_command = replace(command, actor_id=UNHELD_OPPONENT, command_id="hold.drop.npc")
         for attempt, caller in (
             (command, wrong_player),
             (npc_command, replace(context, controlled_npc_ids=())),
@@ -170,9 +184,10 @@ def test_drop_concentration_denies_other_player_and_unauthorized_npc(tmp_path, c
 
 def test_drop_concentration_late_receipt_failure_rolls_back(tmp_path, context):
     """A final receipt failure restores the released graph and permits a retry."""
-    sm, sid, package, loader, db = hold_world(tmp_path, context)
+    sm, sid, package, loader, db, command = _prepare_drop_during_unheld_opponent_turn(
+        tmp_path, context
+    )
     with sm:
-        command = _cast_then_prepare_drop(sm, sid, package, context)
         before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
         events = sm.read_events(sid, package, context=context)

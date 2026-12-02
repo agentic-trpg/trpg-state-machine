@@ -41,9 +41,9 @@ def work(monkeypatch):
             counts["models"] += 1
         return validate(cls, *args, **kwargs)
 
-    def digest(loader):
+    def digest(loader, overlay=None, healing_execution=None):
         counts["digests"] += 1
-        return compute(loader)
+        return compute(loader, overlay, healing_execution)
 
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setattr(BaseModel, "model_validate", classmethod(model_validate))

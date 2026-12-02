@@ -271,6 +271,7 @@ def test_concurrent_same_command_commits_once(tmp_path, package_data, context, s
 
     def worker(index):
         with StateMachine(tmp_path / "dnd.db", dnd_loader=assets) as instance:
+            instance.resume_session(sid, package, context=context)
             original = instance._rules._evaluate_dnd
 
             async def evaluated(request):
@@ -298,28 +299,66 @@ def test_concurrent_same_command_commits_once(tmp_path, package_data, context, s
 
 
 def test_real_binding_configuration_failure_can_retry(tmp_path, package_data, context):
+    from dnd5e_engine.evaluation_ruleset import freeze_ruleset, ruleset_binding
     from dnd5e_srd_data import MemoryAssetLoader
 
     sm, sid, package, assets = setup(tmp_path, package_data, context)
+    weapon = assets.get_weapon(WEAPON)
+    wrong = freeze_ruleset(
+        MemoryAssetLoader(
+            items=[weapon.model_copy(update={"description": weapon.description + " Edited."})],
+            monsters=[assets.get_monster("bandit")],
+        )
+    )
+    original_binding = ruleset_binding(assets)
+    assert wrong.binding.ruleset_id == original_binding.ruleset_id
+    assert wrong.binding.evaluator_version == original_binding.evaluator_version
+    assert wrong.binding.data_revision != original_binding.data_revision
+
+    db = tmp_path / "dnd.db"
     with sm:
         command = attack(sm, sid, package, context)
-        before = authority(sm, sid)
-        sm._rules.loader = MemoryAssetLoader()
+        before_rng = sm.read_rng_context(sid, package, context=context)
+        before_snapshot = sm.read_combat_snapshot(sid, package, context=context)
+        before = tuple(sm._conn.iterdump())
+
+    with StateMachine(db, dnd_loader=wrong) as mismatched:
         with pytest.raises(StateMachineError) as caught:
-            sm.submit_command(command, package, context=context)
+            mismatched.submit_command(command, package, context=context)
         assert caught.value.code == "ruleset_binding_mismatch"
-        assert authority(sm, sid) == before
-        sm._rules.loader = assets
-        assert sm.submit_command(command, package, context=context).status == "committed"
+        assert tuple(mismatched._conn.iterdump()) == before
+        assert (
+            mismatched.get_command_receipt(sid, command.command_id, package, context=context)
+            is None
+        )
+
+    with StateMachine(db, dnd_loader=assets) as corrected:
+        corrected.resume_session(sid, package, context=context)
+        assert corrected.read_combat_snapshot(sid, package, context=context) == before_snapshot
+        assert corrected.read_rng_context(sid, package, context=context) == before_rng
+        receipt = corrected.submit_command(command, package, context=context)
+        assert receipt.status == "committed"
+        assert (
+            corrected.read_rng_context(sid, package, context=context).version
+            == before_rng.version + 1
+        )
+        assert (
+            corrected.get_command_receipt(sid, command.command_id, package, context=context)
+            == receipt
+        )
+        committed = tuple(corrected._conn.iterdump())
+        assert corrected.submit_command(command, package, context=context) == receipt
+        assert tuple(corrected._conn.iterdump()) == committed
 
 
 def test_lethal_attack_commits_complete_death_state(tmp_path, package_data, context):
     def change(data):
         data["snapshot"]["character_states"][1].update(hp_current=1, hp_max=1)
 
-    sm, sid, package, _ = setup(tmp_path, package_data, context, change)
+    sm, sid, package, assets = setup(tmp_path, package_data, context, change)
     with sm:
-        receipt = sm.submit_command(attack(sm, sid, package, context), package, context=context)
+        command = attack(sm, sid, package, context)
+        receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed"
         snapshot = sm.read_combat_snapshot(sid, package, context=context)
         assert snapshot.character_states[1].hp_current == 0
@@ -328,10 +367,22 @@ def test_lethal_attack_commits_complete_death_state(tmp_path, package_data, cont
         # The current Engine commits both the death ledger and the alive flag.
         # SM must apply its actual Delta rather than invent another death formula.
         assert not snapshot.character_states[1].is_alive
-        assert not snapshot.combat_state.ended
-        with pytest.raises(StateMachineError) as caught:
-            sm.save_session(sid, package, context=context)
-        assert caught.value.code == "combat_unrestorable"
+        assert snapshot.combat_state.ended
+        closure = [
+            event.payload["engine_event"]
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs
+            and event.event_type == "combat.engine_event"
+            and event.payload["engine_event"]["type"] == "combat_ended"
+        ]
+        assert closure == [{"type": "combat_ended", "reason": "victory"}]
+        saved = sm.save_session(sid, package, context=context)
+        assert saved.phase == "exploration"
+
+    with StateMachine(tmp_path / "dnd.db", dnd_loader=assets) as reopened:
+        assert reopened.resume_session(sid, package, context=context) == saved
+        assert reopened.read_combat_snapshot(sid, package, context=context) == snapshot
+        assert reopened.submit_command(command, package, context=context) == receipt
 
 
 def test_actor_spoofing_and_request_fingerprint_conflict(tmp_path, package_data, context):

@@ -1,9 +1,11 @@
 """Public Pass adoption of canonical Hold and independent Poison effects."""
 
+from dataclasses import replace
+
 import pytest
-from dnd5e_engine import evaluation_effect_turn
+from dnd5e_engine import evaluation_actual_phase, evaluation_turn
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
-from dnd5e_engine.effect_lifecycle import OngoingEffectLifecycle
+from dnd5e_engine.effect_lifecycle import OngoingEffectLifecycle, effect_identity
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_state import LifecycleRecord
 from dnd5e_engine.hold_person_rules import hold_person_effect
@@ -17,7 +19,17 @@ from test_hold_multiple_targets import _engine_events
 from trpg_state_machine import StateMachine, StateMachineError
 
 
-def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17, later_poisons=()):
+def _seed_pair(
+    sm,
+    sid,
+    package,
+    context,
+    *,
+    poison_first,
+    poison_dc=17,
+    later_poisons=(),
+    exact_poison_ids=(),
+):
     """Seed canonical typed effects through the persistent Effects owner."""
     canonical = BundledAssetLoader()
     initial = sm.read_combat_snapshot(sid, package, context=context)
@@ -55,6 +67,11 @@ def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17, later_p
         )
         for source, dc in ((caster, poison_dc), *later_poisons)
     ]
+    if exact_poison_ids:
+        poisons = [
+            poison.model_copy(update={"effect_instance_id": instance})
+            for poison, instance in zip(poisons, exact_poison_ids, strict=True)
+        ]
     with sm._transaction(write=True):
         sm._characters.effects.create_concentration(
             sid,
@@ -74,7 +91,7 @@ def _seed_pair(sm, sid, package, context, *, poison_first, poison_dc=17, later_p
             ),
         )
         for index, poison in enumerate(poisons):
-            identity = (poison.target_id, poison.id, poison.origin)
+            identity = effect_identity(poison)
             clock = OngoingEffectLifecycle.from_application(
                 identity,
                 poison.lifecycle,
@@ -117,15 +134,23 @@ def test_public_pass_resolves_both_effects_in_owner_order(
         old_rng = sm.read_rng_context(sid, package, context=context)
         command = pass_command(sid, before, f"pair.pass.{seed}.{poison_dc}.{poison_first}")
         seen_saves = []
-        resolve_save = evaluation_effect_turn.resolve_snapshot_save
+        resolve_save = evaluation_actual_phase.resolve_snapshot_save
 
-        def observe_save(actor, payload, rng):
+        def observe_save(actor, payload, rng, **kwargs):
             """Observe the candidate actor without replacing the real save calculation."""
             seen_saves.append((payload.ability, {c.condition for c in actor.conditions}))
-            return resolve_save(actor, payload, rng)
+            return resolve_save(actor, payload, rng, **kwargs)
 
         if seed == 5 and poison_dc == 1 and not poison_first:
-            monkeypatch.setattr(evaluation_effect_turn, "resolve_snapshot_save", observe_save)
+            monkeypatch.setattr(evaluation_actual_phase, "resolve_snapshot_save", observe_save)
+        exact_ids = [
+            row[0]
+            for row in sm._conn.execute(
+                "SELECT effect_instance_id FROM ongoing_effects "
+                "WHERE session_id=? AND target_id=? ORDER BY ordinal",
+                (sid, NPC),
+            )
+        ]
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
         events = _engine_events(sm, sid, package, context, receipt)
@@ -133,10 +158,28 @@ def test_public_pass_resolves_both_effects_in_owner_order(
         assert [event["ability"] for event in saves] == (
             ["con", "wis"] if poison_first else ["wis", "con"]
         )
-        if seen_saves:
+        assert [event["effect_instance_id"] for event in saves] == exact_ids
+        assert [
+            roll["effect_instance_id"]
+            for roll in sm.get_command_rolls(sid, command.command_id, package, context=context)[
+                "rolls"
+            ]
+            if roll["type"] == "save_rolled"
+        ] == exact_ids
+        if seed == 5 and poison_dc == 1 and not poison_first:
             assert seen_saves == [
                 ("wis", {"paralyzed", "poisoned"}),
                 ("con", {"poisoned"}),
+            ]
+            assert [
+                (event["type"], event.get("ability", event.get("effect_id")))
+                for event in events
+                if event["type"] in ("save_rolled", "effect_expired")
+            ] == [
+                ("save_rolled", "wis"),
+                ("effect_expired", "effect:paralyzed"),
+                ("save_rolled", "con"),
+                ("effect_expired", poison.id),
             ]
         after = sm.read_combat_snapshot(sid, package, context=context)
         retained = {
@@ -158,9 +201,25 @@ def test_public_pass_resolves_both_effects_in_owner_order(
             identity[1] for identity in after.combat_state.concentration_chain.get(caster, [])
         ] == (["effect:paralyzed"] if "effect:paralyzed" in retained else [])
         assert _effect_counts(sm, sid) == (int("effect:paralyzed" in retained), len(retained))
-        assert after.world_version == before.world_version + 1
+        assert after.world_version == before.world_version + 3 == receipt.world_version
+        assert after.combat_state.round_number == before.combat_state.round_number + 1
+        assert after.combat_state.turn_serial == before.combat_state.turn_serial + 1
+        assert [
+            (event.world_version, event.payload["engine_event"]["type"])
+            for event in sm.read_events(sid, package, context=context)
+            if event.event_seq in receipt.event_seqs
+            and event.payload.get("engine_event", {}).get("type")
+            in {"save_rolled", "turn_ended", "round_ended", "round_started", "turn_started"}
+        ] == [
+            (before.world_version + 1, "save_rolled"),
+            (before.world_version + 1, "save_rolled"),
+            (before.world_version + 1, "turn_ended"),
+            (before.world_version + 1, "round_ended"),
+            (before.world_version + 2, "round_started"),
+            (before.world_version + 3, "turn_started"),
+        ]
         final_rng = sm.read_rng_context(sid, package, context=context)
-        assert final_rng != old_rng
+        assert final_rng.version == old_rng.version + 1 and final_rng.state != old_rng.state
         assert sm.submit_command(command, package, context=context) == receipt
         assert sm.read_combat_snapshot(sid, package, context=context) == after
     with StateMachine(db, dnd_loader=loader) as reopened:
@@ -213,46 +272,154 @@ def test_public_pass_keeps_the_last_poison_source_after_three_eligible_effects(t
         assert sm.submit_command(command, package, context=context) == receipt
 
 
+def committed_saves_before_start_failure(
+    sm, sid, package, context, command, before, old_rng, old_events
+):
+    """Verify this command's End and round time survived its failed Start and receipt."""
+    saved = sm.read_combat_snapshot(sid, package, context=context)
+    assert saved.world_version == before.world_version + 2
+    assert saved.combat_state.round_number == before.combat_state.round_number + 1
+    assert saved.combat_state.turn_serial == before.combat_state.turn_serial + 1
+    assert saved.resource_state == before.resource_state
+    assert [a.hp_current for a in saved.character_states] == [
+        a.hp_current for a in before.character_states
+    ]
+    progress = sm._combat_records.turn_progress(sid)
+    assert (progress["command_id"], progress["phase"], progress["execution_version"]) == (
+        command.command_id,
+        "turn_start",
+        saved.world_version,
+    )
+    all_events = sm.read_events(sid, package, context=context)
+    assert all_events[: len(old_events)] == old_events
+    committed = all_events[len(old_events) :]
+    assert all(e.source_command_id == command.command_id for e in committed)
+    assert not any(
+        e.payload.get("engine_event", {}).get("type") == "turn_started" for e in committed
+    )
+    (time_advance,) = [e for e in committed if e.event_type == "game.time_advanced"]
+    assert time_advance.payload["game_tick"] - time_advance.payload["previous_tick"] == 6
+    assert time_advance.world_version == saved.world_version
+    rng = sm.read_rng_context(sid, package, context=context)
+    assert rng.version == old_rng.version + 1 and rng.state != old_rng.state
+    assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+    saves = [
+        e.payload["engine_event"]
+        for e in committed
+        if e.payload.get("engine_event", {}).get("type") == "save_rolled"
+    ]
+    return saved, rng, tuple(e.event_seq for e in committed), saves
+
+
 def test_pair_pass_late_receipt_failure_rolls_back_and_retries(tmp_path, context):
-    """A receipt write fault restores both owners, clock facts, RNG and evidence."""
+    """A failed final Start retains both committed saves, expiries, and Round time."""
     sm, sid, package, loader, db = hold_world(tmp_path, context, seed=5, poison_assets=True)
     with sm:
         _seed_pair(sm, sid, package, context, poison_first=False, poison_dc=1)
         before = sm.read_combat_snapshot(sid, package, context=context)
         old_rng = sm.read_rng_context(sid, package, context=context)
         old_events = sm.read_events(sid, package, context=context)
-        old_store = stored_state(db)
         command = pass_command(sid, before, "pair.pass.rollback")
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_pair_receipt BEFORE INSERT ON command_receipts "
             "WHEN NEW.command_id='pair.pass.rollback' "
             "BEGIN SELECT RAISE(ABORT,'injected pair receipt failure'); END"
         )
-        with pytest.raises(StateMachineError):
+        with pytest.raises(StateMachineError) as failure:
             sm.submit_command(command, package, context=context)
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == old_rng
-        assert sm.read_events(sid, package, context=context) == old_events
-        assert stored_state(db) == old_store
-        assert _effect_counts(sm, sid) == (1, 2)
-        assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+        assert failure.value.code == "storage_error"
+        assert "injected pair receipt failure" in str(failure.value.__cause__)
+        saved, saved_rng, event_seqs, saves = committed_saves_before_start_failure(
+            sm, sid, package, context, command, before, old_rng, old_events
+        )
+        assert [(e["ability"], e["succeeded"]) for e in saves] == [("wis", True), ("con", True)]
+        assert not saved.effect_states and not saved.combat_state.effect_lifecycles
+        assert _effect_counts(sm, sid) == (0, 0)
         sm._conn.execute("DROP TRIGGER fail_pair_receipt")
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
+        assert receipt.world_version == saved.world_version + 1
+        assert receipt.event_seqs[: len(event_seqs)] == event_seqs
+        assert [
+            e
+            for e in _engine_events(sm, sid, package, context, receipt)
+            if e["type"] == "save_rolled"
+        ] == saves
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert not after.effect_states
         assert _effect_counts(sm, sid) == (0, 0)
         final_rng = sm.read_rng_context(sid, package, context=context)
+        assert final_rng == saved_rng
+        assert sm._combat_records.turn_progress(sid) is None
     with StateMachine(db, dnd_loader=loader) as reopened:
         assert reopened.read_combat_snapshot(sid, package, context=context) == after
         assert reopened.read_rng_context(sid, package, context=context) == final_rng
         assert reopened.submit_command(command, package, context=context) == receipt
 
 
-@pytest.mark.parametrize("tamper", ["order", "before_turn_end"])
-def test_pair_pass_rejects_reordered_save_evidence(tmp_path, context, monkeypatch, tamper):
-    """Forged order or phase cannot adopt the real lifecycle delta."""
-    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
+def test_pair_pass_rejects_a_saved_repeat_in_the_next_actual_start(tmp_path, context, monkeypatch):
+    """Reject foreign phase evidence while retaining the adopted End and Round time."""
+    sm, sid, package, _, _ = hold_world(tmp_path, context, seed=5, poison_assets=True)
+    with sm:
+        _seed_pair(sm, sid, package, context, poison_first=False, poison_dc=1)
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        rng = sm.read_rng_context(sid, package, context=context)
+        events = sm.read_events(sid, package, context=context)
+        command = pass_command(sid, before, "pair.pass.forged.start")
+        evaluate = evaluation_turn.evaluate_turn_phase
+        save = None
+
+        def reuse_prior_save(snapshot, **kwargs):
+            """Present the preceding phase's exact instance as new evidence."""
+            nonlocal save
+            result = evaluate(snapshot, **kwargs)
+            proposed = result.evaluation["proposed_events"]
+            if kwargs["phase"] == "turn_end":
+                save = next(event for event in proposed if event.type == "save_rolled")
+                return result
+            assert save is not None
+            return replace(
+                result,
+                evaluation={
+                    **result.evaluation,
+                    "proposed_events": (*proposed, save),
+                },
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", reuse_prior_save)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
+        assert error.value.code == "invalid_rule_result"
+        saved, saved_rng, event_seqs, saves = committed_saves_before_start_failure(
+            sm, sid, package, context, command, before, rng, events
+        )
+        assert len(saves) == 2
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.world_version == saved.world_version + 1
+        assert receipt.event_seqs[: len(event_seqs)] == event_seqs
+        assert sm.read_rng_context(sid, package, context=context) == saved_rng
+        assert sm.submit_command(command, package, context=context) == receipt
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "order",
+        "before_turn_end",
+        "attribution",
+        "faces",
+        "duplicate",
+        "missing",
+        "unknown",
+        "reordered_expiry",
+    ],
+)
+def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, tamper):
+    """Forged phase evidence cannot adopt the genuine lifecycle delta or RNG."""
+    sm, sid, package, _, db = hold_world(
+        tmp_path, context, seed=5 if tamper == "reordered_expiry" else 0, poison_assets=True
+    )
     with sm:
         _seed_pair(sm, sid, package, context, poison_first=False)
         before = sm.read_combat_snapshot(sid, package, context=context)
@@ -260,44 +427,141 @@ def test_pair_pass_rejects_reordered_save_evidence(tmp_path, context, monkeypatc
         events = sm.read_events(sid, package, context=context)
         persisted = stored_state(db)
         command = pass_command(sid, before, "pair.pass.reordered")
-        evaluate = sm._rules._evaluate_dnd
+        evaluate = evaluation_turn.evaluate_turn_phase
 
-        async def reorder(request):
-            """Keep real RE calculation but forge only the proposed save order."""
-            result = await evaluate(request)
-            assert result.status == "accepted"
-            proposed = list(result.proposed_events)
+        def reorder(snapshot, **kwargs):
+            """Keep the real TurnEnd calculation and forge only its save evidence."""
+            result = evaluate(snapshot, **kwargs)
+            if kwargs["phase"] != "turn_end" or kwargs["actor_id"] != NPC:
+                return result
+            evaluation = result.evaluation
+            assert evaluation["status"] == "accepted"
+            proposed = list(evaluation["proposed_events"])
             positions = [i for i, event in enumerate(proposed) if event.type == "save_rolled"]
-            assert len(positions) == 2
+            left, right = positions
+            assert [proposed[i].ability for i in positions] == ["wis", "con"]
+            assert proposed[0].type == "turn_phase" and proposed[0].phase == "turn_end"
+            first, second = proposed[left], proposed[right]
             if tamper == "order":
-                proposed[positions[0]], proposed[positions[1]] = (
-                    proposed[positions[1]],
-                    proposed[positions[0]],
+                proposed[left], proposed[right] = second, first
+            elif tamper == "before_turn_end":
+                proposed.insert(0, proposed.pop(left))
+            elif tamper == "attribution":
+                proposed[left] = first.model_copy(
+                    update={"ability": second.ability, "dc": second.dc}
                 )
-            else:
-                first_save = proposed.pop(positions[0])
-                end_phase = next(
+                proposed[right] = second.model_copy(
+                    update={"ability": first.ability, "dc": first.dc}
+                )
+            elif tamper == "faces":
+                assert first.roll_detail.d20.faces != second.roll_detail.d20.faces
+                for index, event, peer in ((left, first, second), (right, second, first)):
+                    proposed[index] = event.model_copy(
+                        update={
+                            "roll_detail": event.roll_detail.model_copy(
+                                update={"d20": peer.roll_detail.d20}
+                            ),
+                            "natural": peer.natural,
+                            "roll_total": event.roll_total - event.natural + peer.natural,
+                        }
+                    )
+            elif tamper == "duplicate":
+                proposed[right] = second.model_copy(
+                    update={"effect_instance_id": first.effect_instance_id}
+                )
+            elif tamper == "missing":
+                proposed.pop(left)
+            elif tamper == "reordered_expiry":
+                assert first.succeeded
+                expiry_position = next(
                     i
                     for i, event in enumerate(proposed)
-                    if event.type == "turn_phase" and event.phase == "turn_end"
+                    if event.type == "effect_expired" and event.effect_id == "effect:paralyzed"
                 )
-                proposed.insert(end_phase, first_save)
-            return result.model_copy(update={"proposed_events": tuple(proposed)})
+                assert expiry_position > left
+                expiry = proposed.pop(expiry_position)
+                proposed[left] = expiry.model_copy(update={"reason": "concentration_drop"})
+            else:
+                proposed[left] = first.model_copy(update={"effect_instance_id": "unknown:effect"})
+            return replace(result, evaluation={**evaluation, "proposed_events": tuple(proposed)})
 
-        monkeypatch.setattr(sm._rules, "_evaluate_dnd", reorder)
-        with pytest.raises(StateMachineError) as error:
-            sm.submit_command(command, package, context=context)
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", reorder)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
         assert sm.read_combat_snapshot(sid, package, context=context) == before
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.read_events(sid, package, context=context) == events
         assert stored_state(db) == persisted
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
+        assert [
+            event["ability"]
+            for event in _engine_events(sm, sid, package, context, receipt)
+            if event["type"] == "save_rolled"
+        ] == ["wis", "con"]
+        assert sm.submit_command(command, package, context=context) == receipt
+
+
+def test_pass_distinguishes_same_source_and_dc_repeats_by_persisted_identity(
+    tmp_path, context, monkeypatch
+):
+    """Two independently persisted instances cannot exchange their identical save labels."""
+    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
+    with sm:
+        caster = sm.read_session(sid, package, context=context).pc_actor_id
+        exact_ids = ("exact:poison:first", "exact:poison:second")
+        _, before, _ = _seed_pair(
+            sm,
+            sid,
+            package,
+            context,
+            poison_first=False,
+            later_poisons=((caster, 17),),
+            exact_poison_ids=exact_ids,
+        )
+        rng = sm.read_rng_context(sid, package, context=context)
+        persisted = stored_state(db)
+        command = pass_command(sid, before, "pair.pass.same.dc")
+        evaluate = evaluation_turn.evaluate_turn_phase
+
+        def swap_ids(snapshot, **kwargs):
+            """Keep the matching ability, DC and actual rolls in their original positions."""
+            result = evaluate(snapshot, **kwargs)
+            events = list(result.evaluation["proposed_events"])
+            a, b = [
+                i
+                for i, event in enumerate(events)
+                if event.type == "save_rolled" and event.ability == "con"
+            ]
+            assert events[a].dc == events[b].dc == 17
+            for index, peer in ((a, exact_ids[1]), (b, exact_ids[0])):
+                events[index] = events[index].model_copy(update={"effect_instance_id": peer})
+            return replace(
+                result, evaluation={**result.evaluation, "proposed_events": tuple(events)}
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", swap_ids)
+            with pytest.raises(StateMachineError) as error:
+                sm.submit_command(command, package, context=context)
+        assert error.value.code == "invalid_rule_result"
+        assert stored_state(db) == persisted
+        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        receipt = sm.submit_command(command, package, context=context)
+        assert [
+            event["effect_instance_id"]
+            for event in _engine_events(sm, sid, package, context, receipt)
+            if event["type"] == "save_rolled" and event["ability"] == "con"
+        ] == list(exact_ids)
 
 
 def test_poison_peer_can_continue_after_hold_expires(tmp_path, context):
     """The surviving Poison graph remains playable on the next public Pass."""
-    sm, sid, package, _, db = hold_world(tmp_path, context, seed=5, poison_assets=True)
+    sm, sid, package, _, _ = hold_world(tmp_path, context, seed=5, poison_assets=True)
     with sm:
         _seed_pair(sm, sid, package, context, poison_first=False, poison_dc=17)
         paired = sm.read_combat_snapshot(sid, package, context=context)
@@ -317,29 +581,36 @@ def test_poison_peer_can_continue_after_hold_expires(tmp_path, context):
         due = sm.read_combat_snapshot(sid, package, context=context)
         old_rng = sm.read_rng_context(sid, package, context=context)
         old_events = sm.read_events(sid, package, context=context)
-        persisted = stored_state(db)
         repeat_command = pass_command(sid, due, "poison.target.repeat")
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_poison_receipt BEFORE INSERT ON command_receipts "
             "WHEN NEW.command_id='poison.target.repeat' "
             "BEGIN SELECT RAISE(ABORT,'injected poison receipt failure'); END"
         )
-        with pytest.raises(StateMachineError):
+        with pytest.raises(StateMachineError) as failure:
             sm.submit_command(repeat_command, package, context=context)
-        assert sm.read_combat_snapshot(sid, package, context=context) == due
-        assert sm.read_rng_context(sid, package, context=context) == old_rng
-        assert sm.read_events(sid, package, context=context) == old_events
-        assert stored_state(db) == persisted
-        assert _effect_counts(sm, sid) == (0, 1)
+        assert failure.value.code == "storage_error"
+        assert "injected poison receipt failure" in str(failure.value.__cause__)
+        saved, saved_rng, event_seqs, saved_saves = committed_saves_before_start_failure(
+            sm, sid, package, context, repeat_command, due, old_rng, old_events
+        )
+        (save,) = saved_saves
+        assert save["ability"] == "con"
+        assert bool(saved.effect_states) != save["succeeded"]
+        assert _effect_counts(sm, sid) == (0, int(not save["succeeded"]))
         sm._conn.execute("DROP TRIGGER fail_poison_receipt")
         third = sm.submit_command(repeat_command, package, context=context)
         assert third.status == "committed", third
+        assert third.world_version == saved.world_version + 1
+        assert third.event_seqs[: len(event_seqs)] == event_seqs
+        assert sm.read_rng_context(sid, package, context=context) == saved_rng
+        assert sm.submit_command(repeat_command, package, context=context) == third
         saves = [
             event
             for event in _engine_events(sm, sid, package, context, third)
             if event["type"] == "save_rolled"
         ]
-        assert len(saves) == 1 and saves[0]["ability"] == "con"
+        assert saves == saved_saves
         after = sm.read_combat_snapshot(sid, package, context=context)
         assert bool(after.effect_states) != saves[0]["succeeded"]
         assert bool(after.combat_state.effect_lifecycles) != saves[0]["succeeded"]

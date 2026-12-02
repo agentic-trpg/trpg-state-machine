@@ -1216,6 +1216,7 @@ class CommandRuntime:
         receipt status and rolls, including initiative, attacks and death saves, in committed
         event order. Initiative ties use their own evidence records.
         Advantage and disadvantage sources are projected independently when present.
+        Repeated Turn saves include the exact triggering effect instance.
         A roll_detail of None
         means that the stored event lacks detailed dice evidence, whether from an
         older event or a path without that evidence. Rest hit-die values are
@@ -1415,6 +1416,13 @@ class CommandRuntime:
                             )
                             if field in engine
                         },
+                        **(
+                            {"effect_instance_id": engine["effect_instance_id"]}
+                            if event.event_type == "combat.engine_event"
+                            and engine["type"] == "save_rolled"
+                            and "effect_instance_id" in engine
+                            else {}
+                        ),
                         **(
                             {
                                 field: event.payload[field]

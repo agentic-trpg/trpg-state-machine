@@ -14,7 +14,7 @@ from dnd_support import package_data as dnd_package_data
 from test_dnd_npc_availability import npc_command
 from test_dnd_runtime import attack
 
-from trpg_state_machine import StateMachine, StateMachineError
+from trpg_state_machine import StateMachine, StateMachineError, combat_turn_flow
 from trpg_state_machine.package import _validate
 
 OTHER = "npc.attendant"
@@ -107,34 +107,72 @@ def encounter(tmp_path, base, context, case="pc_lethal", *, history=True):
 
 @pytest.mark.parametrize("case", ["pc_damage", "pc_lethal", "npc_zero", "npc_lethal"])
 @pytest.mark.parametrize("history", [False, True])
-def test_real_ledger_updates_preserve_prior_history(tmp_path, package_data, context, case, history):
+def test_real_ledger_updates_preserve_prior_history(
+    tmp_path, package_data, context, case, history, monkeypatch
+):
     sm, sid, package, assets, command = encounter(
         tmp_path, package_data, context, case, history=history
     )
     results = []
+    pre_turn_end = []
     real = sm._rules._evaluate_dnd
+    evaluate_phase = combat_turn_flow._phase
 
     async def capture(request):
         result = await real(request)
         results.append(result)
         return result
 
+    def capture_phase(snapshot, actor_id, phase, *args, **kwargs):
+        assert phase == "turn_end"
+        pre_turn_end.append(sm.read_combat_snapshot(sid, package, context=context))
+        return evaluate_phase(snapshot, actor_id, phase, *args, **kwargs)
+
     with sm:
         sm._rules._evaluate_dnd = capture
+        monkeypatch.setattr(combat_turn_flow, "_phase", capture_phase)
         before = sm.read_combat_snapshot(sid, package, context=context)
+        clock = sm.world_time.read(sid, package, context=context).game_tick
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed" and results[0].status == "accepted"
         after = sm.read_combat_snapshot(sid, package, context=context)
         result = results[0]
+        terminal = case == "npc_lethal"
+        if terminal:
+            (action_applied,) = pre_turn_end
+            assert not action_applied.combat_state.ended
+            assert after.combat_state.last_ended_turn == (
+                before.combat_state.round_number,
+                command.actor_id,
+            )
+            assert after.world_version > action_applied.world_version
+            assert sm.read_session(sid, package, context=context).phase == "exploration"
+            (ended,) = [
+                event.payload["engine_event"]
+                for event in sm.read_events(sid, package, context=context)
+                if event.event_seq in receipt.event_seqs
+                and event.event_type == "combat.engine_event"
+                and event.payload["engine_event"]["type"] == "combat_ended"
+            ]
+            assert ended["reason"] == "defeat_tpk"
+        else:
+            assert not pre_turn_end
+            action_applied = after
+        assert after.combat_state.ended is terminal
+        assert sm.world_time.read(sid, package, context=context).game_tick == (
+            clock + (6 if terminal else 0)
+        )
         assert (
-            attack_delta(before, after.model_copy(update={"world_version": before.world_version}))
+            attack_delta(
+                before, action_applied.model_copy(update={"world_version": before.world_version})
+            )
             == result.state_delta
         )
         assert (
             sm.read_rng_context(sid, package, context=context).state
             == result.rng_transition.next_state
         )
-        assert after.world_version == before.world_version + 1
+        assert action_applied.world_version == before.world_version + 1
         assert (
             after.combat_state.damage_instance_sequence
             > before.combat_state.damage_instance_sequence
@@ -171,6 +209,7 @@ def test_real_ledger_updates_preserve_prior_history(tmp_path, package_data, cont
         saved = stored_state(tmp_path / "ledger.db")
         assert sm.submit_command(command, package, context=context) == receipt
         assert stored_state(tmp_path / "ledger.db") == saved and len(results) == 1
+        assert len(pre_turn_end) == int(terminal)
     with StateMachine(tmp_path / "ledger.db", dnd_loader=assets) as reopened:
         assert reopened.read_combat_snapshot(sid, package, context=context) == after
         assert reopened.submit_command(command, package, context=context) == receipt

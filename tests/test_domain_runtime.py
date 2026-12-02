@@ -25,21 +25,38 @@ def components(path, loader=None):
     from trpg_state_machine.event_persistence import EventPersistence
     from trpg_state_machine.npc_bootstrap import NPCBootstrap
     from trpg_state_machine.package_effects import PackageEffects
+    from trpg_state_machine.rule_sight import compute_creature_sight
     from trpg_state_machine.rules_adapter import RulesAdapter
     from trpg_state_machine.session_access import SessionAccess
+    from trpg_state_machine.session_runtime import SessionRuntime
     from trpg_state_machine.spatial import WorldHandler
+
+    def directed_sight(sid, observer_id, source_ids, package):
+        return compute_creature_sight(world, sid, observer_id, source_ids, package)
 
     loader = get_default_ruleset() if loader is None else freeze_ruleset(loader)
     store = SqliteStore(path)
-    sessions = SessionAccess(store)
     facts, records = WorldFacts(store), CombatRecords(store)
+    sessions = SessionAccess(store, facts, records, directed_sight)
     characters = CharacterFacts(store, facts, loader)
     capture, persistence = EventCapture(store, characters, facts), EventPersistence(store)
+    runtime = SessionRuntime(store, sessions, persistence)
+    activities = ActivityRecords(store)
     world = WorldHandler(
-        store, sessions, characters, facts, records, capture, NPCBootstrap(store), loader=loader
+        store,
+        sessions,
+        characters,
+        facts,
+        records,
+        capture,
+        NPCBootstrap(store),
+        activities,
+        loader=loader,
+        runtime=runtime,
     )
     effects = PackageEffects(store, world, capture)
     rules = RulesAdapter(store, loader, characters, facts, records, world)
+    world.objects.openable.rules = rules
     combat = CombatHandler(
         store,
         sessions,
@@ -51,8 +68,9 @@ def components(path, loader=None):
         capture,
         effects,
         persistence,
-        ActivityRecords(store),
+        activities,
     )
+    rules.records_end_conditions = combat.end_conditions
     return SimpleNamespace(**locals())
 
 

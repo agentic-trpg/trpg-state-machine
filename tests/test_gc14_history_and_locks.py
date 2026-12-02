@@ -9,7 +9,7 @@ from lock_support import CRED, DOOR, NPC, lock_data
 from lock_support import setup as lock_setup
 from perception_support import synthetic_notice
 from spatial_support import A, B, create, submit
-from test_combat_closure import close_command, pc_attack
+from test_combat_closure import pc_attack
 from test_gc14_review_fixes import (
     MOVER,
     events_for,
@@ -183,10 +183,7 @@ def test_mechanical_departure_survives_real_death_closure_and_history_projection
             sm.submit_command(pc_attack(sm, sid, p, context), p, context=context).status
             == "committed"
         )
-        assert (
-            sm.submit_command(close_command(sm, sid, p, context), p, context=context).status
-            == "committed"
-        )
+        assert sm.read_session(sid, p, context=context).phase == "exploration"
         assert not next(
             a
             for a in sm.read_combat_snapshot(sid, p, context=context).character_states

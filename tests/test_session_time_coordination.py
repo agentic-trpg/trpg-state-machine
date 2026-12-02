@@ -288,7 +288,7 @@ def test_re_longstrider_clock_survives_combat_round_and_close(tmp_path, package_
     from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
     from dnd_support import create, initialize
     from modern_support import modern_data, modern_loader
-    from test_combat_closure import close_command, pc_attack
+    from test_combat_closure import pc_attack
 
     from trpg_state_machine.package import _validate
 
@@ -321,17 +321,22 @@ def test_re_longstrider_clock_survives_combat_round_and_close(tmp_path, package_
         session = (sm, sid, package, context)
         assert submit(session, AdvanceSessionTime(3594), "before-combat").status == "committed"
         assert initialize(sm, sid, package, context).status == "committed"
+        assert sm.read_time_sync(sid, package, context=context).committed_tick == 3594
+        assert effects.next_boundary(sid, package) == 3600
         attack = pc_attack(sm, sid, package, context)
         attack_receipt = sm.submit_command(attack, package, context=context)
         assert attack_receipt.status == "committed", attack_receipt
-        assert sm.read_time_sync(sid, package, context=context).committed_tick == 3594
-        assert effects.next_boundary(sid, package) == 3600
-        assert (
-            sm.submit_command(
-                close_command(sm, sid, package, context), package, context=context
-            ).status
-            == "committed"
-        )
+        assert sm.read_time_sync(sid, package, context=context).committed_tick == 3600
+        assert effects.next_boundary(sid, package) is None
+        events = [
+            e
+            for e in sm.read_events(sid, package, context=context)
+            if e.event_seq in attack_receipt.event_seqs
+        ]
+        (expiry,) = [e for e in events if e.event_type == "effect.expired"]
+        assert expiry.payload["boundary_tick"] == 3600
+        assert expiry.payload["identity"][0] == workshop
+        assert sm.submit_command(attack, package, context=context) == attack_receipt
         assert sm.read_time_sync(sid, package, context=context).committed_tick == 3600
         assert effects.next_boundary(sid, package) is None
         assert submit(session, AdvanceSessionTime(3601), "after-combat").status == "committed"
@@ -564,7 +569,7 @@ def test_real_combat_round_six_ticks_replay_and_exit_rebase(tmp_path, package_da
     """A live rollover and terminal close each consume only their own Round."""
     from dnd_support import create, initialize
     from modern_support import modern_data, modern_loader
-    from test_combat_closure import close_command, pc_attack
+    from test_combat_closure import pc_attack
     from test_hold_effect_candidate import pass_command
 
     from trpg_state_machine.package import _validate
@@ -604,15 +609,13 @@ def test_real_combat_round_six_ticks_replay_and_exit_rebase(tmp_path, package_da
         attack = pc_attack(sm, sid, p, ctx)
         receipt = sm.submit_command(attack, p, context=ctx)
         assert receipt.status == "committed"
-        assert sync(s).committed_tick == 16
-        terminal = pass_command(sid, sm.read_combat_snapshot(sid, p, context=ctx), "terminal-pass")
-        assert sm.submit_command(terminal, p, context=ctx).status == "committed"
-        assert sync(s).committed_tick == 16
-        close = close_command(sm, sid, p, ctx)
-        close_receipt = sm.submit_command(close, p, context=ctx)
-        assert close_receipt.status == "committed"
-        assert sm.read_combat_snapshot(sid, p, context=ctx).combat_state.round_number == before + 1
-        assert sm.submit_command(close, p, context=ctx) == close_receipt
+        assert sync(s).committed_tick == 22
+        ended = sm.read_combat_snapshot(sid, p, context=ctx)
+        assert ended.combat_state.ended
+        assert ended.combat_state.round_number == before + 1
+        assert sm.submit_command(attack, p, context=ctx) == receipt
+        assert sm.read_combat_snapshot(sid, p, context=ctx) == ended
+        assert sync(s).committed_tick == 22
         assert sync(s).state == "running" and sync(s).estimated_target_tick == 22
         assert [
             event.payload["engine_event"]
@@ -639,6 +642,7 @@ def test_real_pass_settles_every_closed_round_until_an_actor_recovers(
 
     from dnd5e_engine.evaluation_rng import RNGState
     from dnd5e_engine.evaluation_state import ConditionRecord
+    from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
     from dnd_support import NPC, create, initialize
     from modern_support import modern_data, modern_loader
     from test_hold_effect_candidate import pass_command
@@ -657,7 +661,13 @@ def test_real_pass_settles_every_closed_round_until_an_actor_recovers(
             source_effect_id=None,
         )
 
-    assets = modern_loader()
+    base = modern_loader()
+    srd = BundledAssetLoader()
+    assets = MemoryAssetLoader(
+        items=list(base._items.values()),
+        monsters=list(base._monsters.values()),
+        conditions=[srd.get_condition(name) for name in ("unconscious", "incapacitated", "prone")],
+    )
     data = modern_data(package_data, assets, npc_hp=8)
     data["time_binding"] = asdict(TimeBinding())
     for key in ("combat_foundation", "noncombat_foundation"):
@@ -674,6 +684,7 @@ def test_real_pass_settles_every_closed_round_until_an_actor_recovers(
         with sm._transaction(write=True):
             sm._characters.set_hp(sid, pc, 0)
             sm._characters.replace_conditions(sid, pc, [condition("unconscious")])
+            sm._characters.update_rule_metadata(sid, pc, "movement_remaining", 0)
             sm._characters.replace_conditions(sid, NPC, [condition("incapacitated")])
         before = sm.read_combat_snapshot(sid, p, context=context)
         rng_before = sm.read_rng_context(sid, p, context=context)
@@ -682,14 +693,42 @@ def test_real_pass_settles_every_closed_round_until_an_actor_recovers(
             fixture = DeadlinePort(sm)
             sm._session_runtime.time.consumers["fixture"] = fixture
             fixture.put(sid, "earlier", 3, "waiting")
+            initial_events = sm.read_events(sid, p, context=context)
             with pytest.raises(StateMachineError) as denied:
                 sm.submit_command(passing, p, context=context)
-            assert denied.value.code == "unsupported_time_consumer"
-            assert sm.read_time_sync(sid, p, context=context).committed_tick == 0
-            assert sm.read_combat_snapshot(sid, p, context=context) == before
+            assert denied.value.code == "time_advance_pending"
+            clock = sm.read_time_sync(sid, p, context=context)
+            assert (clock.committed_tick, clock.pending_target_tick, clock.progress_status) == (
+                3,
+                6,
+                "waiting",
+            )
+            saved = sm.read_combat_snapshot(sid, p, context=context)
+            assert saved.world_version == before.world_version + 2
+            assert saved.character_states == before.character_states
+            assert saved.combat_state.turn_serial == before.combat_state.turn_serial
+            assert saved.combat_state.round_number == before.combat_state.round_number
+            assert saved.combat_state.last_ended_turn == (before.combat_state.round_number, NPC)
+            events = sm.read_events(sid, p, context=context)
+            assert events[: len(initial_events)] == initial_events
+            assert not any(
+                e.payload.get("engine_event", {}).get("type") == "death_save_rolled"
+                for e in events[len(initial_events) :]
+            )
             assert sm.read_rng_context(sid, p, context=context) == rng_before
             assert sm.get_command_receipt(sid, passing.command_id, p, context=context) is None
-            return
+            progress = sm._combat_records.turn_progress(sid)
+            assert (progress["command_id"], progress["phase"], progress["time_target"]) == (
+                passing.command_id,
+                "round_time",
+                6,
+            )
+            with pytest.raises(StateMachineError) as pending:
+                sm.submit_command(passing, p, context=context)
+            assert pending.value.code == "time_advance_pending"
+            assert sm.read_combat_snapshot(sid, p, context=context) == saved
+            assert sm.read_events(sid, p, context=context) == events
+            fixture.put(sid, "earlier", 3)
         receipt = sm.submit_command(passing, p, context=context)
         assert receipt.status == "committed", receipt
         after = sm.read_combat_snapshot(sid, p, context=context)
@@ -729,7 +768,15 @@ def test_real_pass_settles_every_closed_round_until_an_actor_recovers(
             (event.payload["previous_tick"], event.payload["game_tick"])
             for event in events
             if event.event_type == "game.time_advanced"
-        ] == [(6 * index, 6 * (index + 1)) for index in range(rounds)]
+        ] == (
+            [(0, 3), (3, 6), (6, 12)]
+            if earlier_deadline
+            else [(6 * index, 6 * (index + 1)) for index in range(rounds)]
+        )
+        if earlier_deadline:
+            (settlement,) = [e for e in events if e.event_type == "test.deadline_settled"]
+            assert settlement.payload["identity"] == "earlier"
+            assert settlement.payload["boundary_tick"] == 3
         rng_after = sm.read_rng_context(sid, p, context=context)
         assert rng_after != rng_before
         assert sm.submit_command(passing, p, context=context) == receipt
@@ -1017,31 +1064,65 @@ def test_combat_pending_budget_must_finish_before_the_next_command(
             fixture.put(sid, str(n), 1)
         assert initialize(sm, sid, p, ctx).status == "committed"
         if terminal:
-            attack = pc_attack(sm, sid, p, ctx)
-            assert sm.submit_command(attack, p, context=ctx).status == "committed"
-            closes_round = close_command(sm, sid, p, ctx)
+            closes_round = pc_attack(sm, sid, p, ctx)
         else:
             snapshot = sm.read_combat_snapshot(sid, p, context=ctx)
             handoff = pass_command(sid, snapshot, "same-round-handoff")
             assert sm.submit_command(handoff, p, context=ctx).status == "committed"
             snapshot = sm.read_combat_snapshot(sid, p, context=ctx)
             closes_round = pass_command(sid, snapshot, "end-combat-round")
-        receipt = sm.submit_command(closes_round, p, context=ctx)
-        assert receipt.status == "committed"
+        before = sm.read_combat_snapshot(sid, p, context=ctx)
+        with pytest.raises(StateMachineError) as pending:
+            sm.submit_command(closes_round, p, context=ctx)
+        assert pending.value.code == "time_advance_pending"
         s = (sm, sid, p, ctx, Clock(), Scheduler(Clock()))
         assert sync(s).committed_tick == 1 and sync(s).pending_target_tick == 6
         assert sync(s).progress_status == "pending"
-        assert sync(s).state == ("suspended" if terminal else "combat")
-        cancelled = submit(s, SetTimeRunning("cancel"), "cancel")
-        assert cancelled.status == "rejected"
-        assert sync(s).pending_target_tick == 6 and sync(s).progress_status == "pending"
-        assert sm.submit_command(closes_round, p, context=ctx) == receipt
-        assert sync(s).committed_tick == 1
+        progress = sm._combat_records.turn_progress(sid)
+        saved = sm.read_combat_snapshot(sid, p, context=ctx)
+        assert (progress["command_id"], progress["phase"], progress["time_target"]) == (
+            closes_round.command_id,
+            "round_time",
+            6,
+        )
+        assert saved.world_version == progress["execution_version"]
+        assert saved.world_version == before.world_version + 2 + int(terminal)
+        assert saved.combat_state.round_number == before.combat_state.round_number
+        assert not saved.combat_state.ended
+        if terminal:
+            assert saved.combat_state.dead_ids == {closes_round.payload.target_id}
+        else:
+            assert saved.character_states == before.character_states
+        assert len(settled(s)) == 8
+        assert sm.get_command_receipt(sid, closes_round.command_id, p, context=ctx) is None
+        rng = sm.read_rng_context(sid, p, context=ctx)
+        events = sm.read_events(sid, p, context=ctx)
+        with pytest.raises(StateMachineError) as cancelled:
+            submit(s, SetTimeRunning("cancel"), "cancel")
+        assert cancelled.value.code == "combat_phase_pending"
         followup = close_command(sm, sid, p, ctx, key="after-pending")
-        refused = sm.submit_command(followup, p, context=ctx)
-        assert refused.error_code == ("combat_ended" if terminal else "closure.nonterminal")
+        with pytest.raises(StateMachineError) as refused:
+            sm.submit_command(followup, p, context=ctx)
+        assert refused.value.code == "combat_phase_pending"
+        assert sync(s).pending_target_tick == 6 and sync(s).progress_status == "pending"
+        assert sm.read_combat_snapshot(sid, p, context=ctx) == saved
+        assert sm.read_events(sid, p, context=ctx) == events
+        receipt = sm.submit_command(closes_round, p, context=ctx)
+        assert receipt.status == "committed", receipt
         assert sync(s).committed_tick == 6 and sync(s).progress_status == "completed"
         assert len(settled(s)) == 10
+        after = sm.read_combat_snapshot(sid, p, context=ctx)
+        assert after.combat_state.ended is terminal
+        assert after.combat_state.round_number == before.combat_state.round_number + int(
+            not terminal
+        )
+        assert sm.read_rng_context(sid, p, context=ctx) == rng
+        assert sm._combat_records.turn_progress(sid) is None
+        final_events = sm.read_events(sid, p, context=ctx)
+        assert final_events[: len(events)] == events
+        assert sm.submit_command(closes_round, p, context=ctx) == receipt
+        assert sm.read_events(sid, p, context=ctx) == final_events
+        assert sync(s).committed_tick == 6
 
 
 def test_cancelling_target_cannot_discard_unsettled_work_at_committed_time(session):

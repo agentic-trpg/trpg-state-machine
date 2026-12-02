@@ -96,11 +96,13 @@ def test_failed_recovery_keeps_all_contexts_paused(tmp_path, context, monkeypatc
             )
             with pytest.raises(StateMachineError, match="reconcile RAM"):
                 first.submit_command(op, package, context=context)
+
+        def fail_recovery_read(*_args):
+            raise ValueError("injected recovery validation failure")
+
         with monkeypatch.context() as patch:
-            patch.setattr(
-                second, "save_session", lambda *a, **k: (_ for _ in ()).throw(ValueError())
-            )
-            with pytest.raises(ValueError):
+            patch.setattr(second, "_read_committed_save", fail_recovery_read)
+            with pytest.raises(ValueError, match="injected recovery validation failure"):
                 second.resume_session(sid, package, context=context)
         for machine in (first, second):
             with pytest.raises(StateMachineError, match="reconciliation"):

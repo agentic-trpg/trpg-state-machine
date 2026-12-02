@@ -11,6 +11,7 @@ from spatial_support import submit as submit_world
 from test_cure_wounds import actor
 from test_dnd_runtime import authority
 from test_hold_effect_candidate import pass_command
+from test_hold_multiple_targets import _engine_events
 from test_ordinary_spells import assert_committed_events, observe_evaluation
 from test_scoped_runtime_validation import grow_scenes, measure
 from test_session_time_coordination import submit
@@ -110,33 +111,85 @@ def retry_clock_expiry_after_growth(sm, command, package, context, monkeypatch):
     monkeypatch.setattr(effect_time, "refresh_world_walk_modifier", observed_refresh)
     before = sm.read_combat_snapshot(sid, package, context=context)
     time_before = sm.read_time_sync(sid, package, context=context)
-    facts = authority(sm, sid), effect_rows(sm, sid)
+    rng = sm.read_rng_context(sid, package, context=context)
+    effects = effect_rows(sm, sid)
+    events = sm.read_events(sid, package, context=context)
     sm._conn.execute(
-        "CREATE TEMP TRIGGER fail_expiry_receipt BEFORE INSERT ON command_receipts "
+        "CREATE TEMP TRIGGER fail_expiry_progress BEFORE UPDATE ON combat_turn_progress "
         f"WHEN NEW.command_id='{command.command_id}' "
+        "AND OLD.phase='round_time' AND NEW.phase='turn_start' "
         "AND (SELECT count(*) FROM ongoing_effects WHERE session_id=NEW.session_id)=1 "
         "AND EXISTS (SELECT 1 FROM mechanical_actors WHERE session_id=NEW.session_id "
-        f"AND actor_id='{target}' AND json_extract(state_json,'$.movement_remaining')=20) "
+        f"AND actor_id='{target}' AND json_extract(state_json,'$.movement_remaining')=15) "
         "BEGIN SELECT RAISE(ABORT,'injected after world expiry and movement refresh'); END"
     )
-    with pytest.raises(StateMachineError) as failure:
-        sm.submit_command(command, package, context=context)
-    assert failure.value.code == "storage_error"
-    assert "injected after world expiry and movement refresh" in str(failure.value.__cause__)
-    assert (authority(sm, sid), effect_rows(sm, sid)) == facts
-    assert sm.read_combat_snapshot(sid, package, context=context) == before
-    assert sm.read_time_sync(sid, package, context=context) == time_before
+
+    def fail_round_time():
+        """Abort at the persisted continuation update after expiry reached its target."""
+        with pytest.raises(StateMachineError) as failure:
+            sm.submit_command(command, package, context=context)
+        assert failure.value.code == "storage_error"
+        assert "injected after world expiry and movement refresh" in str(failure.value.__cause__)
+
+    fail_round_time()
+    assert effect_rows(sm, sid) == effects
+    saved = sm.read_combat_snapshot(sid, package, context=context)
+    assert saved.world_version == before.world_version + 1
+    assert saved.combat_state.round_number == before.combat_state.round_number
+    assert saved.combat_state.last_ended_turn == (
+        before.combat_state.round_number,
+        command.actor_id,
+    )
+    assert saved.effect_states == before.effect_states
+    assert saved.character_states == before.character_states
+    assert saved.resource_state == before.resource_state
+    assert sm.read_rng_context(sid, package, context=context) == rng
+    assert (
+        sm.read_time_sync(sid, package, context=context).committed_tick
+        == time_before.committed_tick
+    )
+    progress = sm._combat_records.turn_progress(sid)
+    assert (progress["command_id"], progress["phase"], progress["time_target"]) == (
+        command.command_id,
+        "round_time",
+        3600,
+    )
+    assert progress["execution_version"] == saved.world_version
+    saved_events = sm.read_events(sid, package, context=context)
+    assert saved_events[: len(events)] == events
+    committed = saved_events[len(events) :]
+    assert [e.payload["engine_event"]["type"] for e in committed] == [
+        "intent_submitted",
+        "turn_phase",
+        "turn_ended",
+        "round_ended",
+    ]
     assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
-    sm._conn.execute("DROP TRIGGER fail_expiry_receipt")
-    grow_scenes(sm, sid, 100)
+    # Compare the same persisted RoundTime retry both before and after growth.
+    for additional_scenes in (0, 100):
+        if additional_scenes:
+            grow_scenes(sm, sid, additional_scenes)
+        fail_round_time()
+        assert sm.read_combat_snapshot(sid, package, context=context) == saved
+        assert effect_rows(sm, sid) == effects
+        assert sm.read_events(sid, package, context=context) == saved_events
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        assert sm._combat_records.turn_progress(sid) == progress
+    sm._conn.execute("DROP TRIGGER fail_expiry_progress")
 
     receipt = sm.submit_command(command, package, context=context)
     assert receipt.status == "committed", receipt
+    assert receipt.world_version == saved.world_version + 2
+    assert receipt.event_seqs[: len(committed)] == tuple(e.event_seq for e in committed)
+    assert sm.read_rng_context(sid, package, context=context) == rng
     assert sm.submit_command(command, package, context=context) == receipt
-    assert len(samples) == 2 and samples[0] == samples[1]
-    assert samples[0][3] == 0
+    assert len(samples) == 4
+    before_growth, after_growth = samples[1:3]
+    assert before_growth == after_growth
+    assert all(sample[3] == 0 for sample in samples)
     print(
-        "expiry maintenance at +0 / +100 scenes (selects, rows, parsed builds, snapshots):", samples
+        "RoundTime retry at +0 / +100 scenes (selects, rows, parsed builds, snapshots):",
+        (before_growth, after_growth),
     )
     return receipt
 
@@ -403,7 +456,10 @@ def test_hit_slow_walk_and_expiry_at_casters_start(
             receipt = sm.submit_command(earlier, package, context=context)
             assert receipt.status == "committed", receipt
             assert earlier.actor_id == OTHER_ENEMY
-            assert not any(e.type == "effect_expired" for e in observed[-1].proposed_events)
+            assert not any(
+                e["type"] == "effect_expired"
+                for e in _engine_events(sm, sid, package, context, receipt)
+            )
             hit = sm.read_combat_snapshot(sid, package, context=context)
             assert hit.effect_states == (effect,) and hit.combat_state.effect_lifecycles == (clock,)
             assert actor(hit, NPC).movement_remaining == 20
@@ -435,17 +491,41 @@ def test_hit_slow_walk_and_expiry_at_casters_start(
         assert expired.combat_state.turn_serial == clock.state.applied_turn_serial + 2 + int(
             other_enemy_turn
         )
-        assert_committed_events(sm, sid, package, context, receipt, observed[-1])
-        events = observed[-1].proposed_events
-        (index,) = [i for i, event in enumerate(events) if event.type == "effect_expired"]
-        assert events[1].type == "turn_phase" and events[1].phase == "turn_end"
-        assert events[1].actor_id == NPC
-        assert events[index - 2].type == "turn_started"
-        assert events[index - 2].actor_id == command.actor_id
-        assert events[index - 1].type == "turn_phase" and events[index - 1].phase == "turn_start"
-        assert events[index - 1].actor_id == command.actor_id
-        assert events[index].reason == "duration" and events[index].origin == effect.origin
-        assert events[index].effect_instance_id == effect.effect_instance_id
+        events = _engine_events(sm, sid, package, context, receipt)
+        (index,) = [i for i, event in enumerate(events) if event["type"] == "effect_expired"]
+        assert (events[1]["type"], events[1]["phase"], events[1]["actor_id"]) == (
+            "turn_phase",
+            "turn_end",
+            NPC,
+        )
+        assert (events[index - 2]["type"], events[index - 2]["actor_id"]) == (
+            "turn_started",
+            command.actor_id,
+        )
+        start = events[index - 1]
+        assert (start["type"], start["phase"], start["actor_id"]) == (
+            "turn_phase",
+            "turn_start",
+            command.actor_id,
+        )
+        expiry = events[index]
+        assert expiry["reason"] == "duration" and expiry["origin"] == effect.origin
+        assert expiry["effect_instance_id"] == effect.effect_instance_id
+        assert [
+            (e.world_version, e.payload["engine_event"]["type"])
+            for e in sm.read_events(sid, package, context=context)
+            if e.event_seq in receipt.event_seqs
+            and e.payload.get("engine_event", {}).get("type")
+            in {"turn_ended", "round_ended", "round_started", "turn_started", "effect_expired"}
+        ] == [
+            (moved.world_version + 1, "turn_ended"),
+            (moved.world_version + 1, "round_ended"),
+            (moved.world_version + 2, "round_started"),
+            (moved.world_version + 3, "turn_started"),
+            (moved.world_version + 3, "effect_expired"),
+        ]
+        assert sm.submit_command(end_target, package, context=context) == receipt
+        assert sm.read_combat_snapshot(sid, package, context=context) == expired
         assert moved.effect_states == (effect,) and moved.combat_state.effect_lifecycles == (clock,)
 
         reset = expired
@@ -489,8 +569,10 @@ def test_miss_commits_cast_without_effect_or_damage(open_spell_combat, context, 
         assert sm.read_rng_context(sid, package, context=context) != rng
 
 
-def test_speed_effect_with_unrelated_overlap_stays_unsupported(open_spell_combat, context):
-    """An existing speed effect admits only the graph that Pass and walk can adopt."""
+def test_speed_effect_with_unrelated_overlap_allows_pass_and_guards_walk(
+    open_spell_combat, context
+):
+    """Pass preserves the unrelated marker, while walking still validates its effect graph."""
     sm, sid, package, _, _ = open_spell_combat(temp_hp=0, extra_spells=(RAY,), walking=True)
     with sm:
         command = cast_command(sm, sid, package, context, RAY)
@@ -506,20 +588,25 @@ def test_speed_effect_with_unrelated_overlap_stays_unsupported(open_spell_combat
         rng = sm.read_rng_context(sid, package, context=context)
         stored = effect_rows(sm, sid)
         assert len(before.effect_states) == 2
-        inputs = (
-            (pass_command(sid, before, "ray.overlap-pass"), "turn.capability"),
-            (
-                move_command((sm, sid, package, context), "7,0", "ray.overlap-walk"),
-                "movement.capability",
-            ),
-        )
-        for command, code in inputs:
-            receipt = sm.submit_command(command, package, context=context)
-            assert (receipt.status, receipt.error_code) == ("rejected", code), receipt
-            assert receipt.event_seqs == ()
-            assert sm.read_combat_snapshot(sid, package, context=context) == before
-            assert sm.read_rng_context(sid, package, context=context) == rng
-            assert effect_rows(sm, sid) == stored
+        passing = pass_command(sid, before, "ray.overlap-pass")
+        receipt = sm.submit_command(passing, package, context=context)
+        assert receipt.status == "committed", receipt
+        passed = sm.read_combat_snapshot(sid, package, context=context)
+        assert passed.world_version == before.world_version + 2
+        assert passed.combat_state.initiative_ids[passed.combat_state.current_turn_index] == NPC
+        assert passed.effect_states == before.effect_states
+        assert passed.combat_state.effect_lifecycles == before.combat_state.effect_lifecycles
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        assert effect_rows(sm, sid) == stored
+        assert sm.submit_command(passing, package, context=context) == receipt
+        command = move_command((sm, sid, package, context), "7,0", "ray.overlap-walk")
+        assert command.actor_id == NPC
+        refused = sm.submit_command(command, package, context=context)
+        assert (refused.status, refused.error_code) == ("rejected", "movement.capability"), refused
+        assert refused.event_seqs == ()
+        assert sm.read_combat_snapshot(sid, package, context=context) == passed
+        assert sm.read_rng_context(sid, package, context=context) == rng
+        assert effect_rows(sm, sid) == stored
 
 
 def test_nonfinal_lethal_rider_requires_supported_pass(open_spell_combat, context, monkeypatch):
@@ -562,7 +649,10 @@ def test_hit_effect_rolls_back_at_receipt(open_spell_combat, context, removal):
             command = pass_command(sid, snapshot, "ray.rollback-expire")
         before = sm.read_combat_snapshot(sid, package, context=context)
         rng = sm.read_rng_context(sid, package, context=context)
-        stored = authority(sm, sid), effect_rows(sm, sid)
+        stored = authority(sm, sid)
+        effects = effect_rows(sm, sid)
+        events = sm.read_events(sid, package, context=context)
+        tick = sm.world_time.read(sid, package, context=context).game_tick
         condition = "NOT EXISTS" if removal else "EXISTS"
         sm._conn.execute(
             "CREATE TEMP TRIGGER fail_speed_receipt BEFORE INSERT ON command_receipts "
@@ -574,13 +664,55 @@ def test_hit_effect_rolls_back_at_receipt(open_spell_combat, context, removal):
             sm.submit_command(command, package, context=context)
         assert failure.value.code == "storage_error"
         assert "injected after speed effect write" in str(failure.value.__cause__)
-        assert (authority(sm, sid), effect_rows(sm, sid)) == stored
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
+        assert effect_rows(sm, sid) == effects
+        saved = sm.read_combat_snapshot(sid, package, context=context)
         assert sm.read_rng_context(sid, package, context=context) == rng
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
+        if removal:
+            assert saved.world_version == before.world_version + 2
+            assert saved.combat_state.round_number == before.combat_state.round_number + 1
+            assert saved.combat_state.turn_serial == before.combat_state.turn_serial + 1
+            assert saved.effect_states == before.effect_states
+            assert saved.combat_state.effect_lifecycles == before.combat_state.effect_lifecycles
+            assert saved.character_states == before.character_states
+            assert saved.resource_state == before.resource_state
+            assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+            progress = sm._combat_records.turn_progress(sid)
+            assert (progress["command_id"], progress["phase"], progress["execution_version"]) == (
+                command.command_id,
+                "turn_start",
+                saved.world_version,
+            )
+            saved_events = sm.read_events(sid, package, context=context)
+            assert saved_events[: len(events)] == events
+            assert not any(
+                e.payload.get("engine_event", {}).get("type") in {"effect_expired", "turn_started"}
+                for e in saved_events[len(events) :]
+            )
+        else:
+            assert authority(sm, sid) == stored
+            assert saved == before
+            assert sm.read_events(sid, package, context=context) == events
         sm._conn.execute("DROP TRIGGER fail_speed_receipt")
-        assert sm.submit_command(command, package, context=context).status == "committed"
+        receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed", receipt
         assert bool(effect_rows(sm, sid)[0]) is not removal
+        assert receipt.world_version == saved.world_version + 1
+        after = sm.read_combat_snapshot(sid, package, context=context)
+        after_rng = sm.read_rng_context(sid, package, context=context)
+        assert after_rng.version == rng.version + int(not removal)
+        if removal:
+            assert after_rng == rng
+            assert sm.world_time.read(sid, package, context=context).game_tick == tick + 6
+            (expiry,) = [
+                e
+                for e in _engine_events(sm, sid, package, context, receipt)
+                if e["type"] == "effect_expired"
+            ]
+            assert expiry["effect_instance_id"] == before.effect_states[0].effect_instance_id
+        assert sm.submit_command(command, package, context=context) == receipt
+        assert sm.read_combat_snapshot(sid, package, context=context) == after
+        assert sm.read_rng_context(sid, package, context=context) == after_rng
 
 
 @pytest.mark.parametrize("omit", ["effect_applied", "combat.effect_create"])
