@@ -1,4 +1,4 @@
-"""Prepare and adopt combat encounters through pinned rules and shared Store scopes."""
+"""Prepare and adopt Combat Encounters through pinned rules and shared Store scopes."""
 
 import json
 from dataclasses import dataclass
@@ -44,7 +44,7 @@ from .rest_activity import LongRest, ShortRest
 
 @dataclass(frozen=True, slots=True)
 class _OpeningFacts:
-    """Authorized encounter facts fixed in a single read scope."""
+    """Authorized Combat Encounter facts fixed in a single read scope."""
 
     snapshot: object
     positions: dict
@@ -56,7 +56,7 @@ class _OpeningFacts:
 
 @dataclass(frozen=True, slots=True)
 class _OpeningPlan:
-    """New encounter foundation, time conversions and verified initiative evidence."""
+    """New Combat Encounter facts, effect clock conversions and verified Initiative evidence."""
 
     facts: _OpeningFacts
     snapshot: object
@@ -225,7 +225,7 @@ class CombatHandler:
         ]
 
     def prepare_start(self, row, package, command):
-        """Fix the authorized roster, geometry, settled effect time and RNG for opening."""
+        """Fix Encounter Membership, geometry, effect clocks and RNG before Initiative."""
         sid, scene_id = row["session_id"], row["current_scene_id"]
         payload = command.payload
         if payload.end_condition_id is not None and (
@@ -262,7 +262,7 @@ class CombatHandler:
         )
 
     def evaluate_start(self, command, package, facts):
-        """Verify RE's initiative and prepare effect conversions outside write scopes."""
+        """Verify RE's Initiative and prepare effect clock conversions outside write scopes."""
         candidate, initiative = prepare_start(
             facts.snapshot,
             command,
@@ -279,7 +279,10 @@ class CombatHandler:
         return _OpeningPlan(facts, candidate, conversions, initiative)
 
     def start(self, row, package, command, plan):
-        """Stage the encounter and first Round for the same commit as the TurnStart intent."""
+        """Stage the Combat Encounter and first Combat Round with the pending Turn Start.
+
+        The caller commits the opening state and Command Continuation in the same write scope.
+        """
         self.store.require_write()
         sid, scene_id = row["session_id"], row["current_scene_id"]
         fixed, candidate = plan.facts, plan.snapshot
@@ -357,7 +360,7 @@ class CombatHandler:
         return events
 
     def declare_opportunity(self, row, package, command):
-        """Persist one PC-owned OA decision before the named NPC's movement."""
+        """Persist the PC's Opportunity Attack decision for the named NPC's current Turn."""
         from dnd5e_engine.evaluation_opportunity import opportunity_dependencies
         from dnd5e_engine.evaluation_reaction_state import (
             OpportunityAttackState,
@@ -471,13 +474,19 @@ class CombatHandler:
         return region
 
     def read_combat_region(self, session_id, package, *, context):
-        """Authorize reading the active fixed region without returning participant data."""
+        """Authorize reading the active Fixed Encounter Region.
+
+        This projection omits Encounter Membership.
+        """
         with self.store.transaction():
             self.sessions._session(session_id, package, context)
             return self.records.active_region(session_id)
 
     def read_combat_withdrawal(self, session_id, package, *, context):
-        """Authorize reading the active policy without returning participant data."""
+        """Authorize reading the active Combat Withdrawal policy.
+
+        This projection omits Encounter Membership.
+        """
         with self.store.transaction():
             self.sessions._session(session_id, package, context)
             return self.records.active_withdrawal(session_id)
@@ -512,7 +521,7 @@ class CombatHandler:
             return self.runtime.rng_context(row)
 
     async def submit_command_async(self, command, package, *, context):
-        """Async entry for the same TypedCommand and persistent receipt protocol."""
+        """Submit a typed rule command through the authorized Command Receipt protocol."""
         validate_command(command)
         if package.legacy_audit_only:
             raise StateMachineError(

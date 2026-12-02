@@ -1,4 +1,4 @@
-"""Typed, reactor-owned decision for one NPC mover's opportunity window."""
+"""Typed, reactor-owned Opportunity Attack decision for one NPC mover's Turn."""
 
 from dataclasses import dataclass
 
@@ -7,7 +7,7 @@ from .errors import StateMachineError
 
 @dataclass(frozen=True, slots=True)
 class CombatOpportunity:
-    """Let the Session PC accept or decline an OA against the current NPC mover."""
+    """Let the Session PC accept or decline an Opportunity Attack against the current NPC mover."""
 
     mover_id: str
     accept: bool

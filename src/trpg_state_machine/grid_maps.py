@@ -288,7 +288,7 @@ class ReadOnlyTopology(GridTopology):
         return GridTopology._step_is_legal(self._ray_topology(a, b), a, b)
 
     def has_line_of_sight(self, a, b):
-        """Check geometric line of sight using the relevant wall segments."""
+        """Check geometric Directed Line of Sight using the relevant wall segments."""
         if not self._in_bounds(a) or not self._in_bounds(b):
             return False
         return GridTopology.has_line_of_sight(self._ray_topology(a, b), a, b)

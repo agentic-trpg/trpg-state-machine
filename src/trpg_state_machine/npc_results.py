@@ -141,7 +141,7 @@ class NPCOutputHandoff:
 
 @dataclass(frozen=True, slots=True)
 class EvaluationReceipt:
-    """Record the durable evaluation outcome and its output handoffs for retries."""
+    """Record the durable NPC evaluation outcome and its output handoffs for retries."""
 
     evaluation_id: str
     status: str
@@ -150,7 +150,7 @@ class EvaluationReceipt:
 
 
 def _receipt(raw):
-    """Decode an evaluation receipt and its output handoffs."""
+    """Decode an Evaluation Receipt and its output handoffs."""
     data = json.loads(raw)
     data["outputs"] = tuple(NPCOutputHandoff(**item) for item in data["outputs"])
     return EvaluationReceipt(**data)
@@ -602,7 +602,7 @@ class NPCResultRuntime:
             )
 
     def get_npc_evaluation_receipt(self, evaluation_id, package, *, context):
-        """Authorize reading the persisted evaluation receipt."""
+        """Authorize reading the persisted Evaluation Receipt."""
         with self._transaction():
             self._evaluation_row(evaluation_id, package, context)
             row = self._conn.execute(

@@ -1,4 +1,4 @@
-"""Transactionally bind one same-process NPC attack to its PC defender's answer."""
+"""Bind a same-process NPC attack to its PC defender's Shield Reaction answer."""
 
 from dataclasses import replace
 
@@ -11,7 +11,7 @@ from .errors import StateMachineError
 
 
 def current_window(connection, session_id):
-    """Read the keyed Shield checkpoint for this Session, if present."""
+    """Read the keyed Shield Reaction checkpoint for this Session, if present."""
     return connection.execute(
         "SELECT * FROM pending_shield_windows WHERE session_id=?", (session_id,)
     ).fetchone()
@@ -136,7 +136,7 @@ class ShieldWindows:
         return None, pending, None
 
     def resume(self, pending, response):
-        """Bind the privileged continuation to the original command and receipt identity."""
+        """Rebuild the paused attack under the Shield Reaction answer's Command ID."""
         original = TypedCommand(
             pending["session_id"],
             pending["source_command_id"],

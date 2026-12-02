@@ -9,7 +9,7 @@ from .visual_target_state import target_is_invisible
 
 
 def read_creature_sight(world, sid, observer_id, source_ids, package):
-    """Read rule directions from the shared current observer View when bound."""
+    """Read Directed Line of Sight from the shared current observer View when available."""
     directed_view = getattr(world, "directed_creature_visibility", None)
     if directed_view is not None:
         return directed_view(sid, observer_id, source_ids, package)
@@ -17,7 +17,7 @@ def read_creature_sight(world, sid, observer_id, source_ids, package):
 
 
 def compute_creature_sight(world, sid, observer_id, source_ids, package):
-    """Resolve supported sight relationships for an already authorized rule observer.
+    """Resolve Directed Line of Sight facts for an already authorized rule observer.
 
     Omit unresolved sources, placements or sight profiles. The fixed facts may
     affect the rule roll and are never candidates for public target disclosure.

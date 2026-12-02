@@ -1,4 +1,4 @@
-"""Translate a confirmed encounter roster into a pinned D&D opening candidate."""
+"""Prepare a D&D Combat Encounter candidate from confirmed Encounter Membership."""
 
 from copy import deepcopy
 
@@ -29,7 +29,7 @@ _BUDGET_FIELDS = tuple(AttackBudgetState.model_fields)
 
 
 def prepare_start(snapshot, command, combat_id, cells, binding, rng, loader):
-    """Prepare initiative and the initial walking budgets from fixed participant facts."""
+    """Verify Initiative and prepare initial walking budgets from fixed participant facts."""
     payload, pc_id = command.payload, command.actor_id
     actors = {actor.entity_id: actor for actor in snapshot.character_states}
     if set(actors) != set(payload.participant_ids) or pc_id not in actors:

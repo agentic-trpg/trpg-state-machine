@@ -1,4 +1,4 @@
-"""Committed facts, bounded package effects and one durable delivery outbox."""
+"""Committed facts, bounded Package effects and one durable Outbox."""
 
 import json
 from dataclasses import asdict

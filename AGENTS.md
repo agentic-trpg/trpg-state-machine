@@ -84,7 +84,9 @@ Requirements:
 
 ## Source documentation maintenance (2026-10-27)
 
-- Follow [the shared source documentation standard](../agentic-trpg/docs/CODE_DOCUMENTATION.md).
+- Follow [the shared source documentation standard](../agentic-trpg/docs/CODE_DOCUMENTATION.md)
+  and use the English standard terms in [the project glossary](../agentic-trpg/docs/TERMINOLOGY.md)
+  in source docstrings where they describe the actual behavior.
   New modules/classes/functions need proportionate docstrings; changed responsibilities,
   inputs/outputs, side effects or constraints require synchronized explanations. Preserve
   stronger existing constraints and review prose against implementation. Plans belong in

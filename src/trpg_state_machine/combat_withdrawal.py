@@ -1,4 +1,4 @@
-"""Adopt the Session's fixed encounter boundary through ordinary paid walking."""
+"""Admit Combat Withdrawal using the fixed region or distance policy of the Combat Encounter."""
 
 from dataclasses import dataclass
 from itertools import pairwise
@@ -19,7 +19,7 @@ from .spatial import SpatialPosition
 
 @dataclass(frozen=True, slots=True)
 class CombatWithdraw:
-    """Choose a fixed-area exit or withdraw by distance from the current cell."""
+    """Request Combat Withdrawal through a Fixed Encounter Region exit or from the current cell."""
 
     from_scene_id: str
     expected_cell: str
@@ -40,7 +40,7 @@ def validate_withdrawal(payload):
 
 @dataclass(frozen=True, slots=True)
 class PassageWithdrawal:
-    """Freeze the live source edge and destination for a paid combat exit."""
+    """Freeze the live source edge and destination for a paid Combat Withdrawal."""
 
     start: str
     threshold: str
@@ -82,7 +82,7 @@ def prepare_withdrawal(world, row, actor_id, payload, package, region):
 
 
 def crosses_boundary(region, position):
-    """Check whether the verified route ever leaves the active fixed area."""
+    """Check whether the verified route leaves the active Fixed Encounter Region."""
     if region.combat_id != position.combat_id or region.scene_id != position.scene_id:
         raise StateMachineError("invalid_rule_result", "Movement differs from the encounter")
     if position.expected not in region.cells:
@@ -104,7 +104,7 @@ def boundary_blockers(region, grid):
 
 
 def confine_walk(snapshot, blockers):
-    """Add the fixed boundary to detached ordinary-walk geometry only."""
+    """Constrain detached ordinary-walk geometry to the Fixed Encounter Region."""
     if not blockers:
         return snapshot
     scene = snapshot.scene_state
@@ -115,7 +115,7 @@ def confine_walk(snapshot, blockers):
 
 
 def require_no_unmasked_opportunity(snapshot, position, loader):
-    """Keep artificial path blockers from masking an actual reaction on the paid route."""
+    """Reject a paid route if its real geometry requires an Opportunity Attack reaction."""
     plan, failure = opportunity_dependencies(snapshot, loader)
     if failure:
         raise StateMachineError("movement.opportunity_attack", failure)
@@ -137,7 +137,7 @@ def walking_position(changes):
 
 
 def require_walk_bystander_clearance(world, sid, snapshot, position):
-    """Check authoritative non-roster occupants along the proposed combat path."""
+    """Check authoritative occupants outside Encounter Membership along the proposed combat path."""
     roster = snapshot.combat_state.actor_zone
     actors, _ = world.grid.reader.region_occupants(
         sid, position.scene_id, position.path[1:], include_actors=True, include_objects=False
@@ -147,7 +147,7 @@ def require_walk_bystander_clearance(world, sid, snapshot, position):
 
 
 def check_withdrawal(snapshot, region, position, passage, move_result):
-    """Require the chosen actual crossing and a compatible combat effect lifecycle."""
+    """Require the chosen Fixed Encounter Region crossing and a compatible effect lifecycle."""
     if (
         position is None
         or len(position.path) != 2
@@ -199,7 +199,7 @@ def require_withdrawable_effects(snapshot, *, consumes_decline=False):
 
 
 def distance_withdrawal_origin(world, row, snapshot, actor_id, payload, policy):
-    """Verify the current participant and nearest living hostile using the real grid."""
+    """Verify Distance Withdrawal for the current Turn against living hostiles on the real grid."""
     if not isinstance(policy, DistanceWithdrawal):
         raise StateMachineError("combat.withdrawal_unavailable", "Choose a permitted exit")
     combat = snapshot.combat_state
@@ -251,7 +251,7 @@ def commit_withdrawal(
     *,
     landing=None,
 ):
-    """Adopt authoritative membership, the authorized landing and withdrawal audit."""
+    """Adopt Encounter Membership changes, the authorized landing and Combat Withdrawal audit."""
     sid = row["session_id"]
     combat_id = snapshot.combat_state.combat_id
     if next_actor is None:

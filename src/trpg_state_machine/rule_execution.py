@@ -267,7 +267,7 @@ class RuleExecution:
         return ref[1] if met else None
 
     def _submit_turn_command(self, command, package, context, fingerprint):
-        """Admit a new Pass or explicit close and start its durable boundaries."""
+        """Admit Pass or explicit close and support Command Continuation from the saved phase."""
         effective = self.runtime.prepare_timed_command(command, package, context, fingerprint)
         initial = None
         with self.store.transaction(write=True):
@@ -347,7 +347,7 @@ class RuleExecution:
 
     @staticmethod
     def _withdrawal_data(actor_id, origin, landing=None):
-        """Keep authorized spatial facts available after the actual TurnEnd."""
+        """Preserve authorized Combat Withdrawal positions for adoption after Turn End."""
         return {
             "actor_id": actor_id,
             "origin": (origin.scene_id, origin.cell),
@@ -355,7 +355,7 @@ class RuleExecution:
         }
 
     def _submit_distance_withdrawal(self, command, package, context, fingerprint):
-        """Admit real distance withdrawal and preserve departure across steps."""
+        """Admit Distance Withdrawal and preserve the departure for Command Continuation."""
         effective = self.runtime.prepare_timed_command(command, package, context, fingerprint)
         initial = None
         with self.store.transaction(write=True):

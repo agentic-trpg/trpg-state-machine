@@ -155,9 +155,7 @@ class CheckWorldEffects:
 
 @dataclass(frozen=True, slots=True)
 class TypedCommand:
-    """Carry command identity, expected world version, actor and a closed operation
-    payload.
-    """
+    """Carry Session ID, Command ID, expected world version, actor and operation payload."""
 
     session_id: str
     command_id: str
@@ -241,10 +239,10 @@ class TypedCommand:
 
 @dataclass(frozen=True, slots=True)
 class CommandReceipt:
-    """Represent a durable outcome, including dated prompts and adopted answers.
+    """Record the durable command outcome, including dated prompts and adopted answers.
 
-    A resolved Shield attack can reference its defender's exact answer as the
-    source of the adopted attack events. An invalidated prompt is audit evidence.
+    An attack resolved through a Shield Reaction can reference the defender's exact
+    answer as the source of the adopted attack events. An invalidated prompt is audit evidence.
     """
 
     session_id: str
@@ -261,7 +259,7 @@ class CommandReceipt:
 
 
 def receipt_from_json(raw: str) -> CommandReceipt:
-    """Decode a durable JSON receipt and restore event sequences as tuples."""
+    """Decode a durable JSON Command Receipt and restore event sequences as tuples."""
     data = json.loads(raw)
     data["event_seqs"] = tuple(data["event_seqs"])
     if data.get("pending_choices") is not None:
@@ -553,7 +551,10 @@ def validate_command(command: TypedCommand) -> None:
 
 
 def command_fingerprint(command, package, context):
-    """Compatibility helper; live execution fingerprints the admitted Session pin."""
+    """Compute a Command Fingerprint using the supplied Package digest and rules binding.
+
+    Live execution uses the admitted Session pin.
+    """
     from .session_runtime import _fingerprint
 
     return _fingerprint(command, package.package_digest, package.ruleset_binding, context)
@@ -575,7 +576,7 @@ class CommandRuntime:
         return self._sessions._world_operation_capability(row, payload)
 
     def _command_replay(self, command, fingerprint):
-        """Look up an idempotent replay using command identity and fingerprint."""
+        """Look up Command Replay by Session, Command ID and Command Fingerprint."""
         return self._session_runtime._command_replay(command, fingerprint)
 
     def _prepare_step_candidate(self, command, package, context, fingerprint, saves, previous):
@@ -790,14 +791,15 @@ class CommandRuntime:
     def submit_command(
         self, command: TypedCommand, package, *, context, _action_resume=None
     ) -> CommandReceipt:
-        """Authorize and submit a command, returning its durable idempotent outcome.
+        """Authorize and submit a command, returning its Command Receipt.
 
-        Route actual rules operations to the async evaluation coordinator and synthetic
-        checks to their isolated path. Other domain effects run under a savepoint;
-        ordinary domain refusal rolls back effects before recording a
-        rejected/conflict/choice receipt. Storage, binding and invalid rule-result
-        failures propagate. Successful return follows Store commit/publication; a
-        running event loop requires the async entrypoint for rule commands.
+        Resume admitted combat work through Command Continuation under its original Command ID
+        or return the saved Command Receipt on Command Replay. Route rule operations to
+        the async coordinator and synthetic checks to their isolated path. Other domain effects
+        run under a savepoint. An ordinary refusal rolls back effects before the Command Receipt
+        records a rejection, conflict or choice. Storage, binding and invalid rule-result failures
+        propagate. Success follows Store commit and publication. A running event loop requires
+        the async entrypoint for rule commands.
         """
         validate_command(command)
         with self._transaction():
@@ -1167,7 +1169,7 @@ class CommandRuntime:
         return receipt
 
     def get_command_receipt(self, session_id, command_id, package, *, context):
-        """Authorize a durable receipt or this runtime's provisional action prompt."""
+        """Authorize reading a Command Receipt or this runtime's provisional action prompt."""
         with self._transaction():
             row = self._session(session_id, package, context)
             pending = self._pending_action_choices.get(session_id)
@@ -1203,27 +1205,26 @@ class CommandRuntime:
 
     @staticmethod
     def _authorize_receipt_actor(row, receipt, context):
-        """Enforce the current PC or controlled-NPC grant on a persisted receipt."""
+        """Enforce the current PC or controlled-NPC grant on a persisted Command Receipt."""
         if receipt.actor_id != row["pc_actor_id"] and (
             receipt.actor_id not in context.controlled_npc_ids
         ):
             raise StateMachineError("unauthorized", "Actor control grant has been revoked")
 
     def get_command_rolls(self, session_id, command_id, package, *, context):
-        """Project committed dice or authorized live action-choice dice evidence.
+        """Project Roll Evidence from a committed command or an authorized live action choice.
 
-        Return None for an unknown command, otherwise a JSON-ready mapping with
-        receipt status and rolls, including initiative, attacks and death saves, in committed
-        event order. Initiative ties use their own evidence records.
-        Advantage and disadvantage sources are projected independently when present.
-        Repeated Turn saves include the exact triggering effect instance.
-        A roll_detail of None
-        means that the stored event lacks detailed dice evidence, whether from an
-        older event or a path without that evidence. Rest hit-die values are
-        adjusted per-die healing, while Cure Wounds dice are raw faces. An empty
-        rolls list means the receipt has no supported dice event. This read never evaluates rules or
-        RNG and only follows event identities in the durable receipt. The selected
-        PC's neutral Bardic marker links to private original dice evidence.
+        Return None for an unknown Command ID, otherwise a JSON-ready mapping with
+        status and rolls, including Initiative, attacks and Death Saving Throws.
+        Committed rolls follow the Command Receipt's event order. Initiative Ties
+        have separate evidence records. Advantage and disadvantage sources are
+        projected independently when present. A Repeated Saving Throw includes the
+        triggering Effect Instance ID.
+        A roll_detail of None means the stored event lacks detailed Roll Evidence.
+        Rest hit-die values are adjusted per-die healing, while Cure Wounds dice are
+        raw faces. An empty rolls list means no supported roll was found. This read
+        uses neither rule evaluation nor RNG. The selected PC's neutral Bardic marker
+        links to private original Roll Evidence.
         """
         from .pending_bardic_checks import BARDIC_CHECK_PENDING_EVENT, pending_bardic_roll
 

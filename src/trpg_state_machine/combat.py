@@ -1,4 +1,4 @@
-"""Combat command inputs and validation of authored mechanical foundations."""
+"""Combat Encounter commands and validation of authored mechanical foundations."""
 
 import os
 from dataclasses import dataclass
@@ -37,7 +37,7 @@ class CombatOpponent:
 
 @dataclass(frozen=True, slots=True)
 class StartCombat:
-    """Start combat with a fixed defense area or a pursuit distance in feet.
+    """Start a Combat Encounter using a Fixed Encounter Region or Distance Withdrawal.
 
     The confirmed participants use actual Session actor identities. The bound
     rules engine rolls initiative and reads any selected opponent stat blocks.
@@ -55,7 +55,7 @@ class StartCombat:
 
 @dataclass(frozen=True, slots=True)
 class EncounterRegion:
-    """Immutable set of playable cells owned by one encounter in one Scene."""
+    """Fixed Encounter Region containing the playable cells of one Combat Encounter in one Scene."""
 
     combat_id: str
     scene_id: str
@@ -64,7 +64,7 @@ class EncounterRegion:
 
 @dataclass(frozen=True, slots=True)
 class DistanceWithdrawal:
-    """Immutable distance threshold, measured in feet, for one pursuit encounter."""
+    """Distance Withdrawal policy with an immutable threshold in feet for one Combat Encounter."""
 
     combat_id: str
     scene_id: str
@@ -73,7 +73,7 @@ class DistanceWithdrawal:
 
 @dataclass(frozen=True, slots=True)
 class CombatTurnStatus:
-    """The committed encounter cursor and next workflow phase for a trusted reader."""
+    """The committed Combat Encounter cursor and next workflow phase for a trusted reader."""
 
     combat_id: str
     world_version: int
@@ -84,7 +84,7 @@ class CombatTurnStatus:
 
 
 def validate_start_combat(payload: StartCombat) -> None:
-    """Validate the immutable roster, opponent profiles and encounter mode."""
+    """Validate Encounter Membership, opponent profiles and the Combat Withdrawal policy."""
 
     def valid_id(value):
         """Check an identity before set operations and canonical encoding."""

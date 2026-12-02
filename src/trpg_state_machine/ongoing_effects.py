@@ -1081,7 +1081,10 @@ class OngoingEffects:
         return [self.effect_wire(row) for row in rows]
 
     def repeat_save_instance_ids(self, sid, target_id, references):
-        """Resolve fixed legacy references using the same target rows as the Snapshot."""
+        """Resolve the Effect Instance ID for each legacy Repeated Saving Throw reference.
+
+        Use the same target rows as the Snapshot and reject missing or ambiguous references.
+        """
         exact = {}
         for row in self._target_rows(sid, target_id):
             reference = stored_effect_identity(row)

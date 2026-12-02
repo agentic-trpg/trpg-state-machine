@@ -12,6 +12,11 @@ parallel workspace; report inaccessible required documents. The SM and RE copies
 of this workflow and its verifier must remain identical; neither copy is a second
 architecture specification.
 
+For project terminology, read [the shared glossary](../../../../agentic-trpg/docs/TERMINOLOGY.md)
+from the logical workspace root. From the repository root, its path is
+`../agentic-trpg/docs/TERMINOLOGY.md`. Use its English standard terms in source
+docstrings where they describe the actual behavior.
+
 1. Inventory maintained production Python modules, classes, functions/methods and
    independently meaningful nested functions. Exclude vendored/generated/temp files;
    do not expand to all tests. Handle data models, Protocols and overloads according

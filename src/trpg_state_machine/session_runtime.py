@@ -32,7 +32,7 @@ from .world_commands import ActivateMechanism, RepositionObject
 
 
 def _fingerprint(command, digest, binding, context):
-    """Hash command, trusted subject, Package pin and rules binding for idempotency."""
+    """Hash the command, trusted subject, Package pin and rules binding as a Command Fingerprint."""
     data = asdict(command)
     if command.time_wait is None:
         data.pop("time_wait")  # Preserve every pre-wait command fingerprint.
@@ -106,7 +106,7 @@ class SessionRuntime:
         return self.store.connection
 
     def fingerprint(self, command, row, context):
-        """Fingerprint a command using the admitted persisted Session pin."""
+        """Compute a Command Fingerprint using the admitted persisted Session pin."""
         return _fingerprint(command, row["package_digest"], _binding(row), context)
 
     def admit(self, row):
@@ -370,7 +370,7 @@ class SessionRuntime:
         maps.release(sid)
 
     def receipt(self, sid, command_id):
-        """Read a durable command receipt by Session and command identity."""
+        """Read a durable Command Receipt by Session and Command ID."""
         from .commands import receipt_from_json
 
         row = self._conn.execute(
@@ -448,7 +448,7 @@ class SessionRuntime:
         pending_choices=None,
         start_event_seq=None,
     ):
-        """The receipt joins the same outer transaction as domain changes/events."""
+        """The Command Receipt joins the same outer transaction as domain changes and events."""
         from .commands import CommandReceipt
 
         self.store.require_write()
@@ -492,7 +492,11 @@ class SessionRuntime:
         return receipt
 
     def _command_replay(self, command, fingerprint):
-        """Replay an existing command key, rejecting a conflicting content fingerprint."""
+        """Look up the stored Command Receipt for Command Replay.
+
+        The caller authorizes access. A mismatched Command Fingerprint raises
+        idempotency_conflict.
+        """
         from .commands import receipt_from_json
 
         stored = self._conn.execute(
@@ -625,7 +629,7 @@ class SessionRuntime:
         )
 
     def record_receipt(self, command, context, fingerprint, receipt):
-        """Persist the idempotent command receipt in the write scope."""
+        """Persist the Command Receipt and Command Fingerprint in the write scope."""
         self.store.require_write()
         self._conn.execute(
             "INSERT INTO command_receipts VALUES (?,?,?,?,?)",
@@ -639,7 +643,7 @@ class SessionRuntime:
         )
 
     def replace_receipt(self, sid, command_id, receipt):
-        """Settle a provisional receipt in the caller's write scope under its original key."""
+        """Settle a provisional Command Receipt under its original key in the write scope."""
         self.store.require_write()
         self._conn.execute(
             "UPDATE command_receipts SET receipt_json=? WHERE session_id=? AND command_id=?",

@@ -500,7 +500,7 @@ class MechanismEffectRunner:
         }
 
     def check_damage_concentration(self, request, result, packets, groups, loader):
-        """Run bound checks in packet order on the port's successor RNG state."""
+        """Run Concentration Saving Throws in packet order from the successor RNG state."""
         if not packets:
             return (), result.rng_transition
         rng = request.rng_context

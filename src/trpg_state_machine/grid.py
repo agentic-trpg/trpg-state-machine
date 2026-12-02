@@ -292,7 +292,10 @@ class GridView(_GridSnapshot):
         return topology.is_valid_cell(a) and topology.edge_distance(a, b) is not None
 
     def has_line_of_sight(self, a, b):
-        """Geometric occlusion only; no lighting, senses or perception authorization."""
+        """Check geometric Directed Line of Sight, accounting for Total Cover.
+
+        Lighting, senses and disclosure are handled by the caller.
+        """
         a, b = self.normalize_cell(a), self.normalize_cell(b)
         if self._vision:
             raise StateMachineError(
@@ -301,7 +304,10 @@ class GridView(_GridSnapshot):
         return self._base().has_line_of_sight(a, b) and self.cover_between(a, b) != "total"
 
     def cover_between(self, a, b, *, creature_cover=False):
-        """Combine base, object and optional creature cover."""
+        """Combine base, object and optional creature cover.
+
+        Blocked geometry returns Total Cover.
+        """
         a, b = self.normalize_cell(a), self.normalize_cell(b)
         base = self._base()
         if not base.has_line_of_sight(a, b):
@@ -592,7 +598,7 @@ class GridService:
     @_read
     @scoped_read
     def visibility_topology(self, sid, scene_id, package, observer_cell, cells):
-        """Prepare ordinary-sight inputs for valid requested rays with no total cover."""
+        """Prepare Directed Line of Sight inputs for valid requested rays without Total Cover."""
         prepared = self._sight_grid(sid, scene_id)
         topology = prepared.topology
         clear_rays = {}

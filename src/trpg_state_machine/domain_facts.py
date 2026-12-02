@@ -3655,14 +3655,14 @@ class CombatRecords:
             raise StateMachineError("combat_already_active", "An encounter is already active")
 
     def turn_progress(self, sid):
-        """Read the sole unfinished combat command by Session identity."""
+        """Read the sole combat Command Continuation by Session identity."""
         saved = self._conn.execute(
             "SELECT * FROM combat_turn_progress WHERE session_id=?", (sid,)
         ).fetchone()
         return dict(saved) if saved is not None else None
 
     def validate_turn_progress(self, row, combat):
-        """Bind saved work to the current encounter, version and actual phase."""
+        """Bind Command Continuation to the current Combat Encounter, world version and phase."""
         progress = self.turn_progress(row["session_id"])
         if progress is None:
             return None
@@ -3708,7 +3708,7 @@ class CombatRecords:
         condition_id=None,
         withdrawal=None,
     ):
-        """Bind the original command in the same write scope as its accepting step."""
+        """Persist the original Command ID and Command Fingerprint with the accepting step."""
         self.store.require_write()
         if self.active_id(command.session_id) != combat_id or self.turn_progress(
             command.session_id
@@ -3753,7 +3753,7 @@ class CombatRecords:
         seen=(),
         withdrawal=None,
     ):
-        """Advance one saved operation after its world state has been staged."""
+        """Advance Command Continuation by original key and version after staging world state."""
         self.store.require_write()
         applied = self._conn.execute(
             "UPDATE combat_turn_progress SET execution_version=?,phase=?,opening=0,"
@@ -3775,7 +3775,7 @@ class CombatRecords:
             raise StateMachineError("version_conflict", "Combat flow advanced concurrently")
 
     def finish_turn_progress(self, progress):
-        """Consume pending work when its final receipt joins the write scope."""
+        """Consume Command Continuation when its final Command Receipt joins the write scope."""
         self.store.require_write()
         applied = self._conn.execute(
             "DELETE FROM combat_turn_progress "

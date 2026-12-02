@@ -1,4 +1,4 @@
-"""Advance durable combat phases on successively committed encounter facts."""
+"""Drive Command Continuation for combat phases on successively committed encounter facts."""
 
 import hashlib
 import json
@@ -40,7 +40,7 @@ _EVENTS = TypeAdapter(ProposedEvents)
 
 
 def current_actor(snapshot):
-    """Read the owner of the actual turn from the encounter cursor."""
+    """Read the owner of the current Turn from the Initiative cursor."""
     combat = snapshot.combat_state
     return combat.initiative_ids[combat.current_turn_index]
 
@@ -65,7 +65,9 @@ def _invalid(message):
 
 
 def _phase_save_references(actor_id, phase, events, effect_instances):
-    """Validate typed save evidence and its fixed boundary, target and effect references."""
+    """Validate Roll Evidence and targets for Repeated Saving Throws at Turn End
+    and Death Saving Throws at Turn Start. Bind each repeated save to the exact Effect Instance ID.
+    """
     effect_targets = {instance: identity[0] for identity, instance in effect_instances.items()}
     for event in events:
         if event.type not in ("save_rolled", "death_save_rolled", "death_save_started"):
@@ -94,7 +96,7 @@ def _phase_save_references(actor_id, phase, events, effect_instances):
 
 
 def _phase_audit(snapshot, after, events):
-    """Bind instance and death evidence to the guarded candidate edits."""
+    """Match effect and death events to guarded edits, using Effect Instance IDs for effects."""
     before_effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
     after_effects = {effect_identity(effect): effect for effect in after.effect_states}
     expired = (
@@ -129,7 +131,7 @@ def _phase_audit(snapshot, after, events):
 def _phase(
     snapshot, actor_id, phase, started, rng, binding, loader, *, opening, effect_instances=None
 ):
-    """Evaluate one fixed boundary, checking its association and complete typed result."""
+    """Evaluate a fixed Turn Start or Turn End and verify the complete typed result."""
     combat = snapshot.combat_state
     version = "engine-evaluation/30"
     effect_instances = effect_instances or {}
@@ -253,7 +255,7 @@ def _phase(
 
 
 def _select(snapshot, after_index):
-    """Select by confirmed initiative and adopted membership and life facts."""
+    """Select the next Turn by Initiative, adopted Encounter Membership and life facts."""
     combat = snapshot.combat_state
     eligible = (
         (combat.party_ids | combat.encounter_ids) - combat.dead_ids - {combat.departed_actor_id}
@@ -269,7 +271,7 @@ def _select(snapshot, after_index):
 
 
 def mechanical_outcome(snapshot):
-    """Classify the current in-encounter sides using adopted life facts."""
+    """Determine the Combat Outcome from the current sides and adopted life facts."""
     combat = snapshot.combat_state
     dead = combat.dead_ids
     if combat.encounter_ids and combat.encounter_ids <= dead:
@@ -280,7 +282,7 @@ def mechanical_outcome(snapshot):
 
 
 def action_window(snapshot, actor_id, loader, *, blocking=None):
-    """Open a window when the adopted actor can act under the bound rules."""
+    """Check whether the adopted actor can enter the Action Window under the bound rules."""
     actor = next(a for a in snapshot.character_states if a.entity_id == actor_id)
     if not actor.is_alive or actor.hp_current <= 0:
         return False
@@ -295,7 +297,7 @@ def action_window(snapshot, actor_id, loader, *, blocking=None):
 
 
 def _round_start_events(round_number):
-    """Return the SM's audit for the newly opened actual Round."""
+    """Return the SM audit events for the newly opened Combat Round."""
     return (
         RoundStarted(round_number=round_number),
         TurnPhase(actor_id=None, phase="round_start", round_number=round_number),
@@ -303,7 +305,7 @@ def _round_start_events(round_number):
 
 
 class DurableTurnFlow:
-    """Resume one original command through isolated, adopted combat boundaries."""
+    """Coordinate Command Continuation across isolated combat transactions under one Command ID."""
 
     def __init__(self, owner):
         """Share the command's Store, rule adapters and owned record writers."""
@@ -314,7 +316,7 @@ class DurableTurnFlow:
         self.runtime = owner.runtime
 
     def admit(self, command, package, context, fingerprint):
-        """Check authority and replay before admitting new or continuing combat work."""
+        """Authorize new work and check Command Replay before admitting Command Continuation."""
         row = self.owner.sessions._session(command.session_id, package, context)
         self.runtime.guard_time_owner(command.session_id)
         self.owner.sessions._authorize_command(row, command.actor_id, command.payload, context)
@@ -341,7 +343,7 @@ class DurableTurnFlow:
         return row, progress, None
 
     def begin(self, command, fingerprint, row, version, combat_id, phase, **options):
-        """Record the continuation beside the world state already staged for this command."""
+        """Persist Command Continuation beside the world state already staged for this command."""
         admission = self.store.connection.execute(
             "SELECT start_event_seq FROM time_command_admissions "
             "WHERE session_id=? AND command_id=?",
@@ -371,7 +373,7 @@ class DurableTurnFlow:
         return snapshot, self.rules._rng_context(row)
 
     def _phase_effect_instances(self, row, snapshot, actor_id, phase):
-        """Fix the persisted identities of the TurnEnd actor's supplied effects."""
+        """Fix each Effect Instance ID for the Turn End actor's supplied effects."""
         if phase != "turn_end":
             return {}
         identities = [
@@ -411,7 +413,7 @@ class DurableTurnFlow:
         ]
 
     def _closure(self, row, package, command, snapshot, rng, progress):
-        """Project only effects of the SM's established closure reason."""
+        """Project closure effects for the established Combat Outcome or closure reason."""
         if progress["reason"] == "withdrawal":
             return None, ()
         from dnd5e_engine.evaluation_contracts import ConfiguredCloseFact
@@ -473,14 +475,14 @@ class DurableTurnFlow:
         return closure_changes(request, result, outcome=reason), result.proposed_events
 
     def _set_cursor(self, sid, combat, index, *, new_round=False):
-        """Advance to the next actual slot while retaining the prior End evidence."""
+        """Advance the Initiative cursor and Turn serial while retaining prior Turn End evidence."""
         self.records.update_rule_state(sid, "current_turn_index", index)
         self.records.update_rule_state(sid, "turn_serial", combat.turn_serial + 1)
         if new_round:
             self.records.update_rule_state(sid, "round_number", combat.round_number + 1)
 
     def _withdrawal(self, row, package, snapshot, withdrawal, next_actor):
-        """Adopt the authorized departure and its spatial consequences at the boundary."""
+        """Adopt the authorized Combat Withdrawal and its spatial consequences at the boundary."""
         return commit_withdrawal(
             self.owner.world,
             self.records,
@@ -494,7 +496,9 @@ class DurableTurnFlow:
         )
 
     def _after_end(self, row, package, snapshot, progress, events):
-        """Use newly adopted roster and life to save the next phase or close the Round."""
+        """Use adopted Encounter Membership and life facts to schedule the next Turn Start
+        or Combat Round Closure. Fix the World Clock target when closing the round.
+        """
         combat = snapshot.combat_state
         sid = row["session_id"]
         reason = progress["reason"]
@@ -556,7 +560,7 @@ class DurableTurnFlow:
         return "turn_start", None, reason, withdrawal
 
     def _finish(self, command, context, fingerprint, row, version, progress):
-        """Write one final receipt aggregating this command's committed source events."""
+        """Write the final Command Receipt from this command's committed source events."""
         receipt = self.runtime.finish(
             command,
             context,
@@ -573,7 +577,9 @@ class DurableTurnFlow:
     def resume(
         self, command, package, context, fingerprint, *, initial=None, execution_version=None
     ):
-        """Run ready work within independent transactions until receipt or bounded wait."""
+        """Resume under the original Command ID using separate transactions for ready steps,
+        through a final Command Receipt or a bounded wait.
+        """
         for _ in range(32):
             with self.store.transaction():
                 row, persisted, replay = self.admit(command, package, context, fingerprint)

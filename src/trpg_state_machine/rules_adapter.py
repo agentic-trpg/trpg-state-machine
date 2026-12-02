@@ -1431,14 +1431,14 @@ class RulesAdapter:
         return needs, self.check_sight_facts(request.session_id, request.actor_id, needs, package)
 
     def with_check_sight(self, request, package):
-        """Attach RE-declared sight facts to one fixed check request for evaluation or preview."""
+        """Attach RE-declared Directed Line of Sight to a fixed check or preview request."""
         needs, facts = self.prepare_check_sight(request, package)
         if facts:
             request = request.model_copy(update={"creature_sight_facts": facts})
         return request, needs, facts
 
     def check_sight_facts(self, sid, actor_id, needs, package):
-        """Read only the declared pairs and preserve unknown as an absent fact."""
+        """Read only declared Directed Line of Sight pairs and omit unresolved facts."""
         if any(need.observer_id != actor_id for need in needs):
             raise StateMachineError("invalid_rule_request", "Check sight observer differs")
         return self.attack_sight_facts(sid, needs, package)
@@ -1723,7 +1723,7 @@ class RulesAdapter:
     def _combat_snapshot(
         self, row, *, for_pass=False, for_walk=False, attack_actors=None, package=None
     ):
-        """Build fixed combat facts, projecting live cover on an attack's exact ray.
+        """Build fixed Combat Encounter facts, projecting live cover on the attack's exact ray.
 
         An attack caller supplies its pinned Package so World can resolve only
         objects on that ray in the same scoped read as the combat Snapshot.
