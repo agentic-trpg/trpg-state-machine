@@ -5,6 +5,7 @@ import json
 from collections import Counter, deque
 from copy import deepcopy
 from dataclasses import replace
+from itertools import pairwise
 from types import SimpleNamespace
 
 from dnd5e_engine import evaluation_turn
@@ -18,6 +19,7 @@ from dnd5e_engine.events import (
     RollDieModifier,
     RoundEnded,
     RoundStarted,
+    SaveRolled,
     TurnEnded,
     TurnPhase,
     TurnStarted,
@@ -28,7 +30,7 @@ from dnd5e_engine.rules.conditions import (
     conditions_break_concentration,
 )
 from pydantic import TypeAdapter, ValidationError
-from pydantic_core import to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
 from .combat import process_id
 from .combat_turn_adoption import phase_changes
@@ -69,18 +71,34 @@ def _invalid(message):
     raise StateMachineError("invalid_rule_result", message)
 
 
+def _typed_repeat_save(event):
+    """Revalidate nested evidence when a typed producer bypassed field validation."""
+    try:
+        return SaveRolled.model_validate(event.model_dump(warnings="error"), strict=True)
+    except (PydanticSerializationError, ValidationError) as exc:
+        raise StateMachineError(
+            "invalid_rule_result", "Invalid typed repeat save evidence"
+        ) from exc
+
+
 def _repeat_save_faces(event, stream):
-    """Verify recorded draws in the order consumed by one native save."""
+    """Verify a native save's outcome against its recorded total and draws."""
     detail = event.roll_detail
     if detail is None:
         _invalid("A repeat save lacks roll evidence")
     d20 = detail.d20
     if detail.status != "rolled":
+        succeeded = detail.status == "automatic_success"
         if (
             d20 is not None
             or detail.modifiers
             or event.natural is not None
-            or event.succeeded != (detail.status == "automatic_success")
+            or event.modifier != 0
+            or event.roll_total != (event.dc if succeeded else 0)
+            or event.advantage != "normal"
+            or event.advantage_sources
+            or event.disadvantage_sources
+            or event.succeeded != succeeded
         ):
             _invalid("Automatic repeat save reported contradictory roll evidence")
         return
@@ -90,10 +108,17 @@ def _repeat_save_faces(event, stream):
         or len(d20.faces) != (1 if event.advantage == "normal" else 2)
         or not 0 <= d20.kept_index < len(d20.faces)
         or event.natural != d20.faces[d20.kept_index]
+        or event.natural
+        != (min(d20.faces) if event.advantage == "disadvantage" else max(d20.faces))
+        or event.modifier != sum(item.value for item in detail.modifiers if item.kind == "fixed")
         or event.roll_total != event.natural + sum(item.value for item in detail.modifiers)
         or d20.faces != [stream.randint(1, 20) for _ in d20.faces]
     ):
         _invalid("Repeat save evidence differs from its phase RNG draws")
+    # Actual-phase saves use the unarmed snapshot path, which cannot substitute
+    # Legendary Resistance for the recorded result.
+    if event.succeeded != (event.roll_total >= event.dc):
+        _invalid("Repeat save outcome differs from its recorded total and DC")
     for item in detail.modifiers:
         if isinstance(item, RollDieModifier) and (
             item.sides < 1
@@ -103,8 +128,10 @@ def _repeat_save_faces(event, stream):
             _invalid("Repeat save modifier evidence differs from its phase RNG draws")
 
 
-def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instances):
-    """Trace which earlier lifecycle slots caused a bound concentration removal."""
+def _repeat_concentration_removals(
+    snapshot, actor_id, events, operations, repeat_instances, capped
+):
+    """Trace evidenced concentration removals and which ones preempt a due repeat."""
     combat = snapshot.combat_state
     effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
     order = {identity: i for i, identity in enumerate(effects)}
@@ -129,6 +156,7 @@ def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instan
     successful_saves = set()
     last_save_slot = -1
     expired_slots = {}
+    removed_by_concentration = set()
     applied_statuses = {}
     broken_sources = {}
     previous = None
@@ -140,6 +168,8 @@ def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instan
                 0, last_save_slot
             ):
                 expired_slots[identity] = duration_slots[identity]
+            elif event.reason == "duration" and identity in capped:
+                expired_slots[identity] = len(order)
             elif (
                 event.reason == "save_succeeded"
                 and identity in successful_saves
@@ -155,6 +185,7 @@ def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instan
                 and (previous.target_id, previous.effect_name) == (source, event.effect_id)
             ):
                 expired_slots[identity] = broken_sources[source]
+                removed_by_concentration.add(identity)
         elif event.type == "save_rolled":
             if (identity := repeat_by_instance.get(event.effect_instance_id)) is not None:
                 last_save_slot = max(last_save_slot, order[identity])
@@ -175,11 +206,12 @@ def _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instan
             slot = applied_statuses.pop((event.target_id, event.condition))
             broken_sources[event.target_id] = min(slot, broken_sources.get(event.target_id, slot))
         previous = event
-    return {
+    skipped = {
         identity
-        for identity, slot in expired_slots.items()
-        if identity in order and slot < order[identity]
+        for identity in removed_by_concentration
+        if expired_slots[identity] < order[identity]
     }
+    return removed_by_concentration, skipped
 
 
 def _repeat_save_audit(
@@ -195,21 +227,40 @@ def _repeat_save_audit(
         if saves:
             _invalid("TurnEnd has no due repeat saves")
         return
-    serial = snapshot.combat_state.turn_serial
-    before_clock = {
-        record.identity: record.state for record in snapshot.combat_state.effect_lifecycles
-    }
+    events = tuple(
+        _typed_repeat_save(event) if event.type == "save_rolled" else event for event in events
+    )
+    combat = snapshot.combat_state
+    serial = combat.turn_serial
+    before_clock = {record.identity: record.state for record in combat.effect_lifecycles}
     after_clock = {record.identity: record.state for record in after.combat_state.effect_lifecycles}
     expired = {event.identity: event for event in events if event.type == "effect_expired"}
-    skipped = (
-        _early_repeat_removals(snapshot, actor_id, events, operations, repeat_instances)
-        & repeat_instances.keys()
+    capped = set()
+    if (
+        combat.concentration_rounds_remaining.get(actor_id) == 1
+        and actor_id not in after.combat_state.concentration_chain
+    ):
+        expiring_group = set(combat.concentration_chain[actor_id])
+        capped = {
+            expiry.identity
+            for marker, expiry in pairwise(events)
+            if marker.type == "concentration_dropped"
+            and expiry.type == "effect_expired"
+            and expiry.reason == "duration"
+            and (marker.target_id, marker.effect_name) == (actor_id, expiry.effect_id)
+            and expiry.identity in expiring_group
+        }
+    concentration_removals, skipped = (
+        _repeat_concentration_removals(
+            snapshot, actor_id, events, operations, repeat_instances, capped
+        )
         if any(
             expired[key].reason == "concentration_drop"
             for key in repeat_instances.keys() & expired.keys()
         )
-        else set()
+        else (set(), set())
     )
+    skipped &= repeat_instances.keys()
     if len(saves) != len(repeat_instances) - len(skipped):
         _invalid("Repeat save evidence differs from the effects due at this boundary")
     stream = rng.state.restore()
@@ -234,12 +285,22 @@ def _repeat_save_audit(
                 != (instance, actor_id, app.save_ability, app.save_dc)
             ):
                 _invalid("Repeat save evidence belongs to a different effect or boundary")
-            expiry = expired.get(identity)
-            if (expiry is not None and expiry.reason == "save_succeeded") != event.succeeded or (
-                expiry is None and after_clock.get(identity) != clock.repeated(serial)
-            ):
-                _invalid("Repeat save evidence contradicts the adopted effect lifecycle")
             _repeat_save_faces(event, stream)
+            expiry = expired.get(identity)
+            if event.succeeded:
+                consistent = expiry is not None and expiry.reason == "save_succeeded"
+            elif expiry is None:
+                consistent = after_clock.get(identity) == clock.repeated(serial)
+            elif expiry.reason == "duration":
+                consistent = identity in capped or clock.expires_at(
+                    actor_id, "end", serial, combat.round_number
+                )
+            else:
+                consistent = (
+                    expiry.reason == "concentration_drop" and identity in concentration_removals
+                )
+            if not consistent:
+                _invalid("Repeat save evidence contradicts the adopted effect lifecycle")
     if RNGState.capture(stream) != transition.next_state:
         _invalid("TurnEnd RNG successor differs from the ordered repeat saves")
 

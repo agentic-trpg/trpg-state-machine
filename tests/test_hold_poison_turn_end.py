@@ -413,12 +413,17 @@ def test_pair_pass_rejects_a_saved_repeat_in_the_next_actual_start(tmp_path, con
         "missing",
         "unknown",
         "reordered_expiry",
+        "forged_failed_save",
+        "malformed_roll",
     ],
 )
 def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, tamper):
     """Forged phase evidence cannot adopt the genuine lifecycle delta or RNG."""
     sm, sid, package, _, db = hold_world(
-        tmp_path, context, seed=5 if tamper == "reordered_expiry" else 0, poison_assets=True
+        tmp_path,
+        context,
+        seed=5 if tamper in ("reordered_expiry", "forged_failed_save") else 0,
+        poison_assets=True,
     )
     with sm:
         _seed_pair(sm, sid, package, context, poison_first=False)
@@ -471,16 +476,26 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
                 )
             elif tamper == "missing":
                 proposed.pop(left)
-            elif tamper == "reordered_expiry":
-                assert first.succeeded
+            elif tamper in ("reordered_expiry", "forged_failed_save"):
+                assert first.succeeded and first.roll_total >= first.dc
                 expiry_position = next(
                     i
                     for i, event in enumerate(proposed)
                     if event.type == "effect_expired" and event.effect_id == "effect:paralyzed"
                 )
                 assert expiry_position > left
-                expiry = proposed.pop(expiry_position)
-                proposed[left] = expiry.model_copy(update={"reason": "concentration_drop"})
+                expiry = proposed[expiry_position].model_copy(
+                    update={"reason": "concentration_drop"}
+                )
+                if tamper == "reordered_expiry":
+                    proposed.pop(expiry_position)
+                    proposed[left] = expiry
+                else:
+                    proposed[left] = first.model_copy(update={"succeeded": False})
+                    proposed[expiry_position] = expiry
+            elif tamper == "malformed_roll":
+                detail = first.roll_detail.model_copy(update={"d20": {"faces": [13]}})
+                proposed[left] = first.model_copy(update={"roll_detail": detail})
             else:
                 proposed[left] = first.model_copy(update={"effect_instance_id": "unknown:effect"})
             return replace(result, evaluation={**evaluation, "proposed_events": tuple(proposed)})
@@ -502,6 +517,72 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
             for event in _engine_events(sm, sid, package, context, receipt)
             if event["type"] == "save_rolled"
         ] == ["wis", "con"]
+        assert sm.submit_command(command, package, context=context) == receipt
+
+
+def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monkeypatch):
+    """Keep the failed rolled outcome and require its actual cause of expiry."""
+    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
+    with sm:
+        caster, seeded, poison = _seed_pair(sm, sid, package, context, poison_first=False)
+        (clock,) = [
+            record.state
+            for record in seeded.combat_state.effect_lifecycles
+            if record.identity == effect_identity(poison)
+        ]
+        deadline = clock.expires_round
+        assert deadline is not None
+        with sm._transaction(write=True):
+            sm._conn.execute(
+                "UPDATE combats SET state_json=json_set(state_json,'$.round_number',?,"
+                "'$.last_ended_turn',json_array(?,?)) WHERE session_id=?",
+                (deadline, deadline, caster, sid),
+            )
+        before = sm.read_combat_snapshot(sid, package, context=context)
+        assert before.combat_state.round_number == deadline
+        command = pass_command(sid, before, "pair.pass.poison.deadline")
+        persisted = stored_state(db)
+        evaluate = evaluation_turn.evaluate_turn_phase
+
+        def mislabel_expiry(snapshot, **kwargs):
+            """Retain legitimate failed dice and removal with a false expiry cause."""
+            result = evaluate(snapshot, **kwargs)
+            events = list(result.evaluation["proposed_events"])
+            (save,) = [
+                event for event in events if event.type == "save_rolled" and event.ability == "con"
+            ]
+            assert save.roll_total < save.dc and not save.succeeded
+            (i,) = [
+                i
+                for i, event in enumerate(events)
+                if event.type == "effect_expired" and event.identity == effect_identity(poison)
+            ]
+            assert events[i].reason == "duration"
+            events[i] = events[i].model_copy(update={"reason": "concentration_drop"})
+            return replace(
+                result, evaluation={**result.evaluation, "proposed_events": tuple(events)}
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", mislabel_expiry)
+            with pytest.raises(StateMachineError, match="contradicts the adopted effect lifecycle"):
+                sm.submit_command(command, package, context=context)
+        assert stored_state(db) == persisted
+        receipt = sm.submit_command(command, package, context=context)
+        events = _engine_events(sm, sid, package, context, receipt)
+        (save,) = [
+            event
+            for event in events
+            if event["type"] == "save_rolled" and event["ability"] == "con"
+        ]
+        (expiry,) = [
+            event
+            for event in events
+            if event["type"] == "effect_expired" and event["effect_id"] == poison.id
+        ]
+        assert receipt.status == "committed"
+        assert not save["succeeded"] and save["roll_total"] < save["dc"]
+        assert expiry["reason"] == "duration" and events.index(save) < events.index(expiry)
         assert sm.submit_command(command, package, context=context) == receipt
 
 
