@@ -45,7 +45,7 @@ wheels = [
 [[package]]
 name = "dnd5e-engine"
 version = "0.6.0"
-source = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-engine&rev=e5fb210b2cd7432a970d523624226992425d495d#e5fb210b2cd7432a970d523624226992425d495d" }
+source = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-engine&rev=52879c2eee380e428ff0525c469124b40fe9f7fe#52879c2eee380e428ff0525c469124b40fe9f7fe" }
 dependencies = [
     { name = "d20" },
     { name = "dnd5e-srd-data" },
@@ -55,7 +55,7 @@ dependencies = [
 [[package]]
 name = "dnd5e-srd-data"
 version = "0.6.0"
-source = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-srd-data&rev=e5fb210b2cd7432a970d523624226992425d495d#e5fb210b2cd7432a970d523624226992425d495d" }
+source = { git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-srd-data&rev=52879c2eee380e428ff0525c469124b40fe9f7fe#52879c2eee380e428ff0525c469124b40fe9f7fe" }
 dependencies = [
     { name = "pydantic" },
 ]
@@ -328,8 +328,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dnd5e-engine", git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-engine&rev=e5fb210b2cd7432a970d523624226992425d495d" },
-    { name = "dnd5e-srd-data", git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-srd-data&rev=e5fb210b2cd7432a970d523624226992425d495d" },
+    { name = "dnd5e-engine", git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-engine&rev=52879c2eee380e428ff0525c469124b40fe9f7fe" },
+    { name = "dnd5e-srd-data", git = "https://github.com/agentic-trpg/trpg-rules-engine.git?subdirectory=packages%2Fdnd5e-srd-data&rev=52879c2eee380e428ff0525c469124b40fe9f7fe" },
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
 ]
 

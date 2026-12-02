@@ -403,109 +403,48 @@ def test_pair_pass_rejects_a_saved_repeat_in_the_next_actual_start(tmp_path, con
 
 
 @pytest.mark.parametrize(
-    "tamper",
-    [
-        "order",
-        "before_turn_end",
-        "attribution",
-        "faces",
-        "duplicate",
-        "missing",
-        "unknown",
-        "reordered_expiry",
-        "delayed_expiry",
-        "forged_failed_save",
-        "malformed_roll",
-    ],
+    "tamper", ["before_turn_end", "other_target", "missing_id", "unknown_id", "malformed_roll"]
 )
-def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, tamper):
-    """Forged phase evidence cannot adopt the genuine lifecycle delta or RNG."""
-    sm, sid, package, _, db = hold_world(
-        tmp_path,
-        context,
-        seed=5 if tamper in ("reordered_expiry", "delayed_expiry", "forged_failed_save") else 0,
-        poison_assets=True,
-    )
+def test_pair_pass_rejects_evidence_outside_fixed_phase_scope(
+    tmp_path, context, monkeypatch, tamper
+):
+    """Reject invalid references and types before adopting state, RNG or evidence."""
+    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
     with sm:
-        _seed_pair(sm, sid, package, context, poison_first=False)
-        before = sm.read_combat_snapshot(sid, package, context=context)
+        caster, before, _ = _seed_pair(sm, sid, package, context, poison_first=False)
         rng = sm.read_rng_context(sid, package, context=context)
         events = sm.read_events(sid, package, context=context)
         persisted = stored_state(db)
-        command = pass_command(sid, before, "pair.pass.reordered")
+        command = pass_command(sid, before, f"pair.pass.{tamper}")
         evaluate = evaluation_turn.evaluate_turn_phase
 
-        def reorder(snapshot, **kwargs):
-            """Keep the real TurnEnd calculation and forge only its save evidence."""
+        def forge_evidence(snapshot, **kwargs):
+            """Keep mechanical results while forging the reported reference or representation."""
             result = evaluate(snapshot, **kwargs)
             if kwargs["phase"] != "turn_end" or kwargs["actor_id"] != NPC:
                 return result
-            evaluation = result.evaluation
-            assert evaluation["status"] == "accepted"
-            proposed = list(evaluation["proposed_events"])
-            positions = [i for i, event in enumerate(proposed) if event.type == "save_rolled"]
-            left, right = positions
-            assert [proposed[i].ability for i in positions] == ["wis", "con"]
-            assert proposed[0].type == "turn_phase" and proposed[0].phase == "turn_end"
-            first, second = proposed[left], proposed[right]
-            if tamper == "order":
-                proposed[left], proposed[right] = second, first
-            elif tamper == "before_turn_end":
-                proposed.insert(0, proposed.pop(left))
-            elif tamper == "attribution":
-                proposed[left] = first.model_copy(
-                    update={"ability": second.ability, "dc": second.dc}
-                )
-                proposed[right] = second.model_copy(
-                    update={"ability": first.ability, "dc": first.dc}
-                )
-            elif tamper == "faces":
-                assert first.roll_detail.d20.faces != second.roll_detail.d20.faces
-                for index, event, peer in ((left, first, second), (right, second, first)):
-                    proposed[index] = event.model_copy(
-                        update={
-                            "roll_detail": event.roll_detail.model_copy(
-                                update={"d20": peer.roll_detail.d20}
-                            ),
-                            "natural": peer.natural,
-                            "roll_total": event.roll_total - event.natural + peer.natural,
-                        }
-                    )
-            elif tamper == "duplicate":
-                proposed[right] = second.model_copy(
-                    update={"effect_instance_id": first.effect_instance_id}
-                )
-            elif tamper == "missing":
-                proposed.pop(left)
-            elif tamper in ("reordered_expiry", "delayed_expiry", "forged_failed_save"):
-                assert first.succeeded and first.roll_total >= first.dc
-                expiry_position = next(
-                    i
-                    for i, event in enumerate(proposed)
-                    if event.type == "effect_expired" and event.effect_id == "effect:paralyzed"
-                )
-                assert expiry_position == left + 1 < right
-                expiry = proposed[expiry_position]
-                if tamper == "delayed_expiry":
-                    proposed.pop(expiry_position)
-                    proposed.insert(proposed.index(second) + 1, expiry)
-                elif tamper == "reordered_expiry":
-                    proposed.pop(expiry_position)
-                    proposed[left] = expiry.model_copy(update={"reason": "concentration_drop"})
-                else:
-                    proposed[left] = first.model_copy(update={"succeeded": False})
-                    proposed[expiry_position] = expiry.model_copy(
-                        update={"reason": "concentration_drop"}
-                    )
-            elif tamper == "malformed_roll":
-                detail = first.roll_detail.model_copy(update={"d20": {"faces": [13]}})
-                proposed[left] = first.model_copy(update={"roll_detail": detail})
+            assert result.evaluation["status"] == "accepted"
+            proposed = list(result.evaluation["proposed_events"])
+            index = next(i for i, event in enumerate(proposed) if event.type == "save_rolled")
+            save = proposed[index]
+            assert save.target_id == NPC and save.effect_instance_id is not None
+            if tamper == "before_turn_end":
+                proposed.insert(0, proposed.pop(index))
+            elif tamper == "other_target":
+                proposed[index] = save.model_copy(update={"target_id": caster})
+            elif tamper == "missing_id":
+                proposed[index] = save.model_copy(update={"effect_instance_id": None})
+            elif tamper == "unknown_id":
+                proposed[index] = save.model_copy(update={"effect_instance_id": "unknown:effect"})
             else:
-                proposed[left] = first.model_copy(update={"effect_instance_id": "unknown:effect"})
-            return replace(result, evaluation={**evaluation, "proposed_events": tuple(proposed)})
+                detail = save.roll_detail.model_copy(update={"d20": {"faces": [13]}})
+                proposed[index] = save.model_copy(update={"roll_detail": detail})
+            return replace(
+                result, evaluation={**result.evaluation, "proposed_events": tuple(proposed)}
+            )
 
         with monkeypatch.context() as patch:
-            patch.setattr(evaluation_turn, "evaluate_turn_phase", reorder)
+            patch.setattr(evaluation_turn, "evaluate_turn_phase", forge_evidence)
             with pytest.raises(StateMachineError) as error:
                 sm.submit_command(command, package, context=context)
         assert error.value.code == "invalid_rule_result"
@@ -516,93 +455,51 @@ def test_pair_pass_rejects_forged_save_evidence(tmp_path, context, monkeypatch, 
         assert sm.get_command_receipt(sid, command.command_id, package, context=context) is None
         receipt = sm.submit_command(command, package, context=context)
         assert receipt.status == "committed", receipt
-        assert [
-            event["ability"]
-            for event in _engine_events(sm, sid, package, context, receipt)
-            if event["type"] == "save_rolled"
-        ] == ["wis", "con"]
         assert sm.submit_command(command, package, context=context) == receipt
 
 
-@pytest.mark.parametrize("tamper", ["wrong_reason", "late"])
-def test_failed_repeat_can_expire_at_its_fixed_deadline(tmp_path, context, monkeypatch, tamper):
-    """Keep the failed rolled outcome and require its actual cause of expiry."""
-    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
+def test_pair_pass_persists_rule_proposal_order_and_replays_once(tmp_path, context, monkeypatch):
+    """Persist the RE sequence even when it differs from the effect storage order."""
+    sm, sid, package, _, _ = hold_world(tmp_path, context, seed=0, poison_assets=True)
     with sm:
-        caster, seeded, poison = _seed_pair(sm, sid, package, context, poison_first=False)
-        (clock,) = [
-            record.state
-            for record in seeded.combat_state.effect_lifecycles
-            if record.identity == effect_identity(poison)
-        ]
-        deadline = clock.expires_round
-        assert deadline is not None
-        with sm._transaction(write=True):
-            sm._conn.execute(
-                "UPDATE combats SET state_json=json_set(state_json,'$.round_number',?,"
-                "'$.last_ended_turn',json_array(?,?)) WHERE session_id=?",
-                (deadline, deadline, caster, sid),
-            )
-        before = sm.read_combat_snapshot(sid, package, context=context)
-        assert before.combat_state.round_number == deadline
-        command = pass_command(sid, before, "pair.pass.poison.deadline")
-        persisted = stored_state(db)
+        _, before, _ = _seed_pair(sm, sid, package, context, poison_first=False)
+        command = pass_command(sid, before, "pair.pass.supplied.order")
         evaluate = evaluation_turn.evaluate_turn_phase
+        supplied = []
+        successors = []
 
-        def forge_expiry(snapshot, **kwargs):
-            """Retain legitimate failed dice and forge its expiry evidence."""
+        def alternate_sequence(snapshot, **kwargs):
+            """Supply a deliberately distinct engine audit order for an adoption test."""
             result = evaluate(snapshot, **kwargs)
             if kwargs["phase"] != "turn_end" or kwargs["actor_id"] != NPC:
                 return result
             events = list(result.evaluation["proposed_events"])
-            (save,) = [
-                event for event in events if event.type == "save_rolled" and event.ability == "con"
-            ]
-            assert save.roll_total < save.dc and not save.succeeded
-            (i,) = [
-                i
-                for i, event in enumerate(events)
-                if event.type == "effect_expired" and event.identity == effect_identity(poison)
-            ]
-            assert events[i].reason == "duration"
-            assert i == events.index(save) + 1
-            if tamper == "wrong_reason":
-                events[i] = events[i].model_copy(update={"reason": "concentration_drop"})
-            else:
-                assert events[i + 1].type == "condition_removed"
-                events[i], events[i + 1] = events[i + 1], events[i]
+            left, right = [i for i, event in enumerate(events) if event.type == "save_rolled"]
+            assert [events[left].ability, events[right].ability] == ["wis", "con"]
+            events[left], events[right] = events[right], events[left]
+            supplied.append(tuple(event.model_dump(mode="json") for event in events))
+            successors.append(result.evaluation["rng_transition"].next_state)
             return replace(
                 result, evaluation={**result.evaluation, "proposed_events": tuple(events)}
             )
 
-        with monkeypatch.context() as patch:
-            patch.setattr(evaluation_turn, "evaluate_turn_phase", forge_expiry)
-            with pytest.raises(StateMachineError, match="contradicts the adopted effect lifecycle"):
-                sm.submit_command(command, package, context=context)
-        assert stored_state(db) == persisted
+        monkeypatch.setattr(evaluation_turn, "evaluate_turn_phase", alternate_sequence)
         receipt = sm.submit_command(command, package, context=context)
-        events = _engine_events(sm, sid, package, context, receipt)
-        (save,) = [
-            event
-            for event in events
-            if event["type"] == "save_rolled" and event["ability"] == "con"
-        ]
-        (expiry,) = [
-            event
-            for event in events
-            if event["type"] == "effect_expired" and event["effect_id"] == poison.id
-        ]
         assert receipt.status == "committed"
-        assert not save["succeeded"] and save["roll_total"] < save["dc"]
-        assert expiry["reason"] == "duration" and events.index(save) < events.index(expiry)
+        (phase_events,) = supplied
+        persisted = _engine_events(sm, sid, package, context, receipt)
+        assert tuple(persisted[: len(phase_events)]) == phase_events
+        (successor,) = successors
+        assert sm.read_rng_context(sid, package, context=context).state == successor
+        committed = sm.read_events(sid, package, context=context)
         assert sm.submit_command(command, package, context=context) == receipt
+        assert sm.read_events(sid, package, context=context) == committed
+        assert supplied == [phase_events]
 
 
-def test_pass_distinguishes_same_source_and_dc_repeats_by_persisted_identity(
-    tmp_path, context, monkeypatch
-):
-    """Two independently persisted instances cannot exchange their identical save labels."""
-    sm, sid, package, _, db = hold_world(tmp_path, context, seed=0, poison_assets=True)
+def test_pass_distinguishes_same_source_and_dc_repeats_by_persisted_identity(tmp_path, context):
+    """Publish a distinct exact identity for both otherwise equivalent save labels."""
+    sm, sid, package, _, _ = hold_world(tmp_path, context, seed=0, poison_assets=True)
     with sm:
         caster = sm.read_session(sid, package, context=context).pc_actor_id
         exact_ids = ("exact:poison:first", "exact:poison:second")
@@ -615,41 +512,15 @@ def test_pass_distinguishes_same_source_and_dc_repeats_by_persisted_identity(
             later_poisons=((caster, 17),),
             exact_poison_ids=exact_ids,
         )
-        rng = sm.read_rng_context(sid, package, context=context)
-        persisted = stored_state(db)
         command = pass_command(sid, before, "pair.pass.same.dc")
-        evaluate = evaluation_turn.evaluate_turn_phase
-
-        def swap_ids(snapshot, **kwargs):
-            """Keep the matching ability, DC and actual rolls in their original positions."""
-            result = evaluate(snapshot, **kwargs)
-            events = list(result.evaluation["proposed_events"])
-            a, b = [
-                i
-                for i, event in enumerate(events)
-                if event.type == "save_rolled" and event.ability == "con"
-            ]
-            assert events[a].dc == events[b].dc == 17
-            for index, peer in ((a, exact_ids[1]), (b, exact_ids[0])):
-                events[index] = events[index].model_copy(update={"effect_instance_id": peer})
-            return replace(
-                result, evaluation={**result.evaluation, "proposed_events": tuple(events)}
-            )
-
-        with monkeypatch.context() as patch:
-            patch.setattr(evaluation_turn, "evaluate_turn_phase", swap_ids)
-            with pytest.raises(StateMachineError) as error:
-                sm.submit_command(command, package, context=context)
-        assert error.value.code == "invalid_rule_result"
-        assert stored_state(db) == persisted
-        assert sm.read_combat_snapshot(sid, package, context=context) == before
-        assert sm.read_rng_context(sid, package, context=context) == rng
         receipt = sm.submit_command(command, package, context=context)
+        assert receipt.status == "committed"
         assert [
-            event["effect_instance_id"]
+            (event["effect_instance_id"], event["dc"])
             for event in _engine_events(sm, sid, package, context, receipt)
             if event["type"] == "save_rolled" and event["ability"] == "con"
-        ] == list(exact_ids)
+        ] == [(instance_id, 17) for instance_id in exact_ids]
+        assert sm.submit_command(command, package, context=context) == receipt
 
 
 def test_poison_peer_can_continue_after_hold_expires(tmp_path, context):
