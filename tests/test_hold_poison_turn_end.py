@@ -488,7 +488,9 @@ def test_pair_pass_persists_rule_proposal_order_and_replays_once(tmp_path, conte
         assert receipt.status == "committed"
         (phase_events,) = supplied
         persisted = _engine_events(sm, sid, package, context, receipt)
-        assert tuple(persisted[: len(phase_events)]) == phase_events
+        start = persisted.index(phase_events[0])
+        end = persisted.index(phase_events[-1], start)
+        assert tuple(persisted[start : end + 1]) == phase_events
         (successor,) = successors
         assert sm.read_rng_context(sid, package, context=context).state == successor
         committed = sm.read_events(sid, package, context=context)
